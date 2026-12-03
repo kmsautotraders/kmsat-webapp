@@ -1,0 +1,6 @@
+{
+  "name": "KMS Auto Traders",
+  "description": "Two Wheeler Spare Parts Stock Management System for retail and wholesale inventory, mechanic pricing, purchases, sales, and Google Sheets + Kotlin Android integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

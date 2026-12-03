@@ -1,0 +1,42 @@
+{
+  "PRODUCTS": [],
+  "USERS": [
+    {
+      "User_ID": "USR-1796019625223",
+      "Username": "kmsautotraders",
+      "Full_Name": "KARUPPASAMY A",
+      "Phone": "",
+      "Role": "OWNER",
+      "Password_Hash": "f6b72e2f204cf597c44381d133b39e5102b55b7446adb06eb3339526d6e3748a7de8be57c5d512503bb69dffd64b373fba39115b33932ebcb6a712533ea88760",
+      "Salt": "babc1e9dde96d22da15e69a7323b0ddc",
+      "Active": true,
+      "Created_At": "2026-11-30T06:20:25.223Z"
+    },
+    {
+      "User_ID": "USR-1796019689635",
+      "Username": "rselviraj",
+      "Full_Name": "RAJ",
+      "Phone": "9094877833",
+      "Role": "MECHANIC",
+      "Password_Hash": "864aa8ed5becbcb47bdfdbe0aebb0d51f082e98f0117c45ff15e5b3a4f6670026cbe00f125ab5e651d1d7c0a395b53afa7047bf85974587f17595519a8fdd351",
+      "Salt": "45cadd67f3c68b474b255efaf1b554ec",
+      "Active": true,
+      "Created_At": "2026-11-30T06:21:29.635Z"
+    }
+  ],
+  "PURCHASES": [],
+  "SALES": [],
+  "SALE_ITEMS": [],
+  "STOCK_MOVEMENTS": [],
+  "SETTINGS": {
+    "businessName": "KMS AUTO TRADERS",
+    "subtitle": "TWO WHEELER SPARE PARTS STOCK MANAGEMENT SYSTEM",
+    "currency": "INR",
+    "appsScriptUrl": "https://script.google.com/macros/s/AKfycbwUZLK80Y-X19iU11tb4--lhj6NIJ5qtn9-Noq0XaErJs97MQXvrUyWNUxg30GOz0VLTA/exec",
+    "customerPointsPer100": 1,
+    "mechanicPointsPer100": 2,
+    "pointValueInr": 1
+  },
+  "ORDERS": [],
+  "CUSTOMER_SEARCHES": []
+}

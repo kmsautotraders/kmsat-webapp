@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="24" fill="#065295" />
+  <circle cx="64" cy="52" r="24" fill="none" stroke="#ffffff" stroke-width="8" stroke-dasharray="12 6" />
+  <circle cx="64" cy="52" r="10" fill="#10b981" />
+  <text x="64" y="106" text-anchor="middle" font-family="sans-serif" font-size="26" font-weight="800" fill="#ffffff" letter-spacing="1">KMS</text>
+</svg>

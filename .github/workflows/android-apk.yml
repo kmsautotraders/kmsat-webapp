@@ -1,5 +1,4 @@
 
-
 name: KMS AUTO TRADERS Android APK
 
 on:
@@ -16,10 +15,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        working-directory: android-kotlin
-
     steps:
       - name: Checkout Project
         uses: actions/checkout@v4
@@ -35,26 +30,13 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Generate Gradle Wrapper
-        run: gradle wrapper --gradle-version 8.7
-
-      - name: Build Android APK
-        run: gradle assembleDebug
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: KMS-AUTO-TRADERS-APK
-          path: android-kotlin/app/build/outputs/apk/debug/*.apk
--gradle@v6
-        with:
-          gradle-version: '8.7'
+      - name: Check Gradle
+        working-directory: android-kotlin
+        run: gradle --version
 
       - name: Build Android APK
         working-directory: android-kotlin
-        run: |
-          gradle --version
-          gradle assembleDebug -Pandroid.useAndroidX=true -Pandroid.enableJetifier=true
+        run: gradle assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

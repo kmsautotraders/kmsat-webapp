@@ -30,16 +30,16 @@ jobs:
 
       - name: Build Android APK
         working-directory: android-kotlin
-        run: |      - name: Setup Gradle
+        run: |                                                     
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.7'
           gradle --version
           gradle assembleDebug
-          
-   - name: Upload APK
+     - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: KMS-AUTO-TRADERS-APK
+        name: KMS-AUTO-TRADERS-APK
           path: android-kotlin/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

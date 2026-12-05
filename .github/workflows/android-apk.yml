@@ -43,6 +43,5 @@ jobs:
           name: KMS-AUTO-TRADERS-APK
           path: android-kotlin/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
-android.useAndroidX=true
-android.enableJetifier=true
+         android.useAndroidX=true
+         android.enableJetifier=true

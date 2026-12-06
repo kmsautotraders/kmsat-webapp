@@ -1,5 +1,7 @@
 package com.kmsautotraders.app.data
 
+import com.google.gson.annotations.SerializedName
+
 data class UserSession(
     val token: String,
     val userId: String,
@@ -8,42 +10,80 @@ data class UserSession(
     val role: String
 )
 
+// Customer model strictly excludes Mechanic_Price and Purchase_Price
 data class CustomerProduct(
-    val productId: String,
-    val productName: String,
-    val sku: String,
-    val category: String,
-    val mrp: Double,
-    val retailPrice: Double,
-    val availableQty: Int,
-    val availabilityStatus: String,
+    @SerializedName("productId", alternate = ["Product_ID", "product_id", "Product ID"])
+    val productId: String = "",
+    @SerializedName("productName", alternate = ["Product_Name", "product_name", "Product Name"])
+    val productName: String = "",
+    @SerializedName("sku", alternate = ["SKU"])
+    val sku: String = "",
+    @SerializedName("category", alternate = ["Category"])
+    val category: String = "",
+    @SerializedName("mrp", alternate = ["MRP"])
+    val mrp: Double = 0.0,
+    @SerializedName("retailPrice", alternate = ["Retail_Price", "retail_price", "Retail Price"])
+    val retailPrice: Double = 0.0,
+    @SerializedName("availableQty", alternate = ["Current_Stock", "currentStock", "available_qty"])
+    val availableQty: Int = 0,
+    @SerializedName("availabilityStatus", alternate = ["Stock_Availability", "availability_status"])
+    val availabilityStatus: String = "In Stock",
+    @SerializedName("imageUrl", alternate = ["Image_URL", "image_url", "Image URL"])
     val imageUrl: String = ""
 )
 
+// Mechanic model displays Mechanic Price and strictly excludes Purchase_Price
 data class MechanicProduct(
-    val productId: String,
-    val productName: String,
-    val sku: String,
-    val category: String,
-    val mrp: Double,
-    val mechanicPrice: Double,
-    val currentStock: Int,
-    val availabilityStatus: String,
+    @SerializedName("productId", alternate = ["Product_ID", "product_id", "Product ID"])
+    val productId: String = "",
+    @SerializedName("productName", alternate = ["Product_Name", "product_name", "Product Name"])
+    val productName: String = "",
+    @SerializedName("sku", alternate = ["SKU"])
+    val sku: String = "",
+    @SerializedName("category", alternate = ["Category"])
+    val category: String = "",
+    @SerializedName("mrp", alternate = ["MRP"])
+    val mrp: Double = 0.0,
+    @SerializedName("retailPrice", alternate = ["Retail_Price", "retail_price", "Retail Price"])
+    val retailPrice: Double = 0.0,
+    @SerializedName("mechanicPrice", alternate = ["Mechanic_Price", "mechanic_price", "Mechanic Price"])
+    val mechanicPrice: Double = 0.0,
+    @SerializedName("mechanicPriceMissing", alternate = ["mechanic_price_missing"])
+    val mechanicPriceMissing: Boolean = false,
+    @SerializedName("currentStock", alternate = ["Current_Stock", "current_stock", "Current Stock"])
+    val currentStock: Int = 0,
+    @SerializedName("availabilityStatus", alternate = ["Stock_Availability", "availability_status"])
+    val availabilityStatus: String = "In Stock",
+    @SerializedName("imageUrl", alternate = ["Image_URL", "image_url", "Image URL"])
     val imageUrl: String = ""
 )
 
 data class OwnerProduct(
+    @SerializedName("Product_ID", alternate = ["productId", "product_id", "Product ID"])
     val Product_ID: String = "",
+    @SerializedName("Product_Name", alternate = ["productName", "product_name", "Product Name"])
     val Product_Name: String = "",
+    @SerializedName("SKU", alternate = ["sku", "Sku"])
     val SKU: String = "",
+    @SerializedName("Category", alternate = ["category"])
     val Category: String = "",
+    @SerializedName("Brand", alternate = ["brand"])
+    val Brand: String = "",
+    @SerializedName("MRP", alternate = ["mrp", "Max_Retail_Price", "Max Retail Price"])
     val MRP: Double = 0.0,
+    @SerializedName("Retail_Price", alternate = ["retailPrice", "retail_price", "Retail Price"])
     val Retail_Price: Double = 0.0,
+    @SerializedName("Mechanic_Price", alternate = ["mechanicPrice", "mechanic_price", "Mechanic Price"])
     val Mechanic_Price: Double = 0.0,
+    @SerializedName("Purchase_Price", alternate = ["purchasePrice", "purchase_price", "Purchase Price"])
     val Purchase_Price: Double = 0.0,
+    @SerializedName("Current_Stock", alternate = ["currentStock", "current_stock", "Current Stock"])
     val Current_Stock: Int = 0,
+    @SerializedName("Minimum_Stock", alternate = ["minimumStock", "minimum_stock", "Minimum Stock"])
     val Minimum_Stock: Int = 5,
+    @SerializedName("Status", alternate = ["status"])
     val Status: String = "ACTIVE",
+    @SerializedName("Image_URL", alternate = ["imageUrl", "image_url", "Image URL"])
     val Image_URL: String = ""
 )
 
@@ -67,47 +107,82 @@ data class SaleLineInput(
 )
 
 data class PurchaseRecord(
-    val Purchase_ID: String,
-    val Date: String,
-    val Supplier_Name: String,
-    val Invoice_No: String,
-    val Product_ID: String,
-    val Product_Name: String,
-    val SKU: String,
-    val Quantity: Int,
-    val Purchase_Price: Double,
-    val Total_Amount: Double
+    @SerializedName("Purchase_ID", alternate = ["purchaseId"])
+    val Purchase_ID: String = "",
+    @SerializedName("Date", alternate = ["date"])
+    val Date: String = "",
+    @SerializedName("Supplier_Name", alternate = ["supplierName"])
+    val Supplier_Name: String = "",
+    @SerializedName("Invoice_No", alternate = ["invoiceNo"])
+    val Invoice_No: String = "",
+    @SerializedName("Product_ID", alternate = ["productId"])
+    val Product_ID: String = "",
+    @SerializedName("Product_Name", alternate = ["productName"])
+    val Product_Name: String = "",
+    @SerializedName("SKU", alternate = ["sku"])
+    val SKU: String = "",
+    @SerializedName("Quantity", alternate = ["quantity"])
+    val Quantity: Int = 0,
+    @SerializedName("Purchase_Price", alternate = ["purchasePrice", "Purchase Price"])
+    val Purchase_Price: Double = 0.0,
+    @SerializedName("Total_Amount", alternate = ["totalAmount"])
+    val Total_Amount: Double = 0.0
 )
 
 data class SaleRecord(
-    val Sale_ID: String,
-    val Date: String,
-    val Invoice_No: String,
-    val Buyer_Type: String,
-    val Buyer_Name: String,
-    val Total_Amount: Double,
-    val Payment_Mode: String
+    @SerializedName("Sale_ID", alternate = ["saleId"])
+    val Sale_ID: String = "",
+    @SerializedName("Date", alternate = ["date"])
+    val Date: String = "",
+    @SerializedName("Invoice_No", alternate = ["invoiceNo"])
+    val Invoice_No: String = "",
+    @SerializedName("Buyer_Type", alternate = ["buyerType"])
+    val Buyer_Type: String = "",
+    @SerializedName("Buyer_Name", alternate = ["buyerName"])
+    val Buyer_Name: String = "",
+    @SerializedName("Total_Amount", alternate = ["totalAmount"])
+    val Total_Amount: Double = 0.0,
+    @SerializedName("Payment_Mode", alternate = ["paymentMode"])
+    val Payment_Mode: String = ""
 )
 
 data class StockMovement(
-    val Movement_ID: String,
-    val Date: String,
-    val Product_ID: String,
-    val Product_Name: String,
-    val SKU: String,
-    val Movement_Type: String,
-    val Reference_ID: String,
-    val Qty_Change: Int,
-    val Stock_Before: Int,
-    val Stock_After: Int,
-    val Notes: String
+    @SerializedName("Movement_ID", alternate = ["movementId"])
+    val Movement_ID: String = "",
+    @SerializedName("Date", alternate = ["date"])
+    val Date: String = "",
+    @SerializedName("Product_ID", alternate = ["productId"])
+    val Product_ID: String = "",
+    @SerializedName("Product_Name", alternate = ["productName"])
+    val Product_Name: String = "",
+    @SerializedName("SKU", alternate = ["sku"])
+    val SKU: String = "",
+    @SerializedName("Movement_Type", alternate = ["movementType"])
+    val Movement_Type: String = "",
+    @SerializedName("Reference_ID", alternate = ["referenceId"])
+    val Reference_ID: String = "",
+    @SerializedName("Qty_Change", alternate = ["qtyChange"])
+    val Qty_Change: Int = 0,
+    @SerializedName("Stock_Before", alternate = ["stockBefore"])
+    val Stock_Before: Int = 0,
+    @SerializedName("Stock_After", alternate = ["stockAfter"])
+    val Stock_After: Int = 0,
+    @SerializedName("Notes", alternate = ["notes"])
+    val Notes: String = ""
 )
 
 data class AppUser(
-    val User_ID: String,
-    val Username: String,
-    val Full_Name: String,
-    val Phone: String,
-    val Role: String,
-    val Active: String
+    @SerializedName("User_ID", alternate = ["userId"])
+    val User_ID: String = "",
+    @SerializedName("Username", alternate = ["username"])
+    val Username: String = "",
+    @SerializedName("Full_Name", alternate = ["fullName"])
+    val Full_Name: String = "",
+    @SerializedName("Phone", alternate = ["phone"])
+    val Phone: String = "",
+    @SerializedName("Role", alternate = ["role"])
+    val Role: String = "",
+    @SerializedName("Active", alternate = ["active"])
+    val Active: String = "TRUE"
 )
+

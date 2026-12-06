@@ -17,6 +17,7 @@ export default defineConfig(() => {
           'favicon.ico',
           'apple-touch-icon.png',
           'icon.svg',
+          'offline.html',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
@@ -75,11 +76,25 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/auth\//, /^\/uploads\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/auth\//, /^\/uploads\//, /^\/offline\.html$/],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/src\/assets\/.*\.(?:png|jpg|jpeg|webp|svg)$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'kms-brand-assets-cache',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

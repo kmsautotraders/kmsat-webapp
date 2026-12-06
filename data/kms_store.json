@@ -38,5 +38,6 @@
     "pointValueInr": 1
   },
   "ORDERS": [],
-  "CUSTOMER_SEARCHES": []
+  "CUSTOMER_SEARCHES": [],
+  "REVOKED_TOKENS": []
 }

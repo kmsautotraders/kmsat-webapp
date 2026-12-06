@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.Store
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -86,6 +87,16 @@ fun HomeScreen(
                 icon = Icons.Default.Build,
                 isPrimary = false,
                 onClick = onMechanicLoginClick
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            RoleButton(
+                title = "OWNER LOGIN",
+                subtitle = "Manage stock, purchase & mechanic prices",
+                icon = Icons.Default.Store,
+                isPrimary = false,
+                onClick = onOwnerLoginClick
             )
 
             Spacer(modifier = Modifier.weight(1f))

@@ -32,12 +32,18 @@ interface CustomerViewProps {
   onBack: () => void;
   initialTab?: 'catalog' | 'ledger';
   initialCustomerCode?: string;
+  session?: UserSession | null;
+  onAuthenticated?: (session: UserSession) => void;
+  onLogout?: () => void;
 }
 
 export function CustomerView({
   onBack,
   initialTab = 'catalog',
   initialCustomerCode = '',
+  session: externalSession = null,
+  onAuthenticated,
+  onLogout,
 }: CustomerViewProps) {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('all');
@@ -57,7 +63,8 @@ export function CustomerView({
   const [loginPassword, setLoginPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [customerSession, setCustomerSession] = useState<UserSession | null>(null);
+  const [localSession, setLocalSession] = useState<UserSession | null>(externalSession);
+  const customerSession = externalSession ?? localSession;
   const [customerProfile, setCustomerProfile] = useState<{
     customerCode: string;
     fullName: string;
@@ -93,11 +100,11 @@ export function CustomerView({
       .then(async (res) => {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('application/json')) {
-          throw new Error('Unable to reach Zoho Books product API (invalid server response).');
+          throw new Error('Unable to reach Google Sheets product API (invalid server response).');
         }
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Failed to load products from Zoho Books.');
+          throw new Error(data.error || 'Failed to load products from Google Sheets.');
         }
         return data;
       })
@@ -125,7 +132,7 @@ export function CustomerView({
         setProducts([]);
         setCategories([]);
         setCatalogMap({});
-        setError(err instanceof Error ? err.message : 'Unable to connect to Zoho Books product API.');
+        setError(err instanceof Error ? err.message : 'Unable to connect to Google Sheets product API.');
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -163,6 +170,43 @@ export function CustomerView({
     return () => window.clearTimeout(timer);
   }, [query, category, customerName, contactPhone, products.length, loading]);
 
+  useEffect(() => {
+    if (!customerSession || customerSession.role !== 'CUSTOMER') {
+      return;
+    }
+    let active = true;
+    const headers: Record<string, string> = {};
+    if (customerSession.csrfToken) headers['X-CSRF-Token'] = customerSession.csrfToken;
+    if (customerSession.token) headers.Authorization = `Bearer ${customerSession.token}`;
+    fetch('/api/customer/me', {
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((meData) => {
+        if (!active || !meData?.ok || !meData.customer) return;
+        setCustomerProfile({
+          customerCode: meData.customer.customerCode,
+          fullName: meData.customer.fullName,
+          phone: meData.customer.phone,
+          vehicleModel: meData.customer.vehicleModel || '',
+          earnedPoints: Number(meData.myPointsSummary?.earnedPoints || 0),
+          rewardValueInr: Number(meData.myPointsSummary?.rewardValueInr || 0),
+          ordersCount: Number(meData.myPointsSummary?.ordersCount || 0),
+          totalSpend: Number(meData.myPointsSummary?.totalSpend || 0),
+        });
+        setCustomerName((prev) => prev || meData.customer.fullName || '');
+        setContactPhone((prev) => prev || meData.customer.phone || '');
+      })
+      .catch(() => {
+        // Ignore transient profile hydration failure
+      });
+    return () => {
+      active = false;
+    };
+  }, [customerSession]);
+
   async function handleCustomerIdLogin(e: FormEvent) {
     e.preventDefault();
     setLoginBusy(true);
@@ -171,6 +215,7 @@ export function CustomerView({
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({
           username: loginIdInput.trim(),
           password: loginPassword,
@@ -182,21 +227,28 @@ export function CustomerView({
         throw new Error(data.error || 'Invalid Regular Customer ID or PIN/Password.');
       }
       const nextSession: UserSession = {
-        token: data.token,
+        csrfToken: data.csrfToken,
         userId: data.user.userId,
         username: data.user.username,
         fullName: data.user.fullName,
         role: data.user.role,
         customerCode: data.user.customerCode,
       };
+      const meHeaders: Record<string, string> = {};
+      if (nextSession.csrfToken) meHeaders['X-CSRF-Token'] = nextSession.csrfToken;
       const meRes = await fetch('/api/customer/me', {
-        headers: { Authorization: `Bearer ${nextSession.token}` },
+        headers: meHeaders,
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
       const meData = await meRes.json();
       if (!meRes.ok || !meData.ok) {
         throw new Error(meData.error || 'Could not load customer profile.');
       }
-      setCustomerSession(nextSession);
+      setLocalSession(nextSession);
+      if (onAuthenticated) {
+        onAuthenticated(nextSession);
+      }
       setCustomerProfile({
         customerCode: meData.customer.customerCode,
         fullName: meData.customer.fullName,
@@ -219,11 +271,18 @@ export function CustomerView({
   }
 
   function handleCustomerLogout() {
-    setCustomerSession(null);
+    setLocalSession(null);
     setCustomerProfile(null);
     setLoginIdInput('');
     setLoginPassword('');
     setLedgerData(null);
+    if (onLogout) {
+      onLogout();
+    } else {
+      const headers: Record<string, string> = {};
+      if (customerSession?.csrfToken) headers['X-CSRF-Token'] = customerSession.csrfToken;
+      fetch('/api/auth/logout', { method: 'POST', headers, credentials: 'same-origin' }).catch(() => {});
+    }
   }
 
   const fetchCustomerLedger = useCallback(
@@ -233,7 +292,7 @@ export function CustomerView({
       const phone = (opts?.phone ?? contactPhone).trim();
       const digits = phone.replace(/\D/g, '');
 
-      if (!customerSession?.token && (digits.length < 7 || (!code && name.length < 2))) {
+      if (!customerSession && (digits.length < 7 || (!code && name.length < 2))) {
         if (!opts?.silent) {
           setLedgerError('Enter your Mobile No. along with your Customer ID or Name to view your ledger.');
         }
@@ -244,12 +303,16 @@ export function CustomerView({
       setLedgerError(null);
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (customerSession?.csrfToken) {
+          headers['X-CSRF-Token'] = customerSession.csrfToken;
+        }
         if (customerSession?.token) {
           headers.Authorization = `Bearer ${customerSession.token}`;
         }
         const res = await fetch('/api/customer/ledger', {
           method: 'POST',
           headers,
+          credentials: 'same-origin',
           body: JSON.stringify({
             customerCode: code,
             customerName: name,
@@ -267,12 +330,12 @@ export function CustomerView({
         setLedgerLoading(false);
       }
     },
-    [customerSession?.token, ledgerCodeInput, customerName, contactPhone]
+    [customerSession, ledgerCodeInput, customerName, contactPhone]
   );
 
   useEffect(() => {
     if (activeTab !== 'ledger') return;
-    if (customerSession?.token) {
+    if (customerSession) {
       fetchCustomerLedger({ silent: true });
       return;
     }
@@ -280,7 +343,7 @@ export function CustomerView({
     if (digits.length >= 7 && (ledgerCodeInput.trim().length >= 3 || customerName.trim().length >= 2)) {
       fetchCustomerLedger({ silent: true });
     }
-  }, [activeTab, customerSession?.token, fetchCustomerLedger, contactPhone, ledgerCodeInput, customerName]);
+  }, [activeTab, customerSession, fetchCustomerLedger, contactPhone, ledgerCodeInput, customerName]);
 
   async function handleSendOrder(overrideNotes?: string) {
     const trimmedName = customerName.trim();
@@ -311,12 +374,16 @@ export function CustomerView({
     setOrderResult(null);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerSession?.csrfToken) {
+        headers['X-CSRF-Token'] = customerSession.csrfToken;
+      }
       if (customerSession?.token) {
         headers.Authorization = `Bearer ${customerSession.token}`;
       }
       const res = await fetch('/api/public/orders', {
         method: 'POST',
         headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
           customerName: trimmedName,
           contactPhone: contactPhone.trim(),
@@ -1123,7 +1190,7 @@ export function CustomerView({
               <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-red-800 dark:text-red-200">
-                  Unable to Load Products from Zoho Books
+                  Unable to Load Products from Google Sheets
                 </h3>
                 <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
               </div>
@@ -1143,8 +1210,8 @@ export function CustomerView({
           <div className="p-8 text-center bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl space-y-3">
             <p className="text-sm font-medium text-slate-600 dark:text-zinc-400">
               {query.trim() || category !== 'all'
-                ? 'No spare parts matched your search in Zoho Books.'
-                : 'No products returned by Zoho Books.'}
+                ? 'No spare parts matched your search in Google Sheets.'
+                : 'No products returned by Google Sheets.'}
             </p>
             {query.trim() ? (
               <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1183,7 +1250,7 @@ export function CustomerView({
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Refresh from Zoho Books
+                Refresh from Google Sheets
               </button>
             )}
           </div>

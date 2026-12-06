@@ -40,6 +40,7 @@ import type {
   BulkCategoryItemResult,
   CustomerSearchLeadRecord,
   DashboardSummary,
+  MasterSyncAuditResponse,
   OrderRequestRecord,
   OwnerProduct,
   PointsRules,
@@ -49,7 +50,13 @@ import type {
   SaleRecord,
   StockMovementRecord,
   UserSession,
+  ZohoApprovedImportFields,
+  ZohoProtectedFieldKey,
+  ZohoPullPreviewResponse,
+  ZohoPushResult,
 } from '../types';
+import { buildInventoryCsv, formatInventoryCsvFilename } from '../utils/inventoryCsv';
+import { MechanicPriceImportModal } from './MechanicPriceImportModal';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 
@@ -67,6 +74,42 @@ type OwnerTab =
   | 'reports'
   | 'accounting'
   | 'users';
+
+interface ZohoVerificationStepView {
+  ok: boolean;
+  status: 'PASSED' | 'WARNING' | 'FAILED' | 'SKIPPED';
+  message: string;
+}
+
+interface ZohoLiveVerificationView {
+  ok?: boolean;
+  verified?: boolean;
+  enforcedOrganizationId?: string;
+  confirmedUserId?: string;
+  envOrganizationId?: string;
+  connectedOrganizationId?: string;
+  connectedOrganizationName?: string;
+  currencyCode?: string;
+  region?: string;
+  accountsBase?: string;
+  apiBase?: string;
+  tokenSource?: string;
+  organizations?: Array<{
+    organizationId: string;
+    name: string;
+    currencyCode?: string;
+    isDefault?: boolean;
+  }>;
+  error?: string;
+  errorCode?: string;
+  checkedAt?: string;
+  steps?: {
+    envOrgValidation: ZohoVerificationStepView;
+    oauthRefresh: ZohoVerificationStepView;
+    organizationsApi: ZohoVerificationStepView;
+    organizationMatch: ZohoVerificationStepView;
+  };
+}
 
 export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [tab, setTab] = useState<OwnerTab>('overview');
@@ -97,11 +140,14 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [productsError, setProductsError] = useState<string | null>(null);
+  const [pricingNotice, setPricingNotice] = useState<string | null>(null);
 
   const [zohoStatus, setZohoStatus] = useState<{
     configured: boolean;
     connected: boolean;
     region: 'in' | 'com' | 'eu' | 'com.au' | 'jp';
+    enforcedOrganizationId?: string;
+    confirmedUserId?: string;
     organizationId: string;
     organizationName: string;
     organizations: Array<{ organizationId: string; name: string; currencyCode?: string }>;
@@ -109,11 +155,65 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     lastSyncAt: string;
     syncedSalesCount: number;
     redirectUri: string;
+    diagnostics?: {
+      hasClientId: boolean;
+      hasClientSecret: boolean;
+      hasEnvRefreshToken: boolean;
+      hasStoreRefreshToken: boolean;
+      envRegionExplicit: boolean;
+      envRegion: string;
+      effectiveRegion: string;
+      accountsBase: string;
+      apiBase: string;
+      tokenSource: string;
+      refreshTokenFormatOk: boolean;
+      enforcedOrganizationId?: string;
+      confirmedUserId?: string;
+      configuredOrganizationId?: string;
+      envOrganizationId?: string;
+      organizationMismatch?: boolean;
+      needsReconnect: boolean;
+      lastOAuthError?: {
+        errorCode: string;
+        message: string;
+        region: string;
+        accountsBase: string;
+        apiBase: string;
+        checkedRegions: string[];
+        tokenSource: string;
+        availableOrganizations?: Array<{
+          organizationId: string;
+          name: string;
+          currencyCode?: string;
+          isDefault?: boolean;
+        }>;
+        at: string;
+      } | null;
+    };
   } | null>(null);
   const [zohoRegion, setZohoRegion] = useState<'in' | 'com' | 'eu' | 'com.au' | 'jp'>('in');
   const [zohoBusy, setZohoBusy] = useState<string | null>(null);
   const [zohoFeedback, setZohoFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [zohoAuthUrl, setZohoAuthUrl] = useState<string | null>(null);
+  const [zohoVerification, setZohoVerification] = useState<ZohoLiveVerificationView | null>(null);
+  const [lastPushResult, setLastPushResult] = useState<ZohoPushResult | null>(null);
+  const [pullModalOpen, setPullModalOpen] = useState(false);
+  const [pullPreviewLoading, setPullPreviewLoading] = useState(false);
+  const [pullApplying, setPullApplying] = useState(false);
+  const [pullPreviewError, setPullPreviewError] = useState<string | null>(null);
+  const [pullPreviewData, setPullPreviewData] = useState<ZohoPullPreviewResponse['preview'] | null>(null);
+  const [pullPreviewFilter, setPullPreviewFilter] = useState<'ALL' | 'NEW' | 'UPDATE' | 'UNCHANGED' | 'SKIPPED' | 'FAILED' | 'CONFLICTS'>('ALL');
+  const [pullPreviewSearch, setPullPreviewSearch] = useState('');
+  const [pullPreviewPage, setPullPreviewPage] = useState(1);
+  const [pullPreviewShowAll, setPullPreviewShowAll] = useState(false);
+  const [approvedImportFields, setApprovedImportFields] = useState<ZohoApprovedImportFields>({
+    retailPrice: false,
+    mechanicPrice: false,
+    purchasePrice: false,
+    currentStock: false,
+    minimumStock: false,
+    imageUrl: false,
+  });
   const [accountingData, setAccountingData] = useState<AccountingSummaryResponse | null>(null);
   const [dayBookFilter, setDayBookFilter] = useState<'ALL' | 'SALE' | 'PURCHASE' | 'CREDIT_SETTLEMENT'>('ALL');
   const [dayBookDate, setDayBookDate] = useState('');
@@ -121,6 +221,14 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [renameFromCat, setRenameFromCat] = useState('');
   const [renameToCat, setRenameToCat] = useState('');
   const [renamingCategory, setRenamingCategory] = useState(false);
+
+  /* ---- MASTER PRODUCT SYNC AUDIT STATE (12 FIELDS ONLY, NO GST/HSN) ---- */
+  const [showAuditPanel, setShowAuditPanel] = useState(false);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditData, setAuditData] = useState<MasterSyncAuditResponse | null>(null);
+  const [auditFilter, setAuditFilter] = useState<'ALL' | 'ISSUES' | 'MATCHED'>('ALL');
+  const [auditQuery, setAuditQuery] = useState('');
 
   /* ---- BULK CATEGORY UPDATE STATE (UNLIMITED SELECTION) ---- */
   const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(() => new Set());
@@ -143,9 +251,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const authHeaders = useCallback(
     () => ({
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${session.token}`,
+      'X-Requested-With': 'KMSAutoClient',
+      ...(session.csrfToken ? { 'X-CSRF-Token': session.csrfToken } : {}),
+      ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
     }),
-    [session.token]
+    [session.csrfToken, session.token]
   );
 
   async function safeJson<T = any>(res: Response): Promise<T> {
@@ -187,7 +297,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setProductsError(null);
     try {
       const fetchJson = async (url: string) => {
-        const res = await fetch(url, { headers: authHeaders(), cache: 'no-store' });
+        const res = await fetch(url, {
+          headers: authHeaders(),
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
         if (res.status === 401 || res.status === 403) {
           onLogout();
           throw new Error('Unauthorized Owner session');
@@ -195,7 +309,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (ct.includes('text/html')) {
           await new Promise((r) => setTimeout(r, 400));
-          const retry = await fetch(url, { headers: authHeaders(), cache: 'no-store' });
+          const retry = await fetch(url, {
+            headers: authHeaders(),
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
           if (retry.status === 401 || retry.status === 403) {
             onLogout();
             throw new Error('Unauthorized Owner session');
@@ -226,10 +344,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       if (prodRes.ok) {
         setProducts(Array.isArray(prodRes.products) ? prodRes.products : []);
         setProductsError(null);
+        setPricingNotice(prodRes.pricingNotice ? String(prodRes.pricingNotice) : null);
       } else {
         setProducts([]);
         setLowStock([]);
-        setProductsError(prodRes.error || 'Unable to load products from Zoho Books.');
+        setPricingNotice(null);
+        setProductsError(prodRes.error || 'Unable to load products from Google Sheets.');
       }
       if (purRes.ok) setPurchases(purRes.purchases || []);
       if (salRes.ok) setSales(salRes.sales || []);
@@ -335,15 +455,34 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         return;
       }
       if (event.data?.type === 'ZOHO_OAUTH_SUCCESS') {
-        const org = event.data.organizationName ? ` (${event.data.organizationName})` : '';
-        const msg = `Connected to Zoho Books${org}.`;
+        const orgName = String(event.data.organizationName || 'Zoho Books Organization');
+        const orgId = String(event.data.organizationId || '60057355319');
+        const msg = `Connected to Zoho Books — ${orgName} (Numeric Org ID: ${orgId}).`;
         setZohoFeedback({ type: 'ok', text: msg });
         setBanner({ type: 'ok', text: msg });
+        setZohoAuthUrl(null);
         loadAll();
       } else if (event.data?.type === 'ZOHO_OAUTH_ERROR') {
         const errMsg = String(event.data.error || 'Zoho Books authorization failed.');
+        const availOrgs = Array.isArray(event.data.availableOrganizations)
+          ? event.data.availableOrganizations
+          : undefined;
+        if (availOrgs) {
+          setZohoVerification((prev) => ({
+            ...(prev || {}),
+            ok: false,
+            verified: false,
+            enforcedOrganizationId: '60057355319',
+            confirmedUserId: '60057355184',
+            organizations: availOrgs,
+            error: errMsg,
+            errorCode: String(event.data.errorCode || 'org_id_mismatch'),
+            checkedAt: new Date().toISOString(),
+          }));
+        }
         setZohoFeedback({ type: 'err', text: errMsg });
         setBanner({ type: 'err', text: errMsg });
+        loadAll();
       }
     };
     window.addEventListener('message', onMessage);
@@ -355,6 +494,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [pName, setPName] = useState('');
   const [pSku, setPSku] = useState('');
   const [pCat, setPCat] = useState('Brakes');
+  const [pBrand, setPBrand] = useState('');
   const [pMrp, setPMrp] = useState('');
   const [pRetail, setPRetail] = useState('');
   const [pMech, setPMech] = useState('');
@@ -371,6 +511,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   } | null>(null);
   const [showProductForm, setShowProductForm] = useState(false);
   const [showExcelPanel, setShowExcelPanel] = useState(false);
+  const [showMechanicImportModal, setShowMechanicImportModal] = useState(false);
   const [importingExcel, setImportingExcel] = useState(false);
   const [downloadingExcel, setDownloadingExcel] = useState(false);
   const [excelErrors, setExcelErrors] = useState<string[]>([]);
@@ -412,10 +553,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setPName(p.Product_Name);
     setPSku(p.SKU);
     setPCat(p.Category);
-    setPMrp(String(p.MRP));
-    setPRetail(String(p.Retail_Price));
-    setPMech(String(p.Mechanic_Price));
-    setPPurchase(String(p.Purchase_Price));
+    setPBrand(p.Brand || '');
+    setPMrp(p.MRP > 0 ? String(p.MRP) : '');
+    setPRetail(p.Retail_Price > 0 ? String(p.Retail_Price) : '');
+    setPMech(p.Mechanic_Price > 0 ? String(p.Mechanic_Price) : '');
+    setPPurchase(p.Purchase_Price > 0 ? String(p.Purchase_Price) : '');
     setPCurrentStock(String(p.Current_Stock));
     setPMin(String(p.Minimum_Stock));
     setPImageUrl(p.Image_URL || '');
@@ -427,6 +569,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setPName('');
     setPSku('');
     setPCat('Brakes');
+    setPBrand('');
     setPMrp('');
     setPRetail('');
     setPMech('');
@@ -593,14 +736,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setProductFormFeedback(null);
     setSavingProduct(true);
     try {
+      const parseOptionalPrice = (raw: string): number | undefined => {
+        const trimmed = raw.trim();
+        if (!trimmed) return editingId ? undefined : 0;
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : editingId ? undefined : 0;
+      };
       const payload = {
         Product_Name: pName,
         SKU: pSku,
         Category: pCat,
-        MRP: Number(pMrp || 0),
-        Retail_Price: Number(pRetail || 0),
-        Mechanic_Price: Number(pMech || 0),
-        Purchase_Price: Number(pPurchase || 0),
+        Brand: pBrand.trim(),
+        MRP: parseOptionalPrice(pMrp),
+        Retail_Price: parseOptionalPrice(pRetail),
+        Mechanic_Price: parseOptionalPrice(pMech),
+        Purchase_Price: parseOptionalPrice(pPurchase),
         Current_Stock: Number(pCurrentStock || 0),
         Minimum_Stock: Number(pMin || 5),
         Status: 'ACTIVE',
@@ -635,8 +785,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  async function handleSyncToGoogleSheets(e: FormEvent) {
-    e.preventDefault();
+  async function runSyncToGoogleSheets(testLimit = 0) {
     setBanner(null);
     setSheetsSyncFeedback(null);
 
@@ -648,11 +797,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       return;
     }
 
+    if (!sheetUsername.trim() || !sheetPassword) {
+      const msg = 'Enter your Google Sheet Owner username and password before syncing.';
+      setSheetsSyncFeedback({ type: 'err', text: msg });
+      setBanner({ type: 'err', text: msg });
+      return;
+    }
+
     setSyncingSheets(true);
     setSyncProgress({
       step: 'auth',
       percent: 5,
-      message: 'Connecting to Google Apps Script...',
+      message:
+        testLimit > 0
+          ? `Connecting to Google Apps Script for ${testLimit}-product test sync...`
+          : 'Connecting to Google Apps Script...',
     });
 
     try {
@@ -663,6 +822,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           appsScriptUrl: trimmedUrl,
           sheetUsername: sheetUsername.trim(),
           sheetPassword,
+          testLimit,
           stream: true,
         }),
       });
@@ -673,12 +833,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         const decoder = new TextDecoder();
         let buffer = '';
         let completedData: {
+          added?: number;
           updated?: number;
           inserted?: number;
+          unchanged?: number;
+          skipped?: number;
+          failed?: number;
+          errors?: string[];
           uploadedImages?: number;
           imageErrors?: string[];
           syncedSales?: number;
           ownerAutoClaimed?: boolean;
+          testLimit?: number;
         } | null = null;
 
         while (true) {
@@ -699,12 +865,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               message?: string;
               current?: number;
               total?: number;
+              added?: number;
               updated?: number;
               inserted?: number;
+              unchanged?: number;
+              skipped?: number;
+              failed?: number;
+              errors?: string[];
               uploadedImages?: number;
               imageErrors?: string[];
               syncedSales?: number;
               ownerAutoClaimed?: boolean;
+              testLimit?: number;
               error?: string;
             };
 
@@ -725,12 +897,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 total: evt.total,
               });
               completedData = {
+                added: evt.added ?? evt.inserted ?? 0,
                 updated: evt.updated || 0,
-                inserted: evt.inserted || 0,
+                inserted: evt.inserted ?? evt.added ?? 0,
+                unchanged: evt.unchanged || 0,
+                skipped: evt.skipped || 0,
+                failed: evt.failed || 0,
+                errors: Array.isArray(evt.errors) ? evt.errors : [],
                 uploadedImages: evt.uploadedImages || 0,
                 imageErrors: evt.imageErrors || [],
                 syncedSales: evt.syncedSales || 0,
                 ownerAutoClaimed: Boolean(evt.ownerAutoClaimed),
+                testLimit: evt.testLimit || 0,
               };
             } else if (evt.type === 'error' || evt.ok === false) {
               throw new Error(evt.error || 'Google Sheets sync failed');
@@ -746,32 +924,52 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           completedData.imageErrors && completedData.imageErrors.length > 0
             ? ` (${completedData.imageErrors.length} photo warning: ${completedData.imageErrors[0]})`
             : '';
+        const errNote =
+          completedData.errors && completedData.errors.length > 0
+            ? ` Row errors: ${completedData.errors.slice(0, 3).join(' | ')}`
+            : '';
         const claimNote = completedData.ownerAutoClaimed
           ? ' Owner account initialized in Google Sheet.'
           : '';
-        const successMsg = `Google Sheet updated: ${completedData.inserted} added, ${completedData.updated} updated, ${completedData.uploadedImages} images uploaded to Drive.${claimNote}${warnNote}`;
-        setSheetsSyncFeedback({ type: 'ok', text: successMsg });
-        setBanner({ type: 'ok', text: successMsg });
-        setSheetPassword('');
+        const prefix = completedData.testLimit && completedData.testLimit > 0
+          ? `Test Sync (${completedData.testLimit} products): `
+          : 'Google Sheet updated: ';
+        const successMsg = `${prefix}${completedData.added ?? completedData.inserted ?? 0} added, ${completedData.updated ?? 0} updated, ${completedData.unchanged ?? 0} unchanged, ${completedData.skipped ?? 0} skipped, ${completedData.failed ?? 0} failed, ${completedData.uploadedImages ?? 0} images uploaded to Drive.${claimNote}${warnNote}${errNote}`;
+        const hasFailures = (completedData.failed ?? 0) > 0;
+        setSheetsSyncFeedback({ type: hasFailures ? 'err' : 'ok', text: successMsg });
+        setBanner({ type: hasFailures ? 'err' : 'ok', text: successMsg });
+        if (testLimit === 0 && !hasFailures) {
+          setSheetPassword('');
+        }
         loadAll();
       } else {
         const data = await safeJson<{
           ok?: boolean;
+          added?: number;
           inserted?: number;
           updated?: number;
+          unchanged?: number;
+          skipped?: number;
+          failed?: number;
+          errors?: string[];
           uploadedImages?: number;
           error?: string;
         }>(res);
-        if (!data.ok) throw new Error(data.error || 'Google Sheets sync failed');
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `Google Sheets sync failed (HTTP ${res.status}).`);
+        }
         setSyncProgress({
           step: 'done',
           percent: 100,
           message: 'Google Sheet synchronization complete.',
         });
-        const successMsg = `Google Sheet updated: ${data.inserted} added, ${data.updated} updated, ${data.uploadedImages} images uploaded to Drive.`;
-        setSheetsSyncFeedback({ type: 'ok', text: successMsg });
-        setBanner({ type: 'ok', text: successMsg });
-        setSheetPassword('');
+        const errNote = data.errors && data.errors.length > 0 ? ` Row errors: ${data.errors.slice(0, 3).join(' | ')}` : '';
+        const successMsg = `Google Sheet updated: ${data.added ?? data.inserted ?? 0} added, ${data.updated ?? 0} updated, ${data.unchanged ?? 0} unchanged, ${data.skipped ?? 0} skipped, ${data.failed ?? 0} failed, ${data.uploadedImages ?? 0} images uploaded to Drive.${errNote}`;
+        setSheetsSyncFeedback({ type: (data.failed ?? 0) > 0 ? 'err' : 'ok', text: successMsg });
+        setBanner({ type: (data.failed ?? 0) > 0 ? 'err' : 'ok', text: successMsg });
+        if (testLimit === 0 && (data.failed ?? 0) === 0) {
+          setSheetPassword('');
+        }
         loadAll();
       }
     } catch (err) {
@@ -784,13 +982,26 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
+  async function handleSyncToGoogleSheets(e: FormEvent) {
+    e.preventDefault();
+    await runSyncToGoogleSheets(0);
+  }
+
   async function handleDownloadExcel(endpoint: string, filename: string) {
     setDownloadingExcel(true);
     setBanner(null);
     try {
       const res = await fetch(endpoint, {
-        headers: { Authorization: `Bearer ${session.token}` },
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'KMSAutoClient',
+          ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
+        },
       });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
       if (!res.ok) {
         throw new Error('Failed to generate Excel file.');
       }
@@ -807,6 +1018,35 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Download failed' });
     } finally {
       setDownloadingExcel(false);
+    }
+  }
+
+  function handleDownloadInventoryCsv() {
+    if (products.length === 0) {
+      setBanner({ type: 'err', text: 'No inventory products available to export yet.' });
+      return;
+    }
+    try {
+      const csvContent = buildInventoryCsv(products);
+      const filename = formatInventoryCsvFilename();
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBanner({
+        type: 'ok',
+        text: `Downloaded CSV for ${products.length} inventory item${products.length === 1 ? '' : 's'} (${filename}).`,
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to generate inventory CSV.',
+      });
     }
   }
 
@@ -1498,30 +1738,46 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  async function handleConnectZoho() {
+  async function startZohoOAuthFlow(isReconnect: boolean) {
     setBanner(null);
     setZohoFeedback(null);
     setZohoAuthUrl(null);
-    setZohoBusy('connect');
+    setZohoBusy(isReconnect ? 'reconnect' : 'connect');
     try {
-      const res = await fetch(
-        `/api/owner/zoho/auth-url?region=${encodeURIComponent(zohoRegion)}&origin=${encodeURIComponent(window.location.origin)}`,
-        {
-          headers: authHeaders(),
-        }
-      );
-      const data = await safeJson<{ ok?: boolean; url?: string; error?: string }>(res);
+      const targetRegion = zohoRegion || 'in';
+      const res = isReconnect
+        ? await fetch('/api/owner/zoho/reconnect', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: authHeaders(),
+            body: JSON.stringify({ region: targetRegion }),
+          })
+        : await fetch(
+            `/api/owner/zoho/auth-url?region=${encodeURIComponent(targetRegion)}&origin=${encodeURIComponent(window.location.origin)}`,
+            {
+              credentials: 'same-origin',
+              headers: authHeaders(),
+            }
+          );
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<{ ok?: boolean; url?: string; error?: string; accountsBase?: string }>(res);
       if (!data.ok || !data.url) {
-        throw new Error(data.error || 'Could not start Zoho Books connection.');
+        throw new Error(data.error || 'Could not start Zoho Books authorization.');
       }
       setZohoAuthUrl(data.url);
+      if (isReconnect) {
+        setZohoVerification(null);
+      }
       const popup = window.open(data.url, 'zoho_oauth_popup', 'width=640,height=740');
       if (!popup) {
-        const msg = 'Popup was blocked by browser. Click the direct link below to connect Zoho Books.';
+        const msg = 'Popup was blocked by browser. Click the direct authorization link below to connect the Zoho India account (User ID: 60057355184) owning Organization 60057355319.';
         setZohoFeedback({ type: 'err', text: msg });
         setBanner({ type: 'err', text: msg });
       } else {
-        const successMsg = 'Zoho login window opened. Complete authorization to connect.';
+        const successMsg = `Zoho login window opened (${data.accountsBase || 'https://accounts.zoho.in'}). Authorize the Zoho India account (User ID: 60057355184) owning Organization 60057355319.`;
         setZohoFeedback({ type: 'ok', text: successMsg });
       }
     } catch (err) {
@@ -1531,6 +1787,14 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     } finally {
       setZohoBusy(null);
     }
+  }
+
+  function handleConnectZoho() {
+    return startZohoOAuthFlow(false);
+  }
+
+  function handleReconnectZoho() {
+    return startZohoOAuthFlow(true);
   }
 
   async function handleSelectZohoOrg(organizationId: string) {
@@ -1581,6 +1845,225 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setZohoBusy(null);
     }
   }
+
+  async function handlePushProductsToZoho() {
+    setBanner(null);
+    setZohoFeedback(null);
+    setLastPushResult(null);
+    setZohoBusy('push-items');
+    try {
+      const res = await fetch('/api/owner/zoho/sync-items', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<ZohoPushResult>(res);
+      setLastPushResult(data);
+      if (!data.ok) {
+        const msg =
+          data.error ||
+          `Push failed: ${data.created} created, ${data.updated} updated, ${data.skipped} skipped, ${data.failed} failed.`;
+        setZohoFeedback({ type: 'err', text: msg });
+        setBanner({ type: 'err', text: msg });
+        return;
+      }
+      const okMsg =
+        data.notice ||
+        `Zoho Books push complete: ${data.created} created, ${data.updated} updated, ${data.skipped} skipped, ${data.failed} failed.`;
+      setZohoFeedback({ type: 'ok', text: okMsg });
+      setBanner({ type: 'ok', text: okMsg });
+      loadAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to push products to Zoho Books.';
+      setZohoFeedback({ type: 'err', text: msg });
+      setBanner({ type: 'err', text: msg });
+    } finally {
+      setZohoBusy(null);
+    }
+  }
+
+  async function handleOpenPullFromZohoPreview(overrideApproved?: ZohoApprovedImportFields) {
+    const nextApproved = overrideApproved || {
+      retailPrice: false,
+      mechanicPrice: false,
+      purchasePrice: false,
+      currentStock: false,
+      minimumStock: false,
+      imageUrl: false,
+    };
+    if (!overrideApproved) {
+      setApprovedImportFields(nextApproved);
+      setPullPreviewFilter('ALL');
+      setPullPreviewSearch('');
+      setPullPreviewPage(1);
+      setPullPreviewShowAll(false);
+    }
+    setPullModalOpen(true);
+    setPullPreviewLoading(true);
+    setPullPreviewError(null);
+    try {
+      const res = await fetch('/api/owner/zoho/pull-items/preview', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+        body: JSON.stringify({ approvedFields: nextApproved }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<ZohoPullPreviewResponse>(res);
+      if (!res.ok || !data.ok || !data.preview) {
+        throw new Error(data.error || 'Failed to preview Zoho Books products.');
+      }
+      setPullPreviewData(data.preview);
+    } catch (err) {
+      setPullPreviewError(
+        err instanceof Error ? err.message : 'Unable to fetch Zoho Books preview.'
+      );
+    } finally {
+      setPullPreviewLoading(false);
+    }
+  }
+
+  async function handleToggleApprovedImportField(fieldKey: ZohoProtectedFieldKey) {
+    const updated: ZohoApprovedImportFields = {
+      ...approvedImportFields,
+      [fieldKey]: !approvedImportFields[fieldKey],
+    };
+    setApprovedImportFields(updated);
+    await handleOpenPullFromZohoPreview(updated);
+  }
+
+  async function handleApproveAndApplyZohoPull() {
+    setPullApplying(true);
+    setPullPreviewError(null);
+    try {
+      const res = await fetch('/api/owner/zoho/pull-items', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          confirmed: true,
+          approvedFields: approvedImportFields,
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<{
+        ok?: boolean;
+        organizationId?: string;
+        pagesFetched?: number;
+        totalZohoItems?: number;
+        activeCount?: number;
+        inactiveCount?: number;
+        inserted?: number;
+        updated?: number;
+        matched?: number;
+        unchanged?: number;
+        skipped?: number;
+        failed?: number;
+        duplicateConflictCount?: number;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to apply Zoho Books product import.');
+      }
+      const summaryMsg = `Zoho → KMS full import complete (Org ${data.organizationId || '60057355319'}, ${data.pagesFetched ?? 1} page(s), ${data.totalZohoItems ?? 0} Zoho items · ${data.activeCount ?? 0} Active / ${data.inactiveCount ?? 0} Inactive): ${data.inserted ?? 0} New, ${data.matched ?? 0} Matched (${data.updated ?? 0} Updated), ${data.skipped ?? 0} Skipped, ${data.failed ?? 0} Failed, ${data.duplicateConflictCount ?? 0} Duplicate Conflicts.`;
+      setBanner({ type: 'ok', text: summaryMsg });
+      setZohoFeedback({ type: 'ok', text: summaryMsg });
+      setPullModalOpen(false);
+      loadAll();
+    } catch (err) {
+      setPullPreviewError(
+        err instanceof Error ? err.message : 'Failed to import products from Zoho Books.'
+      );
+    } finally {
+      setPullApplying(false);
+    }
+  }
+
+  async function handleTestZohoConnection() {
+    setBanner(null);
+    setZohoFeedback(null);
+    setZohoBusy('test');
+    try {
+      const res = await fetch('/api/owner/zoho/test-connection', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<ZohoLiveVerificationView>(res);
+      setZohoVerification({
+        ...data,
+        checkedAt: new Date().toISOString(),
+      });
+      if (!data.ok || !data.verified) {
+        throw new Error(data.error || 'Zoho Books live verification failed.');
+      }
+      const okMsg = `Zoho Books live connection verified — ${data.connectedOrganizationName || 'Organization'} (${data.connectedOrganizationId || '60057355319'} · ${data.currencyCode || 'INR'}) via ${data.accountsBase || 'https://accounts.zoho.in'}.`;
+      setZohoFeedback({ type: 'ok', text: okMsg });
+      setBanner({ type: 'ok', text: okMsg });
+      loadAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Zoho Books live verification failed.';
+      setZohoFeedback({ type: 'err', text: msg });
+      setBanner({ type: 'err', text: msg });
+      loadAll();
+    } finally {
+      setZohoBusy(null);
+    }
+  }
+
+  async function handleRunSyncAudit() {
+    setShowAuditPanel(true);
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const res = await fetch('/api/owner/products/sync-audit', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<MasterSyncAuditResponse & { error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Unable to run Master Product Synchronization Audit.');
+      }
+      setAuditData(data);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Master Product Synchronization Audit failed.');
+    } finally {
+      setAuditLoading(false);
+    }
+  }
+
+  const filteredAuditRows = useMemo(() => {
+    if (!auditData) return [];
+    const q = auditQuery.trim().toLowerCase();
+    return auditData.rows.filter((r) => {
+      if (auditFilter === 'ISSUES' && r.auditStatus === 'MATCHED') return false;
+      if (auditFilter === 'MATCHED' && r.auditStatus !== 'MATCHED') return false;
+      if (q) {
+        const hay = `${r.sku} ${r.productName} ${r.productId}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [auditData, auditFilter, auditQuery]);
 
   async function copyZohoRedirectUri(uri: string) {
     try {
@@ -1767,7 +2250,28 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     targets: { kms: boolean; googleSheets: boolean; zohoBooks: boolean },
     isRetry = false
   ) {
-    if (itemsToProcess.length === 0 || !targetCat.trim()) return;
+    const cleanTargetCat = targetCat.trim();
+    if (!cleanTargetCat) {
+      const msg = 'Destination category is required.';
+      setBulkFatalError(msg);
+      setBanner({ type: 'err', text: msg });
+      return;
+    }
+    if (!Array.isArray(itemsToProcess) || itemsToProcess.length === 0) {
+      const msg = 'Select at least one product to update.';
+      setBulkFatalError(msg);
+      setBanner({ type: 'err', text: msg });
+      return;
+    }
+    const missingIdItem = itemsToProcess.find(
+      (item) => typeof item?.Product_ID !== 'string' || !item.Product_ID.trim()
+    );
+    if (missingIdItem) {
+      const msg = `Cannot update "${missingIdItem.Product_Name || 'selected product'}": Product_ID is missing.`;
+      setBulkFatalError(msg);
+      setBanner({ type: 'err', text: msg });
+      return;
+    }
     const BATCH_SIZE = 20;
     const totalBatches = Math.ceil(itemsToProcess.length / BATCH_SIZE);
 
@@ -1864,6 +2368,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
           if (!res.ok || !data.ok || !Array.isArray(data.results)) {
             const errMsg = data.error || `Batch ${b + 1} failed (HTTP ${res.status}).`;
+            setBulkFatalError(errMsg);
             for (const item of slice) {
               const prev = resultMap.get(item.Product_ID);
               if (!prev) continue;
@@ -2270,6 +2775,26 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 value={`₹${summary.stockCostValue.toFixed(0)}`}
                 sub={`Retail: ₹${summary.stockRetailValue.toFixed(0)}`}
               />
+            </div>
+
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Offline Inventory Reporting
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  Export the current inventory ({products.length} spare part{products.length === 1 ? '' : 's'}) with pricing and stock values as a CSV file.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loading || products.length === 0}
+                onClick={handleDownloadInventoryCsv}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                Download Inventory CSV
+              </button>
             </div>
 
             {newOrdersCount > 0 && (
@@ -2680,7 +3205,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
                     <div className="text-xs font-bold text-red-800 dark:text-red-200">
-                      Zoho Books API Connection Error
+                      Google Sheets Product API Connection Error
                     </div>
                     <div className="text-xs text-red-700 dark:text-red-300">{productsError}</div>
                   </div>
@@ -2699,9 +3224,30 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     onClick={() => setTab('users')}
                     className="min-h-[38px] px-3 rounded-xl border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 text-xs font-bold cursor-pointer"
                   >
-                    Connect Zoho Books →
+                    Google Sheets Settings →
                   </button>
                 </div>
+              </div>
+            )}
+
+            {pricingNotice && !productsError && (
+              <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                      Purchase &amp; Mechanic Prices Not Loaded from Public Feed
+                    </div>
+                    <div className="text-xs text-amber-800 dark:text-amber-300">{pricingNotice}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('users')}
+                  className="min-h-[38px] px-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-white dark:bg-zinc-900 text-amber-800 dark:text-amber-300 text-xs font-bold cursor-pointer"
+                >
+                  Google Sheets Settings →
+                </button>
               </div>
             )}
 
@@ -2720,11 +3266,51 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 )}
                 <button
                   type="button"
+                  disabled={pullPreviewLoading || pullApplying}
+                  onClick={() => handleOpenPullFromZohoPreview()}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  {pullPreviewLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                  PULL PRODUCTS FROM ZOHO
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (showAuditPanel) {
+                      setShowAuditPanel(false);
+                    } else {
+                      handleRunSyncAudit();
+                    }
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  <Scale className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                  {showAuditPanel ? 'Hide Sync Audit' : 'Master Sync Audit'}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowCategoryPanel((v) => !v)}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
                 >
                   <FolderKanban className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
                   {showCategoryPanel ? 'Hide Categories' : `Categories (${categoryBreakdown.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMechanicImportModal(true)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-amber-600 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  Import Mechanic Price Excel
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || products.length === 0}
+                  onClick={handleDownloadInventoryCsv}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                  Download Inventory CSV
                 </button>
                 <button
                   type="button"
@@ -2750,6 +3336,287 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </button>
               </div>
             </div>
+
+            {showAuditPanel && (
+              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold flex items-center gap-2">
+                      <Scale className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                      Master Product Synchronization Audit (12-Field Read-Only Comparison)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                      Compares KMS Local Storage, Google Sheets, and Zoho Books across ONLY the 12 core product fields without altering any records or financial values.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={auditLoading}
+                      onClick={handleRunSyncAudit}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {auditLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                      {auditLoading ? 'Auditing...' : 'Run Audit'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingExcel}
+                      onClick={() =>
+                        handleDownloadExcel(
+                          '/api/owner/products/sync-audit/excel',
+                          'KMS_Master_Sync_Audit.xlsx'
+                        )
+                      }
+                      className="min-h-[38px] px-3.5 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export Audit Excel (.xlsx)
+                    </button>
+                  </div>
+                </div>
+
+                {auditError && (
+                  <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs font-semibold text-red-800 dark:text-red-300">
+                    {auditError}
+                  </div>
+                )}
+
+                {auditData && (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/60">
+                        <div className="font-bold text-slate-900 dark:text-white">KMS Local Storage</div>
+                        <div className="font-mono text-emerald-700 dark:text-emerald-400 mt-1">
+                          Active · {auditData.sources.kmsLocal.count} products
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/60">
+                        <div className="font-bold text-slate-900 dark:text-white">Google Sheets</div>
+                        <div
+                          className={`font-mono mt-1 ${
+                            auditData.sources.googleSheets.reachable
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {auditData.sources.googleSheets.reachable
+                            ? `Connected · ${auditData.sources.googleSheets.count} products`
+                            : auditData.sources.googleSheets.error || 'Not configured'}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/60">
+                        <div className="font-bold text-slate-900 dark:text-white">Zoho Books</div>
+                        <div
+                          className={`font-mono mt-1 ${
+                            auditData.sources.zohoBooks.reachable
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {auditData.sources.zohoBooks.reachable
+                            ? `Connected · ${auditData.sources.zohoBooks.count} products`
+                            : auditData.sources.zohoBooks.error || 'Not connected'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800">
+                        <div className="text-slate-500 dark:text-zinc-400">Unique SKUs</div>
+                        <div className="text-lg font-extrabold font-mono mt-0.5">{auditData.summary.totalUniqueProducts}</div>
+                      </div>
+                      <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/20">
+                        <div className="text-emerald-800 dark:text-emerald-300">Matched</div>
+                        <div className="text-lg font-extrabold font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          {auditData.summary.matchedCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/20">
+                        <div className="text-amber-800 dark:text-amber-300">Mismatches / Missing</div>
+                        <div className="text-lg font-extrabold font-mono text-amber-700 dark:text-amber-400 mt-0.5">
+                          {auditData.summary.mismatchCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800">
+                        <div className="text-slate-500 dark:text-zinc-400">Fields Compared</div>
+                        <div className="text-lg font-extrabold font-mono mt-0.5">{auditData.auditFields.length} / 12</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      {auditData.auditFields.map((f) => {
+                        const count = auditData.summary.fieldMismatchCounts[f.key] || 0;
+                        return (
+                          <span
+                            key={f.key}
+                            className={`px-2.5 py-1 rounded-lg border font-mono ${
+                              count > 0
+                                ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 font-bold'
+                                : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400'
+                            }`}
+                          >
+                            {f.label}: {count}
+                          </span>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="relative flex-1 max-w-sm">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={auditQuery}
+                          onChange={(e) => setAuditQuery(e.target.value)}
+                          placeholder="Filter audit by SKU, Product ID, or Name..."
+                          className="w-full min-h-[38px] pl-9 pr-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1.5 text-xs">
+                        {(
+                          [
+                            { id: 'ALL', label: `All (${auditData.rows.length})` },
+                            { id: 'ISSUES', label: `Issues (${auditData.summary.mismatchCount})` },
+                            { id: 'MATCHED', label: `Matched (${auditData.summary.matchedCount})` },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setAuditFilter(opt.id)}
+                            className={`min-h-[34px] px-3 rounded-lg font-semibold cursor-pointer ${
+                              auditFilter === opt.id
+                                ? 'bg-emerald-700 text-white'
+                                : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border border-slate-200 dark:border-zinc-800 rounded-xl overflow-x-auto max-h-[440px] overflow-y-auto">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400">
+                          <tr>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Product ID / SKU</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Audit Status</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">System</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Product Name</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Category</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Brand</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">MRP</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Retail Price</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Mechanic Price</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Purchase Cost</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Stock Quantity</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Minimum Stock</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Product Status</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Product Image</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                          {filteredAuditRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={14} className="py-6 px-4 text-center text-slate-500 dark:text-zinc-400">
+                                No products match the active audit filter.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredAuditRows.flatMap((row) => {
+                              const systems = [
+                                { key: 'KMS Local', snap: row.kms },
+                                { key: 'Google Sheets', snap: row.googleSheets },
+                                { key: 'Zoho Books', snap: row.zohoBooks },
+                              ] as const;
+                              const isMismatch = (fieldKey: typeof auditData.auditFields[number]['key']) =>
+                                row.mismatchFields.includes(fieldKey);
+
+                              return systems.map((sys, sysIdx) => (
+                                <tr
+                                  key={`${row.sku}-${sys.key}`}
+                                  className={sysIdx === 0 ? 'border-t-2 border-slate-200 dark:border-zinc-700' : ''}
+                                >
+                                  {sysIdx === 0 && (
+                                    <td rowSpan={3} className="py-2 px-3 align-top font-mono font-bold whitespace-nowrap">
+                                      <div>{row.sku}</div>
+                                      <div className="text-[10px] text-slate-400 font-normal">{row.productId}</div>
+                                    </td>
+                                  )}
+                                  {sysIdx === 0 && (
+                                    <td rowSpan={3} className="py-2 px-3 align-top whitespace-nowrap">
+                                      <div
+                                        className={`font-bold ${
+                                          row.auditStatus === 'MATCHED'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : row.auditStatus === 'MISSING'
+                                              ? 'text-amber-700 dark:text-amber-400'
+                                              : 'text-red-600 dark:text-red-400'
+                                        }`}
+                                      >
+                                        {row.auditStatus}
+                                      </div>
+                                      {row.mismatchFields.length > 0 && (
+                                        <div className="text-[10px] text-red-600 dark:text-red-400 mt-0.5 max-w-[160px] whitespace-normal">
+                                          {row.mismatchFields.join(', ')}
+                                        </div>
+                                      )}
+                                      {row.missingIn.length > 0 && (
+                                        <div className="text-[10px] text-amber-700 dark:text-amber-400 mt-0.5 max-w-[160px] whitespace-normal">
+                                          Missing: {row.missingIn.join(', ')}
+                                        </div>
+                                      )}
+                                    </td>
+                                  )}
+                                  <td className="py-1.5 px-3 font-semibold whitespace-nowrap text-slate-700 dark:text-zinc-300">
+                                    {sys.key}
+                                  </td>
+                                  <td className={`py-1.5 px-3 ${isMismatch('productName') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap ? sys.snap.productName : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 ${isMismatch('category') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap ? sys.snap.category : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 ${isMismatch('brand') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap ? sys.snap.brand || '—' : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('mrp') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.mrp !== null ? `₹${sys.snap.mrp}` : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('retailPrice') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.retailPrice !== null ? `₹${sys.snap.retailPrice}` : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('mechanicPrice') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.mechanicPrice !== null ? `₹${sys.snap.mechanicPrice}` : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('purchaseCost') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.purchaseCost !== null ? `₹${sys.snap.purchaseCost}` : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('stockQuantity') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.stockQuantity !== null ? sys.snap.stockQuantity : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 text-right font-mono ${isMismatch('minimumStock') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap && sys.snap.minimumStock !== null ? sys.snap.minimumStock : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 font-mono ${isMismatch('status') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap ? sys.snap.status : '—'}
+                                  </td>
+                                  <td className={`py-1.5 px-3 font-mono ${isMismatch('image') ? 'text-red-600 dark:text-red-400 font-bold' : ''}`}>
+                                    {sys.snap ? (sys.snap.image ? 'Present' : 'Missing') : '—'}
+                                  </td>
+                                </tr>
+                              ));
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {showCategoryPanel && (
               <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
@@ -2852,6 +3719,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <Download className="w-4 h-4" />
                     Export Current Stock (.xlsx)
                   </button>
+                  <button
+                    type="button"
+                    disabled={loading || products.length === 0}
+                    onClick={handleDownloadInventoryCsv}
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-4 h-4" />
+                    Export Current Inventory (.csv)
+                  </button>
                   <label className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer">
                     <Upload className="w-4 h-4" />
                     {importingExcel ? 'Uploading Excel...' : 'Choose Excel / CSV File'}
@@ -2866,7 +3742,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </div>
 
                 <div className="text-xs text-slate-500 dark:text-zinc-400 font-mono bg-slate-50 dark:bg-zinc-950/60 border border-slate-200 dark:border-zinc-800 rounded-xl px-3.5 py-2.5 overflow-x-auto">
-                  Required: Product_Name, SKU · Optional: Category, MRP, Retail_Price, Mechanic_Price, Purchase_Price, Current_Stock, Minimum_Stock, Status, Image_URL
+                  Required: Product_Name, SKU · Optional: Category, Brand, MRP, Retail_Price, Mechanic_Price, Purchase_Price, Current_Stock, Minimum_Stock, Status, Image_URL
                 </div>
 
                 {excelFeedback && (
@@ -2900,10 +3776,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 <InputField label="Product Name" value={pName} onChange={setPName} required />
                 <InputField label="SKU" value={pSku} onChange={setPSku} required />
                 <InputField label="Category" value={pCat} onChange={setPCat} required />
-                <InputField label="MRP (₹)" type="number" value={pMrp} onChange={setPMrp} required />
-                <InputField label="Retail Price (₹)" type="number" value={pRetail} onChange={setPRetail} required />
-                <InputField label="Mechanic Price (₹)" type="number" value={pMech} onChange={setPMech} required />
-                <InputField label="Purchase Price (₹)" type="number" value={pPurchase} onChange={setPPurchase} required />
+                <InputField label="Brand (Optional)" value={pBrand} onChange={setPBrand} placeholder="e.g. Castrol / Honda" />
+                <InputField label="MRP (₹)" type="number" value={pMrp} onChange={setPMrp} required={!editingId} />
+                <InputField label="Retail Price (₹)" type="number" value={pRetail} onChange={setPRetail} required={!editingId} />
+                <InputField label="Mechanic Price (₹)" type="number" value={pMech} onChange={setPMech} placeholder={editingId ? 'Leave blank to keep existing' : undefined} required={!editingId} />
+                <InputField label="Purchase Price (₹)" type="number" value={pPurchase} onChange={setPPurchase} placeholder={editingId ? 'Leave blank to keep existing' : undefined} required={!editingId} />
                 <InputField label="Current Stock" type="number" value={pCurrentStock} onChange={setPCurrentStock} />
                 <InputField label="Minimum Stock Alert" type="number" value={pMin} onChange={setPMin} />
                 <div className="sm:col-span-2 lg:col-span-4 pt-2 border-t border-slate-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-end gap-4">
@@ -3149,6 +4026,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <th className="py-3.5 px-4 font-semibold text-right">Purchase</th>
                     <th className="py-3.5 px-4 font-semibold text-right">Mechanic</th>
                     <th className="py-3.5 px-4 font-semibold text-right">Retail</th>
+                    <th className="py-3.5 px-4 font-semibold text-right">MRP</th>
                     <th className="py-3.5 px-4 font-semibold text-right">Stock</th>
                     <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
                   </tr>
@@ -3156,12 +4034,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
                   {filteredProducts.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 px-4 text-center text-slate-500 dark:text-zinc-400 space-y-2">
+                      <td colSpan={8} className="py-10 px-4 text-center text-slate-500 dark:text-zinc-400 space-y-2">
                         <div>
                           {productsError
-                            ? 'Unable to load products from Zoho Books.'
+                            ? 'Unable to load products from Google Sheets.'
                             : products.length === 0
-                              ? 'No products returned by Zoho Books.'
+                              ? 'No products returned by Google Sheets.'
                               : productQuery.trim() || productCategoryFilter !== 'ALL'
                                 ? 'No spare parts match the active category/search filters.'
                                 : 'No spare parts match this photo filter.'}
@@ -3226,16 +4104,32 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                                 <div className="font-bold text-sm text-slate-900 dark:text-white">{p.Product_Name}</div>
                                 <div className="font-mono text-slate-500 dark:text-zinc-400">
                                   {p.SKU} · {p.Category}
+                                  {p.Brand ? ` · ${p.Brand}` : ''}
                                   {p.Zoho_Item_ID ? ` · Zoho:${p.Zoho_Item_ID}` : ''}
                                 </div>
                               </div>
                             </div>
                           </td>
-                          <td className="py-3 px-4 text-right font-mono">₹{p.Purchase_Price.toFixed(2)}</td>
-                          <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                            ₹{p.Mechanic_Price.toFixed(2)}
+                          <td className="py-3 px-4 text-right font-mono font-semibold">
+                            {p.Purchase_Price > 0 ? (
+                              <span>₹{p.Purchase_Price.toFixed(2)}</span>
+                            ) : (
+                              <span className="text-amber-600 dark:text-amber-400 text-xs">Not Set</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-semibold">
+                            {p.Mechanic_Price > 0 ? (
+                              <span className="text-emerald-700 dark:text-emerald-400">
+                                ₹{p.Mechanic_Price.toFixed(2)}
+                              </span>
+                            ) : (
+                              <span className="text-amber-600 dark:text-amber-400 text-xs">Not Set</span>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right font-mono">₹{p.Retail_Price.toFixed(2)}</td>
+                          <td className="py-3 px-4 text-right font-mono text-slate-600 dark:text-zinc-300">
+                            ₹{p.MRP.toFixed(2)}
+                          </td>
                           <td className="py-3 px-4 text-right font-mono font-bold">
                             <span
                               className={
@@ -3334,7 +4228,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between text-xs font-bold">
                             <span>Complete Preview ({selectedProductsList.length} selected products)</span>
                             <span className="text-emerald-700 dark:text-emerald-400">
-                              Prices, GST, HSN, stock &amp; images stay preserved
+                              Prices, stock &amp; images stay preserved
                             </span>
                           </div>
                           <div className="max-h-64 overflow-y-auto">
@@ -3451,8 +4345,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           />
                           <span>
                             I confirm updating ONLY the category of all {selectedProductsList.length} selected
-                            product(s) to &ldquo;{bulkTargetCategory.trim()}&rdquo; while preserving prices, GST,
-                            HSN, stock, and images.
+                            product(s) to &ldquo;{bulkTargetCategory.trim()}&rdquo; while preserving prices,
+                            stock, and images.
                           </span>
                         </label>
                       </>
@@ -5409,14 +6303,24 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   </div>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={syncingSheets}
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  {syncingSheets && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {syncingSheets ? 'Syncing to Google Sheet...' : 'Sync Products & Images to Google Sheet'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={syncingSheets}
+                    onClick={() => runSyncToGoogleSheets(2)}
+                    className="min-h-[44px] px-4 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-40 text-xs font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                  >
+                    Test Sync (2 Products)
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncingSheets}
+                    className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                  >
+                    {syncingSheets && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {syncingSheets ? 'Syncing to Google Sheet...' : 'Sync Products & Images to Google Sheet'}
+                  </button>
+                </div>
               </form>
 
               <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
@@ -5435,6 +6339,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       <Check className="w-3.5 h-3.5" /> Connected
                     </span>
                   )}
+                </div>
+
+                <div className="bg-slate-50 dark:bg-zinc-950/80 border border-slate-200 dark:border-zinc-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white">Zoho Account &amp; Organization Mapping</div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-400">Owner User ID authorizes Zoho Books; Organization ID identifies KMS Auto Traders.</div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300">
+                      User ID: <strong className="text-slate-900 dark:text-white">60057355184</strong>
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
+                      Organization ID: <strong className="text-emerald-900 dark:text-emerald-200">60057355319</strong>
+                    </span>
+                  </div>
                 </div>
 
                 {zohoStatus && !zohoStatus.configured && (
@@ -5483,6 +6402,60 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   </div>
                 )}
 
+                {zohoStatus?.diagnostics?.lastOAuthError && (
+                  <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl p-3.5 text-xs text-red-900 dark:text-red-200 space-y-2">
+                    <div className="font-bold flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Zoho OAuth Error: {zohoStatus.diagnostics.lastOAuthError.errorCode}
+                      </span>
+                      <span className="font-mono text-[11px]">
+                        {zohoStatus.diagnostics.lastOAuthError.accountsBase} · Source:{' '}
+                        {zohoStatus.diagnostics.lastOAuthError.tokenSource}
+                      </span>
+                    </div>
+                    <p>{zohoStatus.diagnostics.lastOAuthError.message}</p>
+                    {Array.isArray(zohoStatus.diagnostics.lastOAuthError.availableOrganizations) &&
+                      zohoStatus.diagnostics.lastOAuthError.availableOrganizations.length > 0 && (
+                        <div className="rounded-lg bg-white/80 dark:bg-zinc-950/60 border border-red-200 dark:border-red-900 p-2.5 space-y-1.5">
+                          <div className="font-bold text-[11px]">
+                            Organizations Returned by Connected Zoho Account (Required: 60057355319):
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {zohoStatus.diagnostics.lastOAuthError.availableOrganizations.map((org) => (
+                              <span
+                                key={org.organizationId}
+                                className="px-2 py-1 rounded border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 font-mono text-[11px]"
+                              >
+                                Name: {org.name} · Numeric ID: {org.organizationId}
+                              </span>
+                            ))}
+                          </div>
+                          <div className="text-[11px]">
+                            Sign out of the wrong Zoho account in your browser if needed, then click <strong>Reconnect Zoho Books</strong> to authorize the Zoho India account (User ID: <span className="font-mono font-bold">60057355184</span>) owning Organization <span className="font-mono font-bold">60057355319</span>.
+                          </div>
+                        </div>
+                      )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={zohoBusy !== null}
+                        onClick={handleTestZohoConnection}
+                        className="min-h-[36px] px-3 rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-xs font-bold cursor-pointer"
+                      >
+                        {zohoBusy === 'test' ? 'Verifying...' : 'Verify Live Connection'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={zohoBusy !== null}
+                        onClick={handleReconnectZoho}
+                        className="min-h-[36px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {zohoBusy === 'reconnect' ? 'Opening Zoho...' : 'Reconnect Zoho Books'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {zohoFeedback && (
                   <div
                     className={`p-3 rounded-xl border text-xs font-semibold ${
@@ -5494,6 +6467,146 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     {zohoFeedback.text}
                   </div>
                 )}
+
+                {zohoStatus?.diagnostics?.organizationMismatch && (
+                  <div className="bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-800 rounded-xl p-3.5 text-xs text-red-900 dark:text-red-200 space-y-1.5">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      Organization ID Mismatch (Required: {zohoStatus.enforcedOrganizationId || '60057355319'})
+                    </div>
+                    <p>
+                      Configured Organization ID ({zohoStatus.diagnostics.configuredOrganizationId || zohoStatus.diagnostics.envOrganizationId || 'none'}) does not match enforced Zoho Books Organization ID <span className="font-mono font-bold">60057355319</span>. Set <span className="font-mono font-bold">ZOHO_ORGANIZATION_ID=60057355319</span> in server Secrets and reconnect the Zoho India account (User ID: 60057355184) owning 60057355319.
+                    </p>
+                  </div>
+                )}
+
+                <div className="bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl p-3.5 text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                        Live Connection Verification (Enforced Org: {zohoStatus?.enforcedOrganizationId || '60057355319'})
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                        Read-only check: validates Cloud Run <span className="font-mono">ZOHO_ORGANIZATION_ID</span>, Zoho India OAuth refresh, and <span className="font-mono">/organizations</span> without altering products or Google Sheets.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={zohoBusy !== null}
+                      onClick={handleTestZohoConnection}
+                      className="min-h-[38px] px-3.5 rounded-lg bg-slate-900 dark:bg-zinc-800 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      {zohoBusy === 'test' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      {zohoBusy === 'test' ? 'Verifying...' : 'Verify Live Connection'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-[11px] font-mono">
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 px-2.5 py-2">
+                      <div className="text-slate-400 dark:text-zinc-500 uppercase text-[10px]">Zoho User ID</div>
+                      <div className="font-bold text-slate-800 dark:text-zinc-200 mt-0.5 truncate">
+                        {zohoVerification?.confirmedUserId || zohoStatus?.confirmedUserId || '60057355184'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-emerald-300 dark:border-emerald-800 px-2.5 py-2">
+                      <div className="text-emerald-700 dark:text-emerald-400 uppercase text-[10px] font-semibold">Numeric Org ID (Required: 60057355319)</div>
+                      <div className="font-bold text-slate-800 dark:text-zinc-200 mt-0.5 truncate">
+                        {zohoVerification?.verified
+                          ? zohoVerification.connectedOrganizationId
+                          : zohoStatus?.organizationId || 'Not verified'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 px-2.5 py-2">
+                      <div className="text-slate-400 dark:text-zinc-500 uppercase text-[10px]">Env ZOHO_ORGANIZATION_ID</div>
+                      <div className="font-bold text-slate-800 dark:text-zinc-200 mt-0.5">
+                        {zohoVerification?.envOrganizationId || zohoStatus?.diagnostics?.envOrganizationId || 'Not set'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 px-2.5 py-2">
+                      <div className="text-slate-400 dark:text-zinc-500 uppercase text-[10px]">Zoho Data Center</div>
+                      <div className="font-bold text-slate-800 dark:text-zinc-200 mt-0.5 truncate">
+                        {zohoVerification?.accountsBase || zohoStatus?.diagnostics?.accountsBase || 'https://accounts.zoho.in'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 px-2.5 py-2">
+                      <div className="text-slate-400 dark:text-zinc-500 uppercase text-[10px]">Zoho Org Name</div>
+                      <div className="font-bold text-slate-800 dark:text-zinc-200 mt-0.5 truncate">
+                        {zohoVerification?.verified
+                          ? zohoVerification.connectedOrganizationName
+                          : zohoStatus?.organizationName || 'Not verified'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {zohoVerification?.organizations && zohoVerification.organizations.length > 0 && (
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 p-2.5 space-y-1.5">
+                      <div className="font-bold text-[11px] text-slate-700 dark:text-zinc-300">
+                        Organizations Returned by Zoho Books API ({zohoVerification.organizations.length}):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {zohoVerification.organizations.map((org) => {
+                          const isRequired = org.organizationId === '60057355319';
+                          return (
+                            <span
+                              key={org.organizationId}
+                              className={`px-2 py-1 rounded border font-mono text-[11px] ${
+                                isRequired
+                                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 font-bold'
+                                  : 'border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400'
+                              }`}
+                            >
+                              {org.name} · ID: {org.organizationId} {isRequired ? '✓ Required' : '✗ Not 60057355319'}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {zohoVerification?.steps && (
+                    <div className="space-y-1.5 pt-1">
+                      {(
+                        [
+                          ['1. Cloud Run ZOHO_ORGANIZATION_ID', zohoVerification.steps.envOrgValidation],
+                          ['2. Zoho India OAuth Refresh Token', zohoVerification.steps.oauthRefresh],
+                          ['3. Zoho Books /organizations API', zohoVerification.steps.organizationsApi],
+                          ['4. Organization ID 60057355319 Match', zohoVerification.steps.organizationMatch],
+                        ] as Array<[string, ZohoVerificationStepView]>
+                      ).map(([label, step]) => (
+                        <div
+                          key={label}
+                          className={`flex flex-wrap items-start justify-between gap-2 rounded-lg border px-2.5 py-2 ${
+                            step.status === 'PASSED'
+                              ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-900 dark:text-emerald-200'
+                              : step.status === 'WARNING'
+                                ? 'border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/20 text-amber-900 dark:text-amber-200'
+                                : step.status === 'FAILED'
+                                  ? 'border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/20 text-red-900 dark:text-red-200'
+                                  : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-400'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-bold">{label}</div>
+                            <div className="text-[11px] opacity-90">{step.message}</div>
+                          </div>
+                          <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded border border-current/20 shrink-0">
+                            {step.status}
+                          </span>
+                        </div>
+                      ))}
+                      {zohoVerification.checkedAt && (
+                        <div className="text-[10px] text-slate-400 dark:text-zinc-500 font-mono text-right">
+                          Checked at {new Date(zohoVerification.checkedAt).toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {!zohoStatus?.connected ? (
                   <div className="space-y-3">
@@ -5545,7 +6658,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1.5">
-                          Zoho Books Organization
+                          Zoho Books Organization (Enforced: {zohoStatus.enforcedOrganizationId || '60057355319'})
                         </label>
                         <select
                           value={zohoStatus.organizationId}
@@ -5555,47 +6668,39 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         >
                           {zohoStatus.organizations.map((org) => (
                             <option key={org.organizationId} value={org.organizationId}>
-                              {org.name} ({org.currencyCode || 'INR'})
+                              {org.name} ({org.organizationId} · {org.currencyCode || 'INR'})
                             </option>
                           ))}
                         </select>
                       </div>
                       <div className="text-xs text-slate-500 dark:text-zinc-400 font-mono">
-                        {zohoStatus.lastSyncAt
-                          ? `Last sync: ${new Date(zohoStatus.lastSyncAt).toLocaleString()}`
-                          : `Connected: ${new Date(zohoStatus.connectedAt).toLocaleDateString()}`}
-                        {` · ${zohoStatus.syncedSalesCount} invoices synced`}
+                        <div>Org Name: {zohoStatus.organizationName || '—'} · Numeric ID: {zohoStatus.organizationId || '—'}</div>
+                        <div>
+                          {zohoStatus.lastSyncAt
+                            ? `Last sync: ${new Date(zohoStatus.lastSyncAt).toLocaleString()}`
+                            : `Connected: ${new Date(zohoStatus.connectedAt).toLocaleDateString()}`}
+                          {` · ${zohoStatus.syncedSalesCount} invoices synced`}
+                        </div>
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5">
                       <button
                         type="button"
-                        disabled={zohoBusy !== null}
-                        onClick={() =>
-                          handleZohoAction(
-                            '/api/owner/zoho/sync-items',
-                            'push-items',
-                            (d) => `Zoho Books items synced: ${d.created} created, ${d.updated} updated.`
-                          )
-                        }
-                        className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                        disabled={zohoBusy !== null || pullPreviewLoading || pullApplying}
+                        onClick={() => handleOpenPullFromZohoPreview()}
+                        className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
                       >
-                        {zohoBusy === 'push-items' ? 'Pushing Items...' : 'Push Products to Zoho'}
+                        {pullPreviewLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                        {pullPreviewLoading ? 'Loading Preview...' : 'PULL PRODUCTS FROM ZOHO'}
                       </button>
                       <button
                         type="button"
                         disabled={zohoBusy !== null}
-                        onClick={() =>
-                          handleZohoAction(
-                            '/api/owner/zoho/pull-items',
-                            'pull-items',
-                            (d) => `Imported from Zoho Books: ${d.inserted} added, ${d.updated} updated.`
-                          )
-                        }
+                        onClick={handlePushProductsToZoho}
                         className="min-h-[44px] px-4 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-40 text-xs font-bold whitespace-nowrap cursor-pointer"
                       >
-                        {zohoBusy === 'pull-items' ? 'Pulling Items...' : 'Pull Items from Zoho'}
+                        {zohoBusy === 'push-items' ? 'Pushing Items...' : 'Push Products to Zoho'}
                       </button>
                       <button
                         type="button"
@@ -5615,11 +6720,27 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       <button
                         type="button"
                         disabled={zohoBusy !== null}
+                        onClick={handleTestZohoConnection}
+                        className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 text-xs font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        {zohoBusy === 'test' ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={zohoBusy !== null}
+                        onClick={handleReconnectZoho}
+                        className="min-h-[44px] px-4 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-40 text-xs font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        {zohoBusy === 'reconnect' ? 'Reconnecting...' : 'Reconnect Zoho Books'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={zohoBusy !== null}
                         onClick={() =>
                           handleZohoAction(
                             '/api/owner/zoho/disconnect',
                             'disconnect',
-                            () => 'Disconnected from Zoho Books.'
+                            () => 'Disconnected from Zoho Books (existing KMS inventory preserved).'
                           )
                         }
                         className="min-h-[44px] px-3.5 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
@@ -5628,12 +6749,429 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         Disconnect
                       </button>
                     </div>
+
+                    {lastPushResult && (
+                      <div className="bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl p-3.5 text-xs space-y-2">
+                        <div className="flex flex-wrap items-center gap-3 font-mono font-bold">
+                          <span className="text-emerald-700 dark:text-emerald-400">Created: {lastPushResult.created}</span>
+                          <span className="text-slate-700 dark:text-zinc-300">Updated: {lastPushResult.updated}</span>
+                          <span className="text-amber-700 dark:text-amber-400">Skipped: {lastPushResult.skipped}</span>
+                          <span className="text-red-600 dark:text-red-400">Failed: {lastPushResult.failed}</span>
+                        </div>
+                        {lastPushResult.notice && (
+                          <div className="text-amber-800 dark:text-amber-300 font-medium">{lastPushResult.notice}</div>
+                        )}
+                        {lastPushResult.skippedItems && lastPushResult.skippedItems.length > 0 && (
+                          <div className="space-y-1 text-amber-800 dark:text-amber-300">
+                            <div className="font-bold">Skipped Reasons:</div>
+                            {lastPushResult.skippedItems.slice(0, 15).map((item, idx) => (
+                              <div key={`${item.productId}-${idx}`} className="font-mono text-[11px]">
+                                • {item.sku || item.productId} ({item.productName || 'Unnamed'}): {item.reason}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {lastPushResult.failedItems && lastPushResult.failedItems.length > 0 && (
+                          <div className="space-y-1 text-red-700 dark:text-red-300">
+                            <div className="font-bold">Failed Reasons:</div>
+                            {lastPushResult.failedItems.slice(0, 15).map((item, idx) => (
+                              <div key={`${item.productId}-${idx}`} className="font-mono text-[11px]">
+                                • {item.sku || item.productId} ({item.productName || 'Unnamed'}): {item.reason}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             </div>
           </div>
         )}
+
+        {pullModalOpen && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl w-full max-w-6xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Complete Fresh Zoho Books → KMS Catalogue Preview (Org {zohoStatus?.enforcedOrganizationId || '60057355319'})
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Fetches all active &amp; inactive items across every Zoho Books page. Matches KMS records by Zoho_Item_ID first and SKU second, preserving KMS Product_IDs and transactions. Protected pricing, stock, and image fields stay locked unless explicitly approved below.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={pullApplying}
+                  onClick={() => setPullModalOpen(false)}
+                  aria-label="Close Zoho pull preview"
+                  className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto space-y-4 flex-1">
+                {pullPreviewLoading && (
+                  <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                    <Loader2 className="w-6 h-6 animate-spin text-emerald-700" />
+                    <span>Fetching entire Zoho Books catalogue (active + inactive, all pages) for Organization {zohoStatus?.enforcedOrganizationId || '60057355319'}...</span>
+                  </div>
+                )}
+
+                {pullPreviewError && (
+                  <div className="p-4 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300 space-y-2.5">
+                    <div className="font-bold">Unable to Fetch Live Zoho Books Catalogue</div>
+                    <div>{pullPreviewError}</div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenPullFromZohoPreview()}
+                        className="min-h-[34px] px-3 rounded-lg bg-red-700 hover:bg-red-800 text-white font-bold cursor-pointer"
+                      >
+                        Retry Preview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPullModalOpen(false);
+                          setTab('users');
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 font-bold cursor-pointer"
+                      >
+                        Open Zoho OAuth Settings →
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {pullPreviewData && !pullPreviewLoading && (() => {
+                  const q = pullPreviewSearch.trim().toLowerCase();
+                  const filteredRows = pullPreviewData.rows.filter((r) => {
+                    if (pullPreviewFilter === 'CONFLICTS') {
+                      if (!r.isDuplicateConflict) return false;
+                    } else if (pullPreviewFilter !== 'ALL' && r.action !== pullPreviewFilter) {
+                      return false;
+                    }
+                    if (!q) return true;
+                    return (
+                      r.Product_Name.toLowerCase().includes(q) ||
+                      r.SKU.toLowerCase().includes(q) ||
+                      r.Category.toLowerCase().includes(q) ||
+                      (r.Brand || '').toLowerCase().includes(q) ||
+                      r.Zoho_Item_ID.toLowerCase().includes(q) ||
+                      r.Product_ID.toLowerCase().includes(q)
+                    );
+                  });
+
+                  const pageSize = 200;
+                  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+                  const safePage = Math.min(Math.max(1, pullPreviewPage), totalPages);
+                  const visibleRows = pullPreviewShowAll
+                    ? filteredRows
+                    : filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-600 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl px-3.5 py-2.5">
+                        <span>Organization ID: <strong className="text-slate-900 dark:text-white">{pullPreviewData.organizationId}</strong></span>
+                        <span>Pages Fetched: <strong className="text-slate-900 dark:text-white">{pullPreviewData.pagesFetched}</strong></span>
+                        <span>Total Zoho Items: <strong className="text-slate-900 dark:text-white">{pullPreviewData.totalZohoItems}</strong></span>
+                        <span>Active: <strong className="text-emerald-700 dark:text-emerald-400">{pullPreviewData.activeCount ?? 0}</strong></span>
+                        <span>Inactive: <strong className="text-amber-700 dark:text-amber-400">{pullPreviewData.inactiveCount ?? 0}</strong></span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                        <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/20">
+                          <div className="text-emerald-800 dark:text-emerald-300 font-semibold">New</div>
+                          <div className="text-xl font-extrabold font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">{pullPreviewData.newCount}</div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800">
+                          <div className="text-slate-500 dark:text-zinc-400 font-semibold">Matched</div>
+                          <div className="text-xl font-extrabold font-mono mt-0.5">{pullPreviewData.matchedCount}</div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/20">
+                          <div className="text-blue-800 dark:text-blue-300 font-semibold">To Update</div>
+                          <div className="text-xl font-extrabold font-mono text-blue-700 dark:text-blue-400 mt-0.5">{pullPreviewData.updatedCount}</div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/20">
+                          <div className="text-amber-800 dark:text-amber-300 font-semibold">Skipped</div>
+                          <div className="text-xl font-extrabold font-mono text-amber-700 dark:text-amber-400 mt-0.5">{pullPreviewData.skippedCount}</div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/20">
+                          <div className="text-red-800 dark:text-red-300 font-semibold">Failed</div>
+                          <div className="text-xl font-extrabold font-mono text-red-600 dark:text-red-400 mt-0.5">{pullPreviewData.failedCount}</div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-purple-200 dark:border-purple-900 bg-purple-50/70 dark:bg-purple-950/20">
+                          <div className="text-purple-800 dark:text-purple-300 font-semibold">Duplicate Conflicts</div>
+                          <div className="text-xl font-extrabold font-mono text-purple-700 dark:text-purple-400 mt-0.5">{pullPreviewData.duplicateConflictCount ?? 0}</div>
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl p-3.5 space-y-2">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white">
+                          Field-Level Overwrite Approval for Existing Matched Products (All Disabled by Default)
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                          {(
+                            [
+                              { key: 'retailPrice', label: 'Retail Price' },
+                              { key: 'mechanicPrice', label: 'Mechanic Price' },
+                              { key: 'purchasePrice', label: 'Purchase Price' },
+                              { key: 'currentStock', label: 'Current Stock' },
+                              { key: 'minimumStock', label: 'Minimum Stock' },
+                              { key: 'imageUrl', label: 'Image URL' },
+                            ] as const
+                          ).map((field) => {
+                            const diffCount = pullPreviewData.protectedDiffCounts[field.key] || 0;
+                            return (
+                              <label
+                                key={field.key}
+                                className="flex items-center gap-2 p-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={approvedImportFields[field.key]}
+                                  disabled={pullPreviewLoading || pullApplying}
+                                  onChange={() => handleToggleApprovedImportField(field.key)}
+                                  className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                                />
+                                <div className="min-w-0">
+                                  <div className="font-semibold truncate">{field.label}</div>
+                                  <div className="text-[10px] font-mono text-slate-500 dark:text-zinc-400">
+                                    {diffCount} diff{diffCount === 1 ? '' : 's'}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          {(
+                            [
+                              { id: 'ALL', label: `All (${pullPreviewData.rows.length})` },
+                              { id: 'NEW', label: `New (${pullPreviewData.newCount})` },
+                              { id: 'UPDATE', label: `To Update (${pullPreviewData.updatedCount})` },
+                              { id: 'UNCHANGED', label: `Unchanged (${Math.max(0, pullPreviewData.matchedCount - pullPreviewData.updatedCount)})` },
+                              { id: 'SKIPPED', label: `Skipped (${pullPreviewData.skippedCount})` },
+                              { id: 'FAILED', label: `Failed (${pullPreviewData.failedCount})` },
+                              { id: 'CONFLICTS', label: `Conflicts (${pullPreviewData.duplicateConflictCount ?? 0})` },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                setPullPreviewFilter(opt.id);
+                                setPullPreviewPage(1);
+                              }}
+                              className={`min-h-[32px] px-3 rounded-lg font-semibold cursor-pointer ${
+                                pullPreviewFilter === opt.id
+                                  ? 'bg-emerald-700 text-white'
+                                  : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <div className="relative">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={pullPreviewSearch}
+                              onChange={(e) => {
+                                setPullPreviewSearch(e.target.value);
+                                setPullPreviewPage(1);
+                              }}
+                              placeholder="Search name, SKU, Zoho ID, category..."
+                              className="min-h-[32px] pl-8 pr-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs w-56 sm:w-64"
+                            />
+                          </div>
+                          {filteredRows.length > pageSize && (
+                            <button
+                              type="button"
+                              onClick={() => setPullPreviewShowAll((v) => !v)}
+                              className="min-h-[32px] px-3 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              {pullPreviewShowAll ? `Paginate (${pageSize}/page)` : `Show All (${filteredRows.length})`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="border border-slate-200 dark:border-zinc-800 rounded-xl overflow-x-auto max-h-[360px] overflow-y-auto">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="sticky top-0 bg-slate-50 dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400">
+                            <tr>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">#</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Action</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Match</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Product ID</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Zoho Item ID</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">SKU</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Product Name</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Category</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Brand</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">MRP</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Retail</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Mechanic</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Purchase</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Stock</th>
+                              <th className="py-2 px-3 font-semibold text-right whitespace-nowrap">Min</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Status</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Image</th>
+                              <th className="py-2 px-3 font-semibold whitespace-nowrap">Notes / Reason</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                            {visibleRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={18} className="py-6 text-center text-slate-500 dark:text-zinc-400">
+                                  No preview rows match this filter/search.
+                                </td>
+                              </tr>
+                            ) : (
+                              visibleRows.map((r, i) => {
+                                const rowNum = pullPreviewShowAll ? i + 1 : (safePage - 1) * pageSize + i + 1;
+                                return (
+                                  <tr
+                                    key={`${r.Zoho_Item_ID || r.SKU || i}-${rowNum}`}
+                                    className={r.isDuplicateConflict ? 'bg-purple-50/50 dark:bg-purple-950/10' : ''}
+                                  >
+                                    <td className="py-1.5 px-3 font-mono text-slate-400">{rowNum}</td>
+                                    <td className="py-1.5 px-3 font-bold whitespace-nowrap">
+                                      <span
+                                        className={
+                                          r.action === 'NEW'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : r.action === 'UPDATE'
+                                              ? 'text-blue-700 dark:text-blue-400'
+                                              : r.action === 'SKIPPED'
+                                                ? 'text-amber-700 dark:text-amber-400'
+                                                : r.action === 'FAILED'
+                                                  ? 'text-red-600 dark:text-red-400'
+                                                  : 'text-slate-500'
+                                        }
+                                      >
+                                        {r.action}
+                                      </span>
+                                      {r.isDuplicateConflict && (
+                                        <span className="ml-1 text-[10px] font-bold text-purple-700 dark:text-purple-400">
+                                          (Conflict)
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.matchBy}</td>
+                                    <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.Product_ID || '—'}</td>
+                                    <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.Zoho_Item_ID || '—'}</td>
+                                    <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.SKU || '—'}</td>
+                                    <td className="py-1.5 px-3 font-medium">{r.Product_Name || '—'}</td>
+                                    <td className="py-1.5 px-3">{r.Category}</td>
+                                    <td className="py-1.5 px-3">{r.Brand || '—'}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">₹{r.MRP}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">₹{r.Retail_Price}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">₹{r.Mechanic_Price}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">₹{r.Purchase_Price}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">{r.Current_Stock}</td>
+                                    <td className="py-1.5 px-3 text-right font-mono">{r.Minimum_Stock}</td>
+                                    <td className="py-1.5 px-3 font-mono">
+                                      <span className={r.Status === 'INACTIVE' ? 'text-amber-700 dark:text-amber-400' : ''}>
+                                        {r.Status}
+                                      </span>
+                                    </td>
+                                    <td className="py-1.5 px-3 font-mono">{r.Image_URL ? 'Yes' : 'No'}</td>
+                                    <td className="py-1.5 px-3 text-slate-600 dark:text-zinc-400">
+                                      {r.reason ||
+                                        (r.safeUpdateFields.length > 0
+                                          ? `Updates: ${r.safeUpdateFields.join(', ')}`
+                                          : r.protectedDiffFields.length > 0
+                                            ? `Preserved protected diffs: ${r.protectedDiffFields.join(', ')}`
+                                            : 'In sync')}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {!pullPreviewShowAll && totalPages > 1 && (
+                        <div className="flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-zinc-400">
+                          <span className="font-mono">
+                            Showing {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, filteredRows.length)} of {filteredRows.length} items (Page {safePage}/{totalPages})
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={safePage <= 1}
+                              onClick={() => setPullPreviewPage((p) => Math.max(1, p - 1))}
+                              className="min-h-[30px] px-3 rounded-lg border border-slate-300 dark:border-zinc-700 disabled:opacity-40 font-semibold cursor-pointer"
+                            >
+                              Previous
+                            </button>
+                            <button
+                              type="button"
+                              disabled={safePage >= totalPages}
+                              onClick={() => setPullPreviewPage((p) => Math.min(totalPages, p + 1))}
+                              className="min-h-[30px] px-3 rounded-lg border border-slate-300 dark:border-zinc-700 disabled:opacity-40 font-semibold cursor-pointer"
+                            >
+                              Next
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2.5 bg-slate-50 dark:bg-zinc-950">
+                <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Only approved Zoho Books → KMS import executes on confirmation. Zero data is pushed back to Zoho.
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={pullApplying}
+                    onClick={() => setPullModalOpen(false)}
+                    className="min-h-[40px] px-4 rounded-xl border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pullPreviewLoading || pullApplying || !pullPreviewData}
+                    onClick={handleApproveAndApplyZohoPull}
+                    className="min-h-[40px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    {pullApplying ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                    {pullApplying ? 'Importing into KMS...' : 'Approve & Apply Full Import'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+        <MechanicPriceImportModal
+          open={showMechanicImportModal}
+          appsScriptUrl={appsScriptUrl}
+          initialSheetUsername={sheetUsername}
+          authHeaders={authHeaders}
+          onClose={() => setShowMechanicImportModal(false)}
+          onSuccess={() => {
+            loadAll();
+          }}
+          onUnauthorized={onLogout}
+        />
       </main>
     </div>
   );

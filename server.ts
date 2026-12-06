@@ -4,26 +4,173 @@ import ExcelJS from 'exceljs';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
+import {
+  CONFIRMED_ZOHO_USER_ID,
+  ENFORCED_ZOHO_ORG_ID,
+  ZohoHttpError,
+  applyZohoImportPlanToStore,
+  buildZohoToKmsImportPlan,
+  completeZohoOAuthExchange,
+  fetchAllZohoItemsPaginated,
+  normalizeApprovedFields,
+  normalizeZohoItemToSnapshot,
+  pushKmsProductsToZoho,
+  sanitizeZohoText,
+  selectEnforcedZohoOrganization,
+  validateEnforcedZohoOrganizationId,
+  verifyLiveZohoConnection,
+  zohoRequestWithSanitizedLog,
+  type ApprovedImportFields,
+} from './zohoProductSync.ts';
+import {
+  buildMechanicPriceImportPlan,
+  buildMechanicPriceReportWorkbookBuffer,
+  normalizeSheetProductSnapshot,
+  parseMechanicPriceWorkbook,
+  verifyMechanicPriceReadback,
+  type SheetProductSnapshot,
+  type StoredMechanicPriceImportReport,
+} from './mechanicPriceImport.ts';
+import {
+  resolveBatchProductsPayload,
+  resolveProductIdsBatchPayload,
+} from './productBatchPayload.ts';
+import {
+  buildMrpRecoveryPlan,
+  applyMrpRecovery,
+  rollbackMrpRecovery,
+  type MrpRecoveryPlan,
+} from './mrpRecovery.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+function resolveListenPort(): number {
+  const raw = String(process.env.PORT || '3000').trim();
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+    return parsed;
+  }
+  console.warn(`[STARTUP WARNING] Invalid PORT="${raw}"; falling back to 3000.`);
+  return 3000;
+}
+
+const PORT = resolveListenPort();
 const DATA_DIR = path.resolve(__dirname, 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+const BACKUPS_DIR = path.resolve(DATA_DIR, 'backups');
 const STORE_PATH = path.resolve(DATA_DIR, 'kms_store.json');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+const SHEET_TOKEN_CACHE_TTL_MS = 45 * 60 * 1000;
+const cachedSheetOwnerTokens = new Map<string, { token: string; username: string; cachedAt: number }>();
+const cachedSheetUserTokens = new Map<string, { token: string; cachedAt: number }>();
+const recentMechanicPriceImports = new Map<string, StoredMechanicPriceImportReport>();
+
+function rememberMechanicPriceImportReport(report: StoredMechanicPriceImportReport): void {
+  recentMechanicPriceImports.set(report.importId, report);
+  while (recentMechanicPriceImports.size > 15) {
+    const oldestKey = recentMechanicPriceImports.keys().next().value;
+    if (!oldestKey) break;
+    recentMechanicPriceImports.delete(oldestKey);
+  }
+}
+
+const recentMrpRecoveryPreviews = new Map<string, { plan: MrpRecoveryPlan; createdAt: number }>();
+const MRP_PREVIEW_TTL_MS = 60 * 60 * 1000;
+
+function rememberMrpRecoveryPreview(plan: MrpRecoveryPlan): void {
+  const now = Date.now();
+  for (const [k, v] of recentMrpRecoveryPreviews.entries()) {
+    if (now - v.createdAt > MRP_PREVIEW_TTL_MS) {
+      recentMrpRecoveryPreviews.delete(k);
+    }
+  }
+  recentMrpRecoveryPreviews.set(plan.previewId, { plan, createdAt: now });
+}
+
+function getNormalizedAppsScriptKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+function cacheAppsScriptToken(
+  rawUrl: string,
+  username: string,
+  role: string,
+  token: string
+): void {
+  const urlKey = getNormalizedAppsScriptKey(rawUrl);
+  const cleanToken = String(token || '').trim();
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanRole = String(role || '').trim().toUpperCase();
+  if (!urlKey || !cleanToken) return;
+  const now = Date.now();
+  if (cleanRole === 'OWNER') {
+    cachedSheetOwnerTokens.set(urlKey, {
+      token: cleanToken,
+      username: cleanUser || 'owner',
+      cachedAt: now,
+    });
+  }
+  if (cleanUser) {
+    cachedSheetUserTokens.set(`${urlKey}|${cleanUser}`, {
+      token: cleanToken,
+      cachedAt: now,
+    });
+  }
+}
+
+function getCachedAppsScriptToken(
+  rawUrl: string,
+  role: 'OWNER' | 'MECHANIC',
+  username?: string
+): string {
+  const urlKey = getNormalizedAppsScriptKey(rawUrl);
+  const now = Date.now();
+  if (username) {
+    const userKey = `${urlKey}|${username.trim().toLowerCase()}`;
+    const entry = cachedSheetUserTokens.get(userKey);
+    if (entry && now - entry.cachedAt < SHEET_TOKEN_CACHE_TTL_MS) {
+      return entry.token;
+    }
+    if (entry) cachedSheetUserTokens.delete(userKey);
+  }
+  if (role === 'OWNER' || role === 'MECHANIC') {
+    const ownerEntry = cachedSheetOwnerTokens.get(urlKey);
+    if (ownerEntry && now - ownerEntry.cachedAt < SHEET_TOKEN_CACHE_TTL_MS) {
+      return ownerEntry.token;
+    }
+    if (ownerEntry) cachedSheetOwnerTokens.delete(urlKey);
+  }
+  return '';
+}
+
+function invalidateCachedAppsScriptToken(rawUrl: string, username?: string): void {
+  const urlKey = getNormalizedAppsScriptKey(rawUrl);
+  cachedSheetOwnerTokens.delete(urlKey);
+  if (username) {
+    cachedSheetUserTokens.delete(`${urlKey}|${username.trim().toLowerCase()}`);
+  }
+}
 const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
 const SESSION_SECRET =
   RAW_SESSION_SECRET ||
   (() => {
     console.warn(
-      '[SECURITY WARNING] SESSION_SECRET is not set; using an ephemeral process-memory secret (sessions reset on container restart and are not shared across instances). Set SESSION_SECRET in Secrets for persistent sessions.'
+      IS_PRODUCTION
+        ? '[SECURITY WARNING] SESSION_SECRET is not set in production; using an ephemeral process-memory secret (sessions reset on container restart/scale). Configure SESSION_SECRET in Cloud Run environment Secrets.'
+        : '[SECURITY WARNING] SESSION_SECRET is not set in development; using an ephemeral process-memory secret (sessions reset on server restart).'
     );
     return crypto.randomBytes(32).toString('hex');
   })();
@@ -33,6 +180,7 @@ interface ProductRecord {
   Product_Name: string;
   SKU: string;
   Category: string;
+  Brand?: string;
   MRP: number;
   Retail_Price: number;
   Mechanic_Price: number;
@@ -197,6 +345,7 @@ interface StoreData {
   CUSTOMER_SEARCHES: CustomerSearchLeadRecord[];
   SETTINGS: SettingsMap;
   ZOHO?: ZohoConnection;
+  REVOKED_TOKENS?: Array<{ jti: string; exp: number }>;
 }
 
 interface SessionPayload {
@@ -236,8 +385,31 @@ const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 const DUMMY_PASSWORD_SALT = crypto.randomBytes(16).toString('hex');
 const DUMMY_PASSWORD_HASH = hashPassword('kms-timing-equalizer-placeholder', DUMMY_PASSWORD_SALT);
 
-// Process-local revocation map keyed by token jti. Does not persist across restarts or multiple instances.
+const SESSION_COOKIE_NAME = 'kms_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 7;
+
+// In-memory cache of revoked token jti values (synced with store.REVOKED_TOKENS on disk)
 const revokedTokens = new Map<string, number>();
+
+function persistRevokedJti(jti: string, exp: number): void {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return;
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as StoreData;
+    const now = Date.now();
+    const list = Array.isArray(parsed.REVOKED_TOKENS)
+      ? parsed.REVOKED_TOKENS.filter((r) => r && typeof r.jti === 'string' && Number(r.exp) > now)
+      : [];
+    if (!list.some((r) => r.jti === jti)) {
+      list.push({ jti, exp });
+    }
+    parsed.REVOKED_TOKENS = list.slice(-500);
+    fs.writeFileSync(STORE_PATH, JSON.stringify(parsed, null, 2), 'utf8');
+  } catch {
+    // Keep in-memory revocation even if disk write fails
+  }
+}
 
 function revokeToken(token: string, exp?: number): void {
   const now = Date.now();
@@ -247,7 +419,9 @@ function revokeToken(token: string, exp?: number): void {
   if (!token) return;
   const payload = verifyToken(token);
   if (!payload?.jti) return;
-  revokedTokens.set(payload.jti, exp && exp > now ? exp : payload.exp);
+  const resolvedExp = exp && exp > now ? exp : payload.exp;
+  revokedTokens.set(payload.jti, resolvedExp);
+  persistRevokedJti(payload.jti, resolvedExp);
 }
 
 function signToken(payload: SessionPayload): string {
@@ -295,6 +469,121 @@ function verifyToken(token: string): SessionPayload | null {
   }
 }
 
+function computeCsrfToken(jti: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(`csrf:${jti}`).digest('base64url');
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = String(req.headers.cookie || '');
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const xfProto = String(req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  if (xfProto === 'http') return false;
+  return Boolean(req.secure);
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${SESSION_MAX_AGE_SEC}`,
+    'HttpOnly',
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractRequestAuth(req: Request): { token: string; source: 'bearer' | 'cookie' | 'none' } {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && bearer !== 'undefined' && bearer !== 'null') {
+      return { token: bearer, source: 'bearer' };
+    }
+  }
+  const cookies = parseCookies(req);
+  const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+  return { token: '', source: 'none' };
+}
+
+function isAllowedCookieOrigin(req: Request): boolean {
+  const rawOrigin = String(req.get('origin') || '').trim();
+  const rawReferer = String(req.get('referer') || '').trim();
+  const candidate = rawOrigin || rawReferer;
+  if (!candidate) return true;
+  try {
+    const candidateHost = new URL(candidate).host.toLowerCase();
+    const requestHosts = new Set<string>();
+    const xfHost = String(req.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase();
+    const host = String(req.get('host') || '').split(',')[0].trim().toLowerCase();
+    if (xfHost) requestHosts.add(xfHost);
+    if (host) requestHosts.add(host);
+    const appUrlRaw = (process.env.APP_URL || '').trim();
+    if (appUrlRaw && appUrlRaw !== 'MY_APP_URL') {
+      try {
+        requestHosts.add(new URL(appUrlRaw).host.toLowerCase());
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+    return requestHosts.has(candidateHost);
+  } catch {
+    return false;
+  }
+}
+
+function verifyCookieRequestCsrf(req: Request, res: Response, payload: SessionPayload): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  if (!isAllowedCookieOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'Cross-origin request blocked by CSRF protection.' });
+    return false;
+  }
+  const providedCsrf = String(req.get('x-csrf-token') || '').trim();
+  const expectedCsrf = computeCsrfToken(payload.jti);
+  if (!providedCsrf || !timingSafeSecretMatch(providedCsrf, expectedCsrf)) {
+    res.status(403).json({ ok: false, error: 'Invalid or missing CSRF token. Please refresh and try again.' });
+    return false;
+  }
+  return true;
+}
+
 function calculatePoints(amount: number, ratePer100: number): number {
   if (!Number.isFinite(amount) || !Number.isFinite(ratePer100) || amount <= 0 || ratePer100 <= 0) {
     return 0;
@@ -339,6 +628,7 @@ function createInitialStore(): StoreData {
       mechanicPointsPer100: 2,
       pointValueInr: 1,
     },
+    REVOKED_TOKENS: [],
   };
 }
 
@@ -479,41 +769,209 @@ function getZohoRedirectUri(req?: Request): string {
   return `http://localhost:${PORT}/auth/zoho/callback`;
 }
 
+interface ZohoOAuthDiag {
+  errorCode: string;
+  message: string;
+  region: ZohoRegion;
+  accountsBase: string;
+  apiBase: string;
+  checkedRegions: ZohoRegion[];
+  tokenSource: 'env_refresh_token' | 'owner_oauth_store' | 'none';
+  availableOrganizations?: ZohoOrganization[];
+  at: string;
+}
+
+let lastZohoOAuthDiag: ZohoOAuthDiag | null = null;
+
+function buildZohoDiagnosticHint(errorCode: string, region: ZohoRegion, accountsBase: string): string {
+  const code = errorCode.toLowerCase();
+  if (code === 'invalid_code') {
+    return (
+      `Zoho (${accountsBase}) rejected the refresh token with "invalid_code". ` +
+      'This happens when ZOHO_REFRESH_TOKEN is an expired 1-time authorization grant code instead of a permanent refresh token, ' +
+      `belongs to a different Client ID/Secret, was revoked, or was issued in another Zoho data center (current: ${region}). ` +
+      'Click "Reconnect Zoho Books" below to generate a fresh OAuth token.'
+    );
+  }
+  if (code === 'invalid_client') {
+    return `Zoho (${accountsBase}) returned "invalid_client". Verify ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET in server Secrets match the ${region} Zoho API Console client.`;
+  }
+  if (code === 'invalid_grant' || code === 'access_denied') {
+    return `Zoho (${accountsBase}) returned "${errorCode}". Reconnect Zoho Books in Owner Settings to authorize offline access again.`;
+  }
+  return `Zoho OAuth error (${errorCode}) from ${accountsBase}. Reconnect Zoho Books in Owner Settings or verify server Zoho Secrets.`;
+}
+
+function inspectZohoConfig(store: StoreData) {
+  const envClientId = (process.env.ZOHO_CLIENT_ID || '').trim();
+  const envClientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
+  const envRefreshToken = (process.env.ZOHO_REFRESH_TOKEN || '').trim();
+  const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
+  const rawEnvRegion = (process.env.ZOHO_REGION || '').trim();
+  const effectiveRegion = parseZohoRegion(store.ZOHO?.region || rawEnvRegion || 'in');
+  const regionCfg = ZOHO_REGIONS[effectiveRegion];
+  const hasStoreRefresh = Boolean(store.ZOHO?.refreshToken);
+  const storeOrgId = (store.ZOHO?.organizationId || '').trim();
+  const storeOrgMismatch = Boolean(storeOrgId && storeOrgId !== ENFORCED_ZOHO_ORG_ID);
+  const envOrgMismatch = Boolean(envOrgId && envOrgId !== ENFORCED_ZOHO_ORG_ID);
+  const organizationMismatch = storeOrgMismatch || envOrgMismatch;
+  const tokenSource: 'env_refresh_token' | 'owner_oauth_store' | 'none' = hasStoreRefresh
+    ? 'owner_oauth_store'
+    : envRefreshToken
+      ? 'env_refresh_token'
+      : 'none';
+  const activeRefreshLooksValidFormat = hasStoreRefresh
+    ? store.ZOHO!.refreshToken.startsWith('1000.') && store.ZOHO!.refreshToken.split('.').length >= 3
+    : envRefreshToken
+      ? envRefreshToken.startsWith('1000.') && envRefreshToken.split('.').length >= 3
+      : false;
+
+  return {
+    hasClientId: Boolean(envClientId),
+    hasClientSecret: Boolean(envClientSecret),
+    hasEnvRefreshToken: Boolean(envRefreshToken),
+    hasStoreRefreshToken: hasStoreRefresh,
+    envRegionExplicit: Boolean(rawEnvRegion),
+    envRegion: parseZohoRegion(rawEnvRegion || 'in'),
+    effectiveRegion,
+    accountsBase: regionCfg.accountsBase,
+    apiBase: regionCfg.apiBase,
+    tokenSource,
+    refreshTokenFormatOk: activeRefreshLooksValidFormat,
+    enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+    confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+    configuredOrganizationId: storeOrgId,
+    envOrganizationId: envOrgId,
+    organizationMismatch,
+    needsReconnect: Boolean(lastZohoOAuthDiag) || organizationMismatch,
+    lastOAuthError: lastZohoOAuthDiag,
+  };
+}
+
+async function exchangeZohoRefreshToken(opts: {
+  region: ZohoRegion;
+  refreshToken: string;
+  clientId: string;
+  clientSecret: string;
+}): Promise<{ ok: true; accessToken: string; expiresIn: number } | { ok: false; errorCode: string; message: string }> {
+  const regionCfg = ZOHO_REGIONS[opts.region];
+  const params = new URLSearchParams({
+    refresh_token: opts.refreshToken,
+    client_id: opts.clientId,
+    client_secret: opts.clientSecret,
+    grant_type: 'refresh_token',
+  });
+  const tokenRes = await fetch(`${regionCfg.accountsBase}/oauth/v2/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  });
+  let tokenData: { access_token?: string; expires_in?: number; error?: string } = {};
+  try {
+    tokenData = (await tokenRes.json()) as { access_token?: string; expires_in?: number; error?: string };
+  } catch {
+    return {
+      ok: false,
+      errorCode: `http_${tokenRes.status}`,
+      message: `Unexpected non-JSON response (${tokenRes.status}) from ${regionCfg.accountsBase}`,
+    };
+  }
+  if (!tokenRes.ok || !tokenData.access_token) {
+    const errCode = String(tokenData.error || `http_${tokenRes.status}`).trim();
+    return {
+      ok: false,
+      errorCode: errCode,
+      message: buildZohoDiagnosticHint(errCode, opts.region, regionCfg.accountsBase),
+    };
+  }
+  return {
+    ok: true,
+    accessToken: tokenData.access_token,
+    expiresIn: Number(tokenData.expires_in || 3600),
+  };
+}
+
 async function ensureValidZohoAccessToken(
-  store: StoreData
+  store: StoreData,
+  forceRefresh = false
 ): Promise<{ token: string; apiBase: string; orgId: string }> {
   const envClientId = (process.env.ZOHO_CLIENT_ID || '').trim();
   const envClientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
   const envRefreshToken = (process.env.ZOHO_REFRESH_TOKEN || '').trim();
   const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
-  const envRegion = parseZohoRegion(process.env.ZOHO_REGION || store.ZOHO?.region || 'in');
+  const rawEnvRegion = (process.env.ZOHO_REGION || '').trim();
+  const envRegion = parseZohoRegion(rawEnvRegion || store.ZOHO?.region || 'in');
 
-  // Auto-bootstrap Zoho connection from server environment variables when available (critical after Cloud Run deploy)
-  if ((!store.ZOHO || (!store.ZOHO.accessToken && !store.ZOHO.refreshToken)) && envRefreshToken) {
+  if (envOrgId && envOrgId !== ENFORCED_ZOHO_ORG_ID) {
+    const cfg = ZOHO_REGIONS[envRegion];
+    const msg = `Zoho Organization ID mismatch in server configuration: ZOHO_ORGANIZATION_ID is "${envOrgId}", expected ${ENFORCED_ZOHO_ORG_ID}. Update server configuration before syncing.`;
+    lastZohoOAuthDiag = {
+      errorCode: 'org_id_mismatch',
+      message: msg,
+      region: envRegion,
+      accountsBase: cfg.accountsBase,
+      apiBase: cfg.apiBase,
+      checkedRegions: [],
+      tokenSource: envRefreshToken ? 'env_refresh_token' : 'none',
+      at: new Date().toISOString(),
+    };
+    throw new Error(msg);
+  }
+
+  const bootstrapFromEnvRefresh = async (preferredRegion: ZohoRegion) => {
     if (!envClientId || !envClientSecret) {
       throw new Error('Zoho Books configuration incomplete: ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET are required.');
     }
-    const regionCfg = ZOHO_REGIONS[envRegion];
-    const params = new URLSearchParams({
-      refresh_token: envRefreshToken,
-      client_id: envClientId,
-      client_secret: envClientSecret,
-      grant_type: 'refresh_token',
-    });
-    const tokenRes = await fetch(`${regionCfg.accountsBase}/oauth/v2/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: params.toString(),
-    });
-    const tokenData = (await tokenRes.json()) as {
-      access_token?: string;
-      expires_in?: number;
-      error?: string;
-    };
-    if (!tokenRes.ok || !tokenData.access_token) {
-      throw new Error(tokenData.error || 'Failed to authenticate with Zoho Books API.');
+
+    const regionsToCheck: ZohoRegion[] = rawEnvRegion
+      ? [preferredRegion]
+      : [preferredRegion, ...((Object.keys(ZOHO_REGIONS) as ZohoRegion[]).filter((r) => r !== preferredRegion))];
+
+    let matchedRegion: ZohoRegion | null = null;
+    let matchedToken: { accessToken: string; expiresIn: number } | null = null;
+    let firstFailure: { errorCode: string; message: string; region: ZohoRegion } | null = null;
+    const checkedRegions: ZohoRegion[] = [];
+
+    for (const candidateRegion of regionsToCheck) {
+      checkedRegions.push(candidateRegion);
+      const attempt = await exchangeZohoRefreshToken({
+        region: candidateRegion,
+        refreshToken: envRefreshToken,
+        clientId: envClientId,
+        clientSecret: envClientSecret,
+      });
+      if (attempt.ok) {
+        matchedRegion = candidateRegion;
+        matchedToken = { accessToken: attempt.accessToken, expiresIn: attempt.expiresIn };
+        break;
+      }
+      if (!firstFailure) {
+        firstFailure = { errorCode: attempt.errorCode, message: attempt.message, region: candidateRegion };
+      }
+      if (attempt.errorCode.toLowerCase() !== 'invalid_code') {
+        break;
+      }
     }
 
+    if (!matchedRegion || !matchedToken) {
+      const failRegion = firstFailure?.region || preferredRegion;
+      const failCfg = ZOHO_REGIONS[failRegion];
+      const errCode = firstFailure?.errorCode || 'oauth_failed';
+      const hint = firstFailure?.message || buildZohoDiagnosticHint(errCode, failRegion, failCfg.accountsBase);
+      lastZohoOAuthDiag = {
+        errorCode: errCode,
+        message: hint,
+        region: failRegion,
+        accountsBase: failCfg.accountsBase,
+        apiBase: failCfg.apiBase,
+        checkedRegions,
+        tokenSource: 'env_refresh_token',
+        at: new Date().toISOString(),
+      };
+      throw new Error(errCode);
+    }
+
+    const regionCfg = ZOHO_REGIONS[matchedRegion];
     const orgResp = await zohoApiRequest<{
       organizations?: Array<{
         organization_id?: string;
@@ -521,39 +979,47 @@ async function ensureValidZohoAccessToken(
         currency_code?: string;
         is_default_org?: boolean;
       }>;
-    }>(regionCfg.apiBase, '/organizations', tokenData.access_token);
+    }>(regionCfg.apiBase, '/organizations', matchedToken.accessToken);
 
     const organizations: ZohoOrganization[] = (orgResp.organizations || [])
       .map((org) => ({
-        organizationId: String(org.organization_id || ''),
+        organizationId: String(org.organization_id || '').trim(),
         name: String(org.name || 'Zoho Books Organization'),
         currencyCode: String(org.currency_code || 'INR'),
         isDefault: Boolean(org.is_default_org),
       }))
       .filter((o) => Boolean(o.organizationId));
 
-    const chosen =
-      (envOrgId ? organizations.find((o) => o.organizationId === envOrgId) : undefined) ||
-      organizations.find((o) => o.isDefault) ||
-      organizations[0];
-
-    const resolvedOrgId = chosen?.organizationId || envOrgId;
-    if (!resolvedOrgId) {
-      throw new Error('No Zoho Books organization found for configured credentials.');
+    const orgSelect = selectEnforcedZohoOrganization(organizations);
+    if (!orgSelect.ok) {
+      lastZohoOAuthDiag = {
+        errorCode: 'org_id_mismatch',
+        message: orgSelect.error,
+        region: matchedRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        checkedRegions,
+        tokenSource: 'env_refresh_token',
+        availableOrganizations: organizations,
+        at: new Date().toISOString(),
+      };
+      throw new Error(orgSelect.error);
     }
 
+    const chosen = orgSelect.organization;
     store.ZOHO = {
-      region: envRegion,
-      accessToken: tokenData.access_token,
+      region: matchedRegion,
+      accessToken: matchedToken.accessToken,
       refreshToken: envRefreshToken,
-      expiresAt: Date.now() + Number(tokenData.expires_in || 3600) * 1000,
-      organizationId: resolvedOrgId,
-      organizationName: chosen?.name || 'Zoho Books Organization',
+      expiresAt: Date.now() + matchedToken.expiresIn * 1000,
+      organizationId: chosen.organizationId,
+      organizationName: chosen.name || 'Zoho Books Organization',
       organizations,
       connectedAt: new Date().toISOString(),
-      lastSyncAt: '',
-      syncedSaleIds: [],
+      lastSyncAt: store.ZOHO?.lastSyncAt || '',
+      syncedSaleIds: store.ZOHO?.syncedSaleIds || [],
     };
+    lastZohoOAuthDiag = null;
     saveStore(store);
 
     return {
@@ -561,17 +1027,46 @@ async function ensureValidZohoAccessToken(
       apiBase: regionCfg.apiBase,
       orgId: store.ZOHO.organizationId,
     };
+  };
+
+  // Auto-bootstrap Zoho connection from server environment variables when available
+  if ((!store.ZOHO || (!store.ZOHO.accessToken && !store.ZOHO.refreshToken)) && envRefreshToken) {
+    return bootstrapFromEnvRefresh(envRegion);
   }
 
   if (!store.ZOHO || (!store.ZOHO.accessToken && !store.ZOHO.refreshToken)) {
+    lastZohoOAuthDiag = {
+      errorCode: 'not_connected',
+      message: 'Zoho Books API is not connected. Connect Zoho Books in Owner Settings.',
+      region: envRegion,
+      accountsBase: ZOHO_REGIONS[envRegion].accountsBase,
+      apiBase: ZOHO_REGIONS[envRegion].apiBase,
+      checkedRegions: [],
+      tokenSource: 'none',
+      at: new Date().toISOString(),
+    };
     throw new Error('Zoho Books API is not connected. Please connect Zoho Books in Owner Settings.');
   }
-  const regionCfg = ZOHO_REGIONS[parseZohoRegion(store.ZOHO.region)];
-  if (!store.ZOHO.organizationId) {
-    throw new Error('No Zoho Books organization selected.');
+
+  const activeRegion = parseZohoRegion(store.ZOHO.region);
+  const regionCfg = ZOHO_REGIONS[activeRegion];
+  const storedOrgCheck = validateEnforcedZohoOrganizationId(store.ZOHO.organizationId, 'stored connection');
+  if (!storedOrgCheck.ok) {
+    lastZohoOAuthDiag = {
+      errorCode: 'org_id_mismatch',
+      message: storedOrgCheck.error,
+      region: activeRegion,
+      accountsBase: regionCfg.accountsBase,
+      apiBase: regionCfg.apiBase,
+      checkedRegions: [activeRegion],
+      tokenSource: store.ZOHO.refreshToken ? 'owner_oauth_store' : 'env_refresh_token',
+      at: new Date().toISOString(),
+    };
+    throw new Error(storedOrgCheck.error);
   }
 
-  if (Date.now() < store.ZOHO.expiresAt - 60_000 && store.ZOHO.accessToken) {
+  if (!forceRefresh && Date.now() < store.ZOHO.expiresAt - 60_000 && store.ZOHO.accessToken) {
+    lastZohoOAuthDiag = null;
     return {
       token: store.ZOHO.accessToken,
       apiBase: regionCfg.apiBase,
@@ -584,28 +1079,33 @@ async function ensureValidZohoAccessToken(
     throw new Error('Zoho session expired. Please reconnect Zoho Books in Owner Settings.');
   }
 
-  const params = new URLSearchParams({
-    refresh_token: refreshTokenToUse,
-    client_id: envClientId,
-    client_secret: envClientSecret,
-    grant_type: 'refresh_token',
+  const refreshAttempt = await exchangeZohoRefreshToken({
+    region: activeRegion,
+    refreshToken: refreshTokenToUse,
+    clientId: envClientId,
+    clientSecret: envClientSecret,
   });
-  const tokenRes = await fetch(`${regionCfg.accountsBase}/oauth/v2/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params.toString(),
-  });
-  const tokenData = (await tokenRes.json()) as {
-    access_token?: string;
-    expires_in?: number;
-    error?: string;
-  };
-  if (!tokenRes.ok || !tokenData.access_token) {
-    throw new Error(tokenData.error || 'Failed to refresh Zoho Books access token.');
+
+  if (!refreshAttempt.ok) {
+    if (envRefreshToken && envRefreshToken !== refreshTokenToUse) {
+      return bootstrapFromEnvRefresh(envRegion);
+    }
+    lastZohoOAuthDiag = {
+      errorCode: refreshAttempt.errorCode,
+      message: refreshAttempt.message,
+      region: activeRegion,
+      accountsBase: regionCfg.accountsBase,
+      apiBase: regionCfg.apiBase,
+      checkedRegions: [activeRegion],
+      tokenSource: store.ZOHO.refreshToken ? 'owner_oauth_store' : 'env_refresh_token',
+      at: new Date().toISOString(),
+    };
+    throw new Error(refreshAttempt.errorCode);
   }
 
-  store.ZOHO.accessToken = tokenData.access_token;
-  store.ZOHO.expiresAt = Date.now() + Number(tokenData.expires_in || 3600) * 1000;
+  store.ZOHO.accessToken = refreshAttempt.accessToken;
+  store.ZOHO.expiresAt = Date.now() + refreshAttempt.expiresIn * 1000;
+  lastZohoOAuthDiag = null;
   saveStore(store);
 
   return {
@@ -615,25 +1115,15 @@ async function ensureValidZohoAccessToken(
   };
 }
 
+const ZohoApiHttpError = ZohoHttpError;
+
 async function zohoApiRequest<T = Record<string, unknown>>(
   apiBase: string,
   pathWithQuery: string,
   token: string,
   init?: RequestInit
 ): Promise<T> {
-  const resp = await fetch(`${apiBase}${pathWithQuery}`, {
-    ...init,
-    headers: {
-      Authorization: `Zoho-oauthtoken ${token}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
-  const data = (await resp.json()) as { code?: number; message?: string } & T;
-  if (!resp.ok || (data.code !== undefined && data.code !== 0)) {
-    throw new Error(data.message || `Zoho Books API error (${resp.status})`);
-  }
-  return data;
+  return zohoRequestWithSanitizedLog<T>(apiBase, pathWithQuery, token, init);
 }
 
 interface ZohoRawItem {
@@ -641,6 +1131,8 @@ interface ZohoRawItem {
   name?: string;
   sku?: string;
   category_name?: string;
+  brand?: string;
+  manufacturer?: string;
   description?: string;
   rate?: number;
   purchase_rate?: number;
@@ -681,8 +1173,6 @@ async function fetchProductsFromZohoBooks(store: StoreData): Promise<ProductReco
   }
 
   inFlightZohoProductsPromise = (async () => {
-    const { token, apiBase, orgId } = await ensureValidZohoAccessToken(store);
-
     const existingByZohoId = new Map<string, ProductRecord>();
     const existingBySku = new Map<string, ProductRecord>();
     for (const p of store.PRODUCTS) {
@@ -690,85 +1180,39 @@ async function fetchProductsFromZohoBooks(store: StoreData): Promise<ProductReco
       if (p.SKU) existingBySku.set(p.SKU.trim().toUpperCase(), p);
     }
 
+    const { items: rawItems } = await fetchAllZohoItemsPaginated((forceRefresh) =>
+      ensureValidZohoAccessToken(store, Boolean(forceRefresh))
+    );
+
+    // Non-destructive read-only merge: never wipe or overwrite KMS store.PRODUCTS on GET
     const zohoProducts: ProductRecord[] = [];
-    let page = 1;
-    let hasMore = true;
+    for (const item of rawItems) {
+      const zohoItemId = String(item.item_id || '').trim();
+      const name = String(item.name || '').trim();
+      if (!zohoItemId || !name) continue;
 
-    while (hasMore && page <= 25) {
-      const listRes = await zohoApiRequest<{
-        items?: ZohoRawItem[];
-        page_context?: { has_more_page?: boolean };
-      }>(apiBase, `/items?organization_id=${encodeURIComponent(orgId)}&page=${page}&per_page=200`, token);
+      const candidateSku = String(item.sku || `ZOHO-${zohoItemId}`).trim().toUpperCase();
+      const existing = existingByZohoId.get(zohoItemId) || existingBySku.get(candidateSku);
+      const snap = normalizeZohoItemToSnapshot(item, existing);
 
-      for (const item of listRes.items || []) {
-        const zohoItemId = String(item.item_id || '').trim();
-        const name = String(item.name || '').trim();
-        if (!zohoItemId || !name) continue;
-
-        const sku = String(item.sku || `ZOHO-${zohoItemId}`).trim().toUpperCase();
-        const existing = existingByZohoId.get(zohoItemId) || existingBySku.get(sku);
-
-        const retail = Math.max(0, Number(item.rate ?? 0));
-        const purchase = Math.max(0, Number(item.purchase_rate ?? 0));
-        const stockRaw = item.stock_on_hand ?? item.available_stock ?? 0;
-        const stockQty = Math.max(0, Math.floor(Number(stockRaw || 0)));
-        const minStock = Math.max(0, Math.floor(Number(item.reorder_level ?? 5)));
-        const status: 'ACTIVE' | 'INACTIVE' =
-          String(item.status || '').toLowerCase() === 'inactive' ? 'INACTIVE' : 'ACTIVE';
-
-        const desc = String(item.description || '');
-        const descCat = /Category:\s*([^|]+)/i.exec(desc)?.[1]?.trim();
-        const descMrp = Number(/MRP:\s*([0-9.]+)/i.exec(desc)?.[1] || 0);
-        const descMech = Number(/Mechanic Price:\s*([0-9.]+)/i.exec(desc)?.[1] || 0);
-
-        const cfMrp = extractZohoCustomNumber(item, ['mrp', 'cf_mrp']);
-        const cfMech = extractZohoCustomNumber(item, ['mechanic_price', 'mechanic rate', 'cf_mechanic_price']);
-
-        const mrp =
-          cfMrp ??
-          (descMrp > 0 ? descMrp : existing && existing.MRP > 0 && existing.Retail_Price === retail ? existing.MRP : retail);
-
-        const mechanicPrice =
-          cfMech ??
-          (descMech > 0
-            ? descMech
-            : existing && existing.Mechanic_Price > 0 && existing.Retail_Price === retail
-              ? existing.Mechanic_Price
-              : Math.round(retail * 0.85));
-
-        const category = String(item.category_name || descCat || existing?.Category || 'General').trim() || 'General';
-        const hasZohoImage = Boolean(item.image_name || item.image_document_id);
-        const imageVer = String(item.image_document_id || item.image_name || '').trim();
-        const imageUrl = hasZohoImage
-          ? `/api/products/zoho-image/${encodeURIComponent(zohoItemId)}${imageVer ? `?v=${encodeURIComponent(imageVer)}` : ''}`
-          : '';
-
-        zohoProducts.push({
-          Product_ID: existing?.Product_ID || zohoItemId,
-          Product_Name: name,
-          SKU: sku,
-          Category: category,
-          MRP: mrp,
-          Retail_Price: retail,
-          Mechanic_Price: mechanicPrice,
-          Purchase_Price: purchase,
-          Current_Stock: stockQty,
-          Minimum_Stock: minStock,
-          Status: status,
-          Image_URL: imageUrl,
-          Zoho_Item_ID: zohoItemId,
-        });
-      }
-
-      hasMore = Boolean(listRes.page_context?.has_more_page);
-      page++;
+      zohoProducts.push({
+        Product_ID: existing?.Product_ID || zohoItemId,
+        Product_Name: snap.productName,
+        SKU: snap.sku,
+        Category: snap.category,
+        ...(snap.brand ? { Brand: snap.brand } : {}),
+        MRP: snap.mrp,
+        Retail_Price: existing ? existing.Retail_Price : snap.retailPrice,
+        Mechanic_Price: existing ? existing.Mechanic_Price : snap.mechanicPrice,
+        Purchase_Price: existing ? existing.Purchase_Price : snap.purchasePrice,
+        Current_Stock: existing ? existing.Current_Stock : snap.currentStock,
+        Minimum_Stock: existing ? existing.Minimum_Stock : snap.minimumStock,
+        Status: snap.status,
+        Image_URL: existing?.Image_URL || snap.imageUrl,
+        Zoho_Item_ID: snap.zohoItemId,
+      });
     }
 
-    store.PRODUCTS = zohoProducts;
-    if (store.ZOHO) {
-      store.ZOHO.lastSyncAt = new Date().toISOString();
-    }
-    saveStore(store);
     return zohoProducts;
   })();
 
@@ -785,6 +1229,9 @@ function loadStore(): StoreData {
   }
   if (!fs.existsSync(UPLOADS_DIR)) {
     fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
   }
   if (!fs.existsSync(STORE_PATH)) {
     const initial = createInitialStore();
@@ -847,6 +1294,22 @@ function loadStore(): StoreData {
     migrated = true;
     parsed.CUSTOMER_SEARCHES = [];
   }
+  const now = Date.now();
+  if (!Array.isArray(parsed.REVOKED_TOKENS)) {
+    migrated = true;
+    parsed.REVOKED_TOKENS = [];
+  } else {
+    const validRevoked = parsed.REVOKED_TOKENS.filter(
+      (r) => r && typeof r.jti === 'string' && Number(r.exp) > now
+    );
+    if (validRevoked.length !== parsed.REVOKED_TOKENS.length) {
+      migrated = true;
+      parsed.REVOKED_TOKENS = validRevoked;
+    }
+    for (const r of validRevoked) {
+      revokedTokens.set(r.jti, r.exp);
+    }
+  }
   if (migrated) {
     saveStore(parsed);
   }
@@ -867,38 +1330,46 @@ function computeAvailability(currentStock: number, minimumStock: number, status:
   return 'In Stock';
 }
 
+function validateActiveSessionUser(payload: SessionPayload): { ok: true } | { ok: false; status: number; error: string } {
+  if (payload.userId === 'USR-ENV-OWNER') {
+    const envPasscodeSet = Boolean(process.env.OWNER_PASSCODE && process.env.OWNER_PASSCODE.trim().length > 0);
+    const envOwnerUsername = (process.env.OWNER_USERNAME || '').trim().toLowerCase();
+    const usernameAllowed = !envOwnerUsername || payload.username.toLowerCase() === envOwnerUsername;
+    if (!envPasscodeSet || payload.role !== 'OWNER' || !usernameAllowed) {
+      return { ok: false, status: 401, error: 'Owner session is invalid or expired. Please sign in again.' };
+    }
+    return { ok: true };
+  }
+  const store = loadStore();
+  const activeUser = store.USERS.find((u) => u.User_ID === payload.userId && u.Active);
+  if (!activeUser) {
+    return { ok: false, status: 401, error: 'Account is inactive or no longer exists. Please sign in again.' };
+  }
+  if (activeUser.Role !== payload.role) {
+    return { ok: false, status: 403, error: 'Access denied for this role.' };
+  }
+  return { ok: true };
+}
+
 function requireAuth(allowedRoles: Array<'OWNER' | 'MECHANIC' | 'CUSTOMER'>) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const { token, source: authSource } = extractRequestAuth(req);
     const payload = verifyToken(token);
     if (!payload) {
       res.status(401).json({ ok: false, error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    if (authSource === 'cookie' && !verifyCookieRequestCsrf(req, res, payload)) {
       return;
     }
     if (!allowedRoles.includes(payload.role)) {
       res.status(403).json({ ok: false, error: 'Access denied for this role.' });
       return;
     }
-    if (payload.userId === 'USR-ENV-OWNER') {
-      const envPasscodeSet = Boolean(process.env.OWNER_PASSCODE && process.env.OWNER_PASSCODE.trim().length > 0);
-      const envOwnerUsername = (process.env.OWNER_USERNAME || '').trim().toLowerCase();
-      const usernameAllowed = !envOwnerUsername || payload.username.toLowerCase() === envOwnerUsername;
-      if (!envPasscodeSet || payload.role !== 'OWNER' || !usernameAllowed) {
-        res.status(401).json({ ok: false, error: 'Owner session is invalid or expired. Please sign in again.' });
-        return;
-      }
-    } else {
-      const store = loadStore();
-      const activeUser = store.USERS.find((u) => u.User_ID === payload.userId && u.Active);
-      if (!activeUser) {
-        res.status(401).json({ ok: false, error: 'Account is inactive or no longer exists. Please sign in again.' });
-        return;
-      }
-      if (activeUser.Role !== payload.role || !allowedRoles.includes(activeUser.Role)) {
-        res.status(403).json({ ok: false, error: 'Access denied for this role.' });
-        return;
-      }
+    const statusCheck = validateActiveSessionUser(payload);
+    if (!statusCheck.ok) {
+      res.status(statusCheck.status).json({ ok: false, error: statusCheck.error });
+      return;
     }
     req.user = payload;
     next();
@@ -921,11 +1392,31 @@ const CODE_BUNDLE_FILES = [
   { id: 'manifest', label: 'AndroidManifest.xml', relPath: 'android-kotlin/app/src/main/AndroidManifest.xml', lang: 'xml' },
 ];
 
+let serverStarted = false;
+
 async function startServer() {
+  if (serverStarted) {
+    console.warn('[STARTUP WARNING] startServer() called more than once; ignoring duplicate call.');
+    return;
+  }
+  serverStarted = true;
+
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
+
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ ok: true, status: 'ready' });
+  });
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({ ok: true, status: 'ready' });
+  });
+
   if (!fs.existsSync(UPLOADS_DIR)) {
     fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
   }
   app.use('/uploads', express.static(UPLOADS_DIR));
   app.use('/uploads', (_req, res) => {
@@ -986,22 +1477,36 @@ async function startServer() {
     store.USERS.push(user);
     saveStore(store);
 
+    // Session fixation protection: revoke any pre-existing session cookie before issuing a new session
+    const priorAuth = extractRequestAuth(req);
+    if (priorAuth.token) {
+      revokeToken(priorAuth.token);
+    }
+
     const payload: SessionPayload = {
       jti: crypto.randomUUID(),
       userId: user.User_ID,
       username: user.Username,
       fullName: user.Full_Name,
       role: 'OWNER',
-      exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+      exp: Date.now() + SESSION_TTL_MS,
     };
+    const newToken = signToken(payload);
+    setSessionCookie(req, res, newToken);
     res.json({
       ok: true,
-      token: signToken(payload),
+      token: newToken,
+      csrfToken: computeCsrfToken(payload.jti),
       user: { userId: user.User_ID, username: user.Username, fullName: user.Full_Name, role: 'OWNER' },
     });
   });
 
   app.post('/api/auth/login', async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin login request blocked.' });
+      return;
+    }
+
     const username = String(req.body?.username || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
     const expectedRole = String(req.body?.expectedRole || '').trim().toUpperCase();
@@ -1012,6 +1517,21 @@ async function startServer() {
     }
 
     const store = loadStore();
+    const issueLoginResponse = (payload: SessionPayload, userOut: Record<string, unknown>) => {
+      // Session fixation protection: rotate & revoke any pre-login session cookie
+      const priorAuth = extractRequestAuth(req);
+      if (priorAuth.token) {
+        revokeToken(priorAuth.token);
+      }
+      const newToken = signToken(payload);
+      setSessionCookie(req, res, newToken);
+      res.json({
+        ok: true,
+        token: newToken,
+        csrfToken: computeCsrfToken(payload.jti),
+        user: userOut,
+      });
+    };
 
     // Environment override for Owner login: require configured Owner username + timing-safe digest match
     const envPasscode = process.env.OWNER_PASSCODE?.trim();
@@ -1034,12 +1554,13 @@ async function startServer() {
           username: resolvedUsername,
           fullName: resolvedFullName,
           role: 'OWNER',
-          exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+          exp: Date.now() + SESSION_TTL_MS,
         };
-        res.json({
-          ok: true,
-          token: signToken(payload),
-          user: { userId: payload.userId, username: payload.username, fullName: payload.fullName, role: 'OWNER' },
+        issueLoginResponse(payload, {
+          userId: payload.userId,
+          username: payload.username,
+          fullName: payload.fullName,
+          role: 'OWNER',
         });
         return;
       }
@@ -1082,6 +1603,33 @@ async function startServer() {
         return;
       }
 
+      if (verifiedUser.Role === 'OWNER' || verifiedUser.Role === 'MECHANIC') {
+        const rawAppsUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+        if (rawAppsUrl) {
+          const urlCheck = validateAppsScriptUrl(rawAppsUrl);
+          if (urlCheck.ok) {
+            void callAppsScript<{ token?: string }>(
+              urlCheck.url,
+              {
+                action: 'login',
+                username: verifiedUser.Username,
+                password,
+                expectedRole: verifiedUser.Role,
+              },
+              6000
+            )
+              .then((sheetResp) => {
+                if ((sheetResp.ok || sheetResp.success) && typeof sheetResp.token === 'string' && sheetResp.token.trim()) {
+                  cacheAppsScriptToken(urlCheck.url.toString(), verifiedUser.Username, verifiedUser.Role, sheetResp.token);
+                }
+              })
+              .catch(() => {
+                // Non-blocking opportunistic token cache
+              });
+          }
+        }
+      }
+
       const payload: SessionPayload = {
         jti: crypto.randomUUID(),
         userId: verifiedUser.User_ID,
@@ -1089,18 +1637,14 @@ async function startServer() {
         fullName: verifiedUser.Full_Name,
         role: verifiedUser.Role,
         customerCode: verifiedUser.Customer_Code,
-        exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+        exp: Date.now() + SESSION_TTL_MS,
       };
-      res.json({
-        ok: true,
-        token: signToken(payload),
-        user: {
-          userId: verifiedUser.User_ID,
-          username: verifiedUser.Username,
-          fullName: verifiedUser.Full_Name,
-          role: verifiedUser.Role,
-          customerCode: verifiedUser.Customer_Code,
-        },
+      issueLoginResponse(payload, {
+        userId: verifiedUser.User_ID,
+        username: verifiedUser.Username,
+        fullName: verifiedUser.Full_Name,
+        role: verifiedUser.Role,
+        customerCode: verifiedUser.Customer_Code,
       });
       return;
     }
@@ -1134,6 +1678,7 @@ async function startServer() {
             sheetRole === 'OWNER' &&
             sheetUsername === username
           ) {
+            cacheAppsScriptToken(check.url.toString(), sheetUsername, 'OWNER', sheetResp.token);
             let sessionUser = existingLocalOwner;
             if (!sessionUser) {
               const salt = crypto.randomBytes(16).toString('hex');
@@ -1159,17 +1704,13 @@ async function startServer() {
               username: sessionUser.Username,
               fullName: sessionUser.Full_Name,
               role: 'OWNER',
-              exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+              exp: Date.now() + SESSION_TTL_MS,
             };
-            res.json({
-              ok: true,
-              token: signToken(payload),
-              user: {
-                userId: sessionUser.User_ID,
-                username: sessionUser.Username,
-                fullName: sessionUser.Full_Name,
-                role: 'OWNER',
-              },
+            issueLoginResponse(payload, {
+              userId: sessionUser.User_ID,
+              username: sessionUser.Username,
+              fullName: sessionUser.Full_Name,
+              role: 'OWNER',
             });
             return;
           }
@@ -1182,12 +1723,43 @@ async function startServer() {
     res.status(401).json({ ok: false, error: 'Invalid Mobile No. / ID / username or password.' });
   });
 
+  app.get('/api/auth/session', (req, res) => {
+    const { token } = extractRequestAuth(req);
+    const payload = verifyToken(token);
+    if (!payload) {
+      res.json({ ok: true, authenticated: false, user: null });
+      return;
+    }
+    const statusCheck = validateActiveSessionUser(payload);
+    if (!statusCheck.ok) {
+      clearSessionCookie(req, res);
+      res.json({ ok: true, authenticated: false, user: null });
+      return;
+    }
+    res.json({
+      ok: true,
+      authenticated: true,
+      csrfToken: computeCsrfToken(payload.jti),
+      user: {
+        userId: payload.userId,
+        username: payload.username,
+        fullName: payload.fullName,
+        role: payload.role,
+        customerCode: payload.customerCode,
+      },
+    });
+  });
+
   app.post('/api/auth/logout', (req, res) => {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const { token, source } = extractRequestAuth(req);
+    const payload = verifyToken(token);
+    if (source === 'cookie' && payload && !verifyCookieRequestCsrf(req, res, payload)) {
+      return;
+    }
     if (token) {
       revokeToken(token);
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -1240,9 +1812,11 @@ async function startServer() {
 
   app.post('/api/customer/ledger', async (req, res) => {
     const store = loadStore();
-    const authHeader = String(req.headers.authorization || '');
-    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenPayload = bearerToken ? verifyToken(bearerToken) : null;
+    const { token: reqToken, source: authSource } = extractRequestAuth(req);
+    const tokenPayload = reqToken ? verifyToken(reqToken) : null;
+    if (authSource === 'cookie' && tokenPayload && !verifyCookieRequestCsrf(req, res, tokenPayload)) {
+      return;
+    }
 
     const normalizePhone = (raw: string) => String(raw || '').replace(/\D/g, '');
     const phonesMatch = (a: string, b: string) => {
@@ -1528,38 +2102,92 @@ async function startServer() {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
     const store = loadStore();
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+
+    if (!rawUrl) {
+      res.status(502).json({
+        ok: false,
+        error: 'Google Apps Script URL is not configured. Configure it in Owner Console.',
+        products: [],
+        categories: [],
+      });
+      return;
+    }
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({
+        ok: false,
+        error: check.error,
+        products: [],
+        categories: [],
+      });
+      return;
+    }
 
     try {
-      const zohoProducts = await fetchProductsFromZohoBooks(store);
-      const activeProducts = zohoProducts.filter((p) => p.Status === 'ACTIVE');
+      const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+        check.url,
+        'products'
+      );
+      if (!(data.success === true || data.ok === true) || !Array.isArray(data.products)) {
+        throw new Error(data.error || 'Apps Script did not return a valid products list.');
+      }
+
+      const pickRaw = (p: Record<string, unknown>, keys: string[]): unknown => {
+        for (const k of keys) {
+          if (p[k] !== undefined && p[k] !== null && String(p[k]).trim() !== '') return p[k];
+        }
+        return undefined;
+      };
+      const parseNum = (v: unknown): number => {
+        if (v === undefined || v === null || v === '') return 0;
+        const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
+        return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : 0;
+      };
+
+      const activeProducts = data.products.filter(
+        (p) => String(pickRaw(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() !== 'INACTIVE'
+      );
+
       const filtered = activeProducts
         .filter((p) => {
           if (!q) return true;
-          return (
-            p.Product_Name.toLowerCase().includes(q) ||
-            p.SKU.toLowerCase().includes(q) ||
-            p.Product_ID.toLowerCase().includes(q) ||
-            p.Category.toLowerCase().includes(q)
-          );
+          const name = String(pickRaw(p, ['Product_Name', 'productName', 'product_name']) || '').toLowerCase();
+          const sku = String(pickRaw(p, ['SKU', 'sku']) || '').toLowerCase();
+          const pid = String(pickRaw(p, ['Product_ID', 'productId', 'product_id']) || '').toLowerCase();
+          const cat = String(pickRaw(p, ['Category', 'category']) || '').toLowerCase();
+          return name.includes(q) || sku.includes(q) || pid.includes(q) || cat.includes(q);
         })
-        .filter((p) => category === 'all' || p.Category.toLowerCase() === category)
-        .map((p) => ({
-          productId: p.Product_ID,
-          productName: p.Product_Name,
-          sku: p.SKU,
-          category: p.Category,
-          mrp: p.MRP,
-          retailPrice: p.Retail_Price,
-          availableQty: Math.max(0, p.Current_Stock),
-          availabilityStatus: computeAvailability(p.Current_Stock, p.Minimum_Stock, p.Status),
-          imageUrl: sanitizeImageUrl(p.Image_URL),
-        }));
+        .filter((p) => {
+          if (category === 'all') return true;
+          return String(pickRaw(p, ['Category', 'category']) || '').trim().toLowerCase() === category;
+        })
+        .map((p) => {
+          const stock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Current_Stock', 'currentStock', 'current_stock']))));
+          const minStock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']))));
+          const pid = String(pickRaw(p, ['Product_ID', 'productId', 'product_id', 'SKU', 'sku']) || '');
+          const name = String(pickRaw(p, ['Product_Name', 'productName', 'product_name']) || pid);
+          const sku = String(pickRaw(p, ['SKU', 'sku']) || '');
+          const cat = String(pickRaw(p, ['Category', 'category']) || 'General');
+          return {
+            productId: pid,
+            productName: name,
+            sku,
+            category: cat,
+            mrp: parseNum(pickRaw(p, ['MRP', 'mrp'])),
+            retailPrice: parseNum(pickRaw(p, ['Retail_Price', 'retailPrice', 'retail_price', 'Retail Price'])),
+            availableQty: stock,
+            availabilityStatus: stock <= 0 ? 'Out of Stock' : stock <= minStock ? 'Low Stock' : 'In Stock',
+            imageUrl: sanitizeImageUrl(pickRaw(p, ['Image_URL', 'imageUrl', 'image_url'])),
+          };
+        });
 
-      const categories = Array.from(new Set(activeProducts.map((p) => p.Category)));
+      const categories = Array.from(new Set(activeProducts.map((p) => String(pickRaw(p, ['Category', 'category']) || 'General'))));
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
-        source: 'zoho_books',
+        source: 'google_sheets',
         products: filtered,
         categories,
         pointsRules: {
@@ -1569,53 +2197,227 @@ async function startServer() {
       });
     } catch (err) {
       const message =
-        err instanceof Error
-          ? err.message
-          : 'Unable to fetch products from Zoho Books API.';
+        err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.';
       res.status(502).json({
         ok: false,
-        zohoError: true,
-        error: `Zoho Books connection error: ${message}`,
+        error: `Google Sheets API connection error: ${message}`,
         products: [],
         categories: [],
       });
     }
   });
 
-  /* ---------- MECHANIC ROUTE (LIVE ZOHO BOOKS ONLY — SPECIAL MECHANIC PRICE, NO PURCHASE PRICE!) ---------- */
+  /* ---------- MECHANIC ROUTE (GOOGLE SHEETS VIA APPS SCRIPT — MECHANIC PRICE ONLY!) ---------- */
 
   app.get('/api/mechanic/products', requireAuth(['MECHANIC', 'OWNER']), async (req: AuthenticatedRequest, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
     const store = loadStore();
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+
+    if (!rawUrl) {
+      res.status(502).json({
+        ok: false,
+        error: 'Google Apps Script URL is not configured. Configure it in Owner Console.',
+        products: [],
+        categories: [],
+      });
+      return;
+    }
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({
+        ok: false,
+        error: check.error,
+        products: [],
+        categories: [],
+      });
+      return;
+    }
 
     try {
-      const zohoProducts = await fetchProductsFromZohoBooks(store);
-      const activeProducts = zohoProducts.filter((p) => p.Status === 'ACTIVE');
-      const filtered = activeProducts
+      let normalizedAll: Array<{
+        productId: string;
+        productName: string;
+        sku: string;
+        category: string;
+        mrp: number;
+        mechanicPrice: number;
+        mechanicPriceMissing: boolean;
+        currentStock: number;
+        availabilityStatus: string;
+        imageUrl: string;
+      }> = [];
+
+      const normKey = (s: string): string => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      const pickRowField = (row: Record<string, unknown>, keys: string[]): unknown => {
+        for (const k of keys) {
+          if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
+            return row[k];
+          }
+        }
+        const rowKeys = Object.keys(row);
+        for (const k of keys) {
+          const target = normKey(k);
+          for (const rk of rowKeys) {
+            if (normKey(rk) === target && row[rk] !== undefined && row[rk] !== null && String(row[rk]).trim() !== '') {
+              return row[rk];
+            }
+          }
+        }
+        return undefined;
+      };
+      const parsePriceNum = (v: unknown): number | null => {
+        if (v === undefined || v === null || v === '') return null;
+        const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
+        return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : null;
+      };
+
+      const sheetToken = getCachedAppsScriptToken(check.url.toString(), 'MECHANIC', req.user?.username);
+      let loadedAuthenticated = false;
+      let authFallbackReason = '';
+
+      if (sheetToken) {
+        try {
+          const authData = await callAppsScript<{
+            products?: Array<Record<string, unknown>>;
+          }>(
+            check.url,
+            {
+              action: 'getMechanicProducts',
+              token: sheetToken,
+            },
+            25000
+          );
+
+          if ((authData.ok === true || authData.success === true) && Array.isArray(authData.products)) {
+            loadedAuthenticated = true;
+            normalizedAll = authData.products.map((p) => {
+              const stock = Math.max(0, Math.floor(parsePriceNum(pickRowField(p, ['currentStock', 'Current_Stock', 'current_stock', 'Current Stock'])) ?? 0));
+              const mechParsed = parsePriceNum(
+                pickRowField(p, [
+                  'mechanicPrice',
+                  'Mechanic_Price',
+                  'mechanic_price',
+                  'Mechanic Price',
+                  'Workshop_Price',
+                  'Wholesale_Price',
+                ])
+              );
+              const missing = Boolean(p.mechanicPriceMissing) || mechParsed === null || mechParsed <= 0;
+              return {
+                productId: String(pickRowField(p, ['productId', 'Product_ID', 'product_id', 'sku', 'SKU']) || ''),
+                productName: String(pickRowField(p, ['productName', 'Product_Name', 'product_name', 'productId', 'Product_ID']) || ''),
+                sku: String(pickRowField(p, ['sku', 'SKU']) || ''),
+                category: String(pickRowField(p, ['category', 'Category']) || 'General') || 'General',
+                mrp: parsePriceNum(pickRowField(p, ['mrp', 'MRP', 'Max_Retail_Price', 'Max Retail Price'])) ?? 0,
+                mechanicPrice: mechParsed !== null && mechParsed > 0 ? mechParsed : 0,
+                mechanicPriceMissing: missing,
+                currentStock: stock,
+                availabilityStatus:
+                  String(pickRowField(p, ['availabilityStatus', 'Stock_Availability']) || '') ||
+                  (stock <= 0 ? 'Out of Stock' : 'In Stock'),
+                imageUrl: sanitizeImageUrl(pickRowField(p, ['imageUrl', 'Image_URL', 'image_url'])),
+              };
+            });
+          } else {
+            authFallbackReason = authData.error || 'Authenticated getMechanicProducts action unavailable.';
+            if (authData.error && /unauthorized|expired|session/i.test(authData.error)) {
+              invalidateCachedAppsScriptToken(check.url.toString(), req.user?.username);
+            }
+          }
+        } catch (authErr) {
+          authFallbackReason = authErr instanceof Error ? authErr.message : 'Authenticated Apps Script call failed.';
+          // Fall back cleanly to public Google Sheets active list enriched ONLY with stored Mechanic_Price (never Retail_Price)
+        }
+      } else {
+        authFallbackReason = 'Google Sheets session token not cached for this login.';
+      }
+
+      if (!loadedAuthenticated) {
+        const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          'products',
+          {},
+          20000
+        );
+        if (!(data.success === true || data.ok === true) || !Array.isArray(data.products)) {
+          throw new Error(data.error || 'Apps Script did not return a valid products list.');
+        }
+
+        const localByPid = new Map<string, ProductRecord>();
+        const localSkuCounts = new Map<string, number>();
+        const localBySku = new Map<string, ProductRecord>();
+        for (const lp of store.PRODUCTS) {
+          if (lp.Product_ID) localByPid.set(lp.Product_ID.trim(), lp);
+          const sKey = String(lp.SKU || '').trim().toUpperCase();
+          if (sKey) {
+            localSkuCounts.set(sKey, (localSkuCounts.get(sKey) || 0) + 1);
+            if (!localBySku.has(sKey)) localBySku.set(sKey, lp);
+          }
+        }
+
+        const activeProducts = data.products.filter(
+          (p) => String(pickRowField(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() !== 'INACTIVE'
+        );
+
+        normalizedAll = activeProducts.map((p) => {
+          const stock = Math.floor(parsePriceNum(pickRowField(p, ['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? 0);
+          const minStock = Math.floor(parsePriceNum(pickRowField(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? 0);
+          const pid = String(pickRowField(p, ['Product_ID', 'productId', 'product_id', 'Product ID']) || '').trim();
+          const sku = String(pickRowField(p, ['SKU', 'sku']) || '').trim();
+          const skuUpper = sku.toUpperCase();
+
+          let mechPrice: number | null = parsePriceNum(
+            pickRowField(p, [
+              'Mechanic_Price',
+              'mechanicPrice',
+              'mechanic_price',
+              'Mechanic Price',
+              'Workshop_Price',
+              'Wholesale_Price',
+            ])
+          );
+          if (mechPrice === null || mechPrice <= 0) {
+            const localMatch =
+              (pid ? localByPid.get(pid) : undefined) ||
+              (skuUpper && localSkuCounts.get(skuUpper) === 1 ? localBySku.get(skuUpper) : undefined);
+            if (localMatch && Number.isFinite(Number(localMatch.Mechanic_Price)) && Number(localMatch.Mechanic_Price) > 0) {
+              mechPrice = Number(localMatch.Mechanic_Price);
+            }
+          }
+
+          return {
+            productId: pid || sku,
+            productName: String(pickRowField(p, ['Product_Name', 'productName', 'product_name', 'Product Name']) || pid || sku || ''),
+            sku,
+            category: String(pickRowField(p, ['Category', 'category']) || 'General') || 'General',
+            mrp: parsePriceNum(pickRowField(p, ['MRP', 'mrp', 'Max_Retail_Price', 'Max Retail Price'])) ?? 0,
+            mechanicPrice: mechPrice !== null && mechPrice > 0 ? mechPrice : 0,
+            mechanicPriceMissing: mechPrice === null || mechPrice <= 0,
+            currentStock: Math.max(0, stock),
+            availabilityStatus: stock <= 0 ? 'Out of Stock' : stock <= minStock ? 'Low Stock' : 'In Stock',
+            imageUrl: sanitizeImageUrl(pickRowField(p, ['Image_URL', 'imageUrl', 'image_url'])),
+          };
+        });
+      }
+
+      const filtered = normalizedAll
         .filter((p) => {
           if (!q) return true;
-          return (
-            p.Product_Name.toLowerCase().includes(q) ||
-            p.SKU.toLowerCase().includes(q) ||
-            p.Product_ID.toLowerCase().includes(q) ||
-            p.Category.toLowerCase().includes(q)
-          );
+          const name = p.productName.toLowerCase();
+          const sku = p.sku.toLowerCase();
+          const pid = p.productId.toLowerCase();
+          const cat = p.category.toLowerCase();
+          return name.includes(q) || sku.includes(q) || pid.includes(q) || cat.includes(q);
         })
-        .filter((p) => category === 'all' || p.Category.toLowerCase() === category)
-        .map((p) => ({
-          productId: p.Product_ID,
-          productName: p.Product_Name,
-          sku: p.SKU,
-          category: p.Category,
-          mrp: p.MRP,
-          mechanicPrice: p.Mechanic_Price,
-          currentStock: Math.max(0, p.Current_Stock),
-          availabilityStatus: computeAvailability(p.Current_Stock, p.Minimum_Stock, p.Status),
-          imageUrl: sanitizeImageUrl(p.Image_URL),
-        }));
+        .filter((p) => {
+          if (category === 'all') return true;
+          return p.category.trim().toLowerCase() === category;
+        });
 
-      const categories = Array.from(new Set(activeProducts.map((p) => p.Category)));
+      const categories = Array.from(new Set(normalizedAll.map((p) => p.category || 'General')));
 
       const currentUserId = req.user?.userId || '';
       const currentUser = currentUserId ? store.USERS.find((u) => u.User_ID === currentUserId) : undefined;
@@ -1628,7 +2430,7 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
-        source: 'zoho_books',
+        source: loadedAuthenticated ? 'google_sheets_mechanic' : 'google_sheets',
         products: filtered,
         categories,
         myPhone: currentUser?.Phone || '',
@@ -1645,13 +2447,10 @@ async function startServer() {
       });
     } catch (err) {
       const message =
-        err instanceof Error
-          ? err.message
-          : 'Unable to fetch products from Zoho Books API.';
+        err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.';
       res.status(502).json({
         ok: false,
-        zohoError: true,
-        error: `Zoho Books connection error: ${message}`,
+        error: `Google Sheets API connection error: ${message}`,
         products: [],
         categories: [],
       });
@@ -1984,9 +2783,11 @@ async function startServer() {
       return;
     }
 
-    const authHeader = String(req.headers.authorization || '');
-    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenPayload = bearerToken ? verifyToken(bearerToken) : null;
+    const { token: reqToken, source } = extractRequestAuth(req);
+    const tokenPayload = reqToken ? verifyToken(reqToken) : null;
+    if (source === 'cookie' && tokenPayload && !verifyCookieRequestCsrf(req, res, tokenPayload)) {
+      return;
+    }
     const authedCustomer =
       tokenPayload && tokenPayload.role === 'CUSTOMER'
         ? store.USERS.find((u) => u.User_ID === tokenPayload.userId && u.Active)
@@ -2201,14 +3002,8 @@ async function startServer() {
 
   app.get('/api/owner/dashboard', requireAuth(['OWNER']), async (_req, res) => {
     const store = loadStore();
-    let liveProducts: ProductRecord[] = [];
-    let zohoError: string | undefined;
-    try {
-      liveProducts = await fetchProductsFromZohoBooks(store);
-    } catch (err) {
-      zohoError = err instanceof Error ? err.message : 'Unable to fetch products from Zoho Books.';
-      liveProducts = [];
-    }
+    const liveProducts: ProductRecord[] = store.PRODUCTS;
+    const zohoError = lastZohoOAuthDiag?.message;
 
     const now = new Date();
     const todayPrefix = now.toISOString().slice(0, 10);
@@ -2369,12 +3164,7 @@ async function startServer() {
 
   app.get('/api/owner/accounting', requireAuth(['OWNER']), async (_req, res) => {
     const store = loadStore();
-    let liveProducts: ProductRecord[] = [];
-    try {
-      liveProducts = await fetchProductsFromZohoBooks(store);
-    } catch {
-      liveProducts = [];
-    }
+    const liveProducts: ProductRecord[] = store.PRODUCTS;
     const costByProductId = new Map<string, number>();
     for (const p of liveProducts) {
       costByProductId.set(p.Product_ID, Number(p.Purchase_Price || 0));
@@ -2542,25 +3332,99 @@ async function startServer() {
 
   app.get('/api/owner/products', requireAuth(['OWNER']), async (_req, res) => {
     const store = loadStore();
-    try {
-      const zohoProducts = await fetchProductsFromZohoBooks(store);
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    if (!rawUrl) {
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ ok: true, source: 'zoho_books', products: zohoProducts });
+      res.json({ ok: true, source: 'kms_store', products: store.PRODUCTS });
+      return;
+    }
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error, products: [] });
+      return;
+    }
+
+    try {
+      const existingMaps = buildExistingProductLookupMaps(store.PRODUCTS);
+      let rawRows: Array<Record<string, unknown>> | null = null;
+      let usedOwnerAuth = false;
+      let ownerAuthFailureReason = '';
+
+      const ownerToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+      if (ownerToken) {
+        try {
+          const authResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+            check.url,
+            { action: 'getOwnerProducts', token: ownerToken },
+            25000
+          );
+          if ((authResp.ok === true || authResp.success === true) && Array.isArray(authResp.products)) {
+            rawRows = authResp.products;
+            usedOwnerAuth = true;
+          } else {
+            ownerAuthFailureReason = authResp.error || 'Apps Script getOwnerProducts failed.';
+            if (authResp.error && /unauthorized|expired|session/i.test(authResp.error)) {
+              invalidateCachedAppsScriptToken(check.url.toString());
+            }
+          }
+        } catch (err) {
+          ownerAuthFailureReason = err instanceof Error ? err.message : 'Unable to call getOwnerProducts.';
+          // Fall back cleanly to public Google Sheets products read below
+        }
+      } else {
+        ownerAuthFailureReason = 'Google Sheets Owner token is not active in this server session.';
+      }
+
+      if (!rawRows) {
+        const pubResp = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          'products',
+          {},
+          20000
+        );
+        if (!(pubResp.ok === true || pubResp.success === true) || !Array.isArray(pubResp.products)) {
+          throw new Error(pubResp.error || 'Apps Script did not return a valid products list.');
+        }
+        rawRows = pubResp.products;
+      }
+
+      const normalized = rawRows
+        .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
+        .filter((p): p is ProductRecord => p !== null);
+
+      if (usedOwnerAuth) {
+        store.PRODUCTS = normalized;
+        saveStore(store);
+      }
+
+      const missingOwnerPrices = normalized.some((p) => p.Purchase_Price <= 0 || p.Mechanic_Price <= 0);
+      const pricingNotice =
+        !usedOwnerAuth && missingOwnerPrices
+          ? `Loaded public Google Sheets feed (${normalized.length} products) because authenticated getOwnerProducts was not active (${ownerAuthFailureReason}). Public feed excludes Purchase_Price and Mechanic_Price — deploy Code.gs v4.0 in Google Apps Script and sign in with Sheet Owner credentials to load private Purchase & Mechanic prices.`
+          : undefined;
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        source: usedOwnerAuth ? 'google_sheets_owner' : 'google_sheets',
+        ownerAuthLoaded: usedOwnerAuth,
+        ...(pricingNotice ? { pricingNotice } : {}),
+        products: normalized,
+      });
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Unable to fetch products from Zoho Books API.';
       res.status(502).json({
         ok: false,
-        zohoError: true,
-        error: `Zoho Books connection error: ${message}`,
+        error:
+          err instanceof Error
+            ? `Google Sheets API connection error: ${err.message}`
+            : 'Unable to load products from Google Sheets.',
         products: [],
       });
     }
   });
 
-  app.post('/api/owner/products', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
+  app.post('/api/owner/products', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const body = req.body || {};
     const productName = String(body.Product_Name || '').trim();
@@ -2569,17 +3433,15 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Product Name and SKU are required.' });
       return;
     }
-    if (store.PRODUCTS.some((p) => p.SKU.toUpperCase() === sku)) {
-      res.status(409).json({ ok: false, error: `SKU ${sku} already exists.` });
-      return;
-    }
 
     const currentStock = Math.max(0, Math.floor(Number(body.Current_Stock ?? body.Opening_Stock ?? 0)));
+    const brand = String(body.Brand || '').trim();
     const newProduct: ProductRecord = {
-      Product_ID: `PRD-${Date.now()}`,
+      Product_ID: String(body.Product_ID || '').trim() || `PRD-${Date.now()}`,
       Product_Name: productName,
       SKU: sku,
       Category: String(body.Category || 'General').trim(),
+      ...(brand ? { Brand: brand } : {}),
       MRP: Math.max(0, Number(body.MRP || 0)),
       Retail_Price: Math.max(0, Number(body.Retail_Price || 0)),
       Mechanic_Price: Math.max(0, Number(body.Mechanic_Price || 0)),
@@ -2589,6 +3451,26 @@ async function startServer() {
       Status: body.Status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       Image_URL: sanitizeImageUrl(body.Image_URL, productName, String(body.Category || 'General').trim(), sku),
     };
+
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const ownerToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
+    if (rawUrl && ownerToken) {
+      const check = validateAppsScriptUrl(rawUrl);
+      if (check.ok) {
+        try {
+          const saveResp = await callAppsScript<{ product?: Record<string, unknown> }>(
+            check.url,
+            { action: 'saveProduct', token: ownerToken, product: newProduct },
+            25000
+          );
+          if ((saveResp.ok || saveResp.success) && saveResp.product?.Product_ID) {
+            newProduct.Product_ID = String(saveResp.product.Product_ID);
+          }
+        } catch {
+          // Persist locally if Apps Script save unavailable right now
+        }
+      }
+    }
 
     store.PRODUCTS.unshift(newProduct);
     if (currentStock > 0) {
@@ -2611,42 +3493,114 @@ async function startServer() {
     res.json({ ok: true, product: newProduct });
   });
 
-  app.put('/api/owner/products/:id', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
+  app.put('/api/owner/products/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const idx = store.PRODUCTS.findIndex((p) => p.Product_ID === req.params.id);
-    if (idx === -1) {
+    const body = req.body || {};
+
+    let existing: ProductRecord | undefined = idx >= 0 ? store.PRODUCTS[idx] : undefined;
+    if (!existing && body.Product_Name) {
+      existing = {
+        Product_ID: req.params.id,
+        Product_Name: String(body.Product_Name || '').trim(),
+        SKU: String(body.SKU || '').trim(),
+        Category: String(body.Category || 'General').trim(),
+        MRP: Math.max(0, Number(body.MRP || 0)),
+        Retail_Price: Math.max(0, Number(body.Retail_Price || 0)),
+        Mechanic_Price: Math.max(0, Number(body.Mechanic_Price || 0)),
+        Purchase_Price: Math.max(0, Number(body.Purchase_Price || 0)),
+        Current_Stock: Math.max(0, Math.floor(Number(body.Current_Stock ?? 0))),
+        Minimum_Stock: Math.max(0, Number(body.Minimum_Stock ?? 5)),
+        Status: body.Status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+        Image_URL: sanitizeImageUrl(body.Image_URL),
+      };
+    }
+    if (!existing) {
       res.status(404).json({ ok: false, error: 'Product not found.' });
       return;
     }
-    const existing = store.PRODUCTS[idx];
-    const body = req.body || {};
+
+    const resolvePositiveOrExistingPrice = (keys: string[], currentVal: number): number => {
+      for (const k of keys) {
+        const raw = body[k];
+        if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+          const n = typeof raw === 'number' ? raw : Number(String(raw).replace(/[₹,\s]/g, '').trim());
+          if (Number.isFinite(n) && n > 0) {
+            return Math.round(n * 100) / 100;
+          }
+          if (Number.isFinite(n) && n <= 0 && currentVal > 0) {
+            return currentVal;
+          }
+        }
+      }
+      return currentVal;
+    };
+
+    const rawStockInput = body.Current_Stock ?? body.currentStock;
     const nextStock =
-      body.Current_Stock !== undefined
-        ? Math.max(0, Math.floor(Number(body.Current_Stock)))
+      rawStockInput !== undefined && rawStockInput !== null && String(rawStockInput).trim() !== '' && Number.isFinite(Number(rawStockInput))
+        ? Math.max(0, Math.floor(Number(rawStockInput)))
         : existing.Current_Stock;
+    const nextBrand = String(body.Brand ?? body.brand ?? existing.Brand ?? '').trim();
+    const nextName = String(body.Product_Name ?? body.productName ?? existing.Product_Name).trim() || existing.Product_Name;
+    const nextSku = String(body.SKU ?? body.sku ?? existing.SKU).trim() || existing.SKU;
+    const nextCategory = String(body.Category ?? body.category ?? existing.Category).trim() || existing.Category;
+    const rawMinInput = body.Minimum_Stock ?? body.minimumStock;
+    const nextMinStock =
+      rawMinInput !== undefined && rawMinInput !== null && String(rawMinInput).trim() !== '' && Number.isFinite(Number(rawMinInput))
+        ? Math.max(0, Math.floor(Number(rawMinInput)))
+        : existing.Minimum_Stock;
+    const rawImageInput = body.Image_URL ?? body.imageUrl;
+
     const updated: ProductRecord = {
       ...existing,
-      Product_Name: String(body.Product_Name ?? existing.Product_Name).trim(),
-      SKU: String(body.SKU ?? existing.SKU).trim().toUpperCase(),
-      Category: String(body.Category ?? existing.Category).trim(),
-      MRP: Math.max(0, Number(body.MRP ?? existing.MRP)),
-      Retail_Price: Math.max(0, Number(body.Retail_Price ?? existing.Retail_Price)),
-      Mechanic_Price: Math.max(0, Number(body.Mechanic_Price ?? existing.Mechanic_Price)),
-      Purchase_Price: Math.max(0, Number(body.Purchase_Price ?? existing.Purchase_Price)),
+      Product_Name: nextName,
+      SKU: nextSku,
+      Category: nextCategory,
+      Brand: nextBrand,
+      MRP: resolvePositiveOrExistingPrice(['MRP', 'mrp'], existing.MRP),
+      Retail_Price: resolvePositiveOrExistingPrice(['Retail_Price', 'retailPrice', 'Retail Price'], existing.Retail_Price),
+      Mechanic_Price: resolvePositiveOrExistingPrice(['Mechanic_Price', 'mechanicPrice', 'Mechanic Price'], existing.Mechanic_Price),
+      Purchase_Price: resolvePositiveOrExistingPrice(['Purchase_Price', 'purchasePrice', 'Purchase Price'], existing.Purchase_Price),
       Current_Stock: nextStock,
-      Minimum_Stock: Math.max(0, Number(body.Minimum_Stock ?? existing.Minimum_Stock)),
-      Status: body.Status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      Minimum_Stock: nextMinStock,
+      Status: String(body.Status ?? body.status ?? existing.Status).toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       Image_URL:
-        body.Image_URL !== undefined
-          ? sanitizeImageUrl(
-              body.Image_URL,
-              String(body.Product_Name ?? existing.Product_Name).trim(),
-              String(body.Category ?? existing.Category).trim(),
-              String(body.SKU ?? existing.SKU).trim().toUpperCase()
-            )
+        rawImageInput !== undefined
+          ? sanitizeImageUrl(rawImageInput, nextName, nextCategory, nextSku)
           : existing.Image_URL,
     };
-    store.PRODUCTS[idx] = updated;
+
+    let sheetSaved = false;
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const ownerToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
+    if (rawUrl && ownerToken) {
+      const check = validateAppsScriptUrl(rawUrl);
+      if (check.ok) {
+        const saveResp = await callAppsScript<{ product?: Record<string, unknown> }>(
+          check.url,
+          { action: 'saveProduct', token: ownerToken, product: updated },
+          25000
+        );
+        if (!(saveResp.ok || saveResp.success)) {
+          if (saveResp.error && /unauthorized|expired|session/i.test(saveResp.error)) {
+            invalidateCachedAppsScriptToken(rawUrl);
+          }
+          res.status(502).json({
+            ok: false,
+            error: saveResp.error || 'Could not save product update to Google Sheets.',
+          });
+          return;
+        }
+        sheetSaved = true;
+      }
+    }
+
+    if (idx >= 0) {
+      store.PRODUCTS[idx] = updated;
+    } else {
+      store.PRODUCTS.unshift(updated);
+    }
     if (nextStock !== existing.Current_Stock) {
       store.STOCK_MOVEMENTS.unshift({
         Movement_ID: `MOV-${Date.now()}`,
@@ -2664,7 +3618,7 @@ async function startServer() {
       });
     }
     saveStore(store);
-    res.json({ ok: true, product: updated });
+    res.json({ ok: true, sheetSaved, product: updated });
   });
 
   app.get('/api/owner/products/excel-template', requireAuth(['OWNER']), async (_req, res) => {
@@ -2674,6 +3628,7 @@ async function startServer() {
       { header: 'Product_Name', key: 'Product_Name', width: 34 },
       { header: 'SKU', key: 'SKU', width: 16 },
       { header: 'Category', key: 'Category', width: 16 },
+      { header: 'Brand', key: 'Brand', width: 16 },
       { header: 'MRP', key: 'MRP', width: 12 },
       { header: 'Retail_Price', key: 'Retail_Price', width: 14 },
       { header: 'Mechanic_Price', key: 'Mechanic_Price', width: 16 },
@@ -2707,6 +3662,7 @@ async function startServer() {
       { header: 'Product_Name', key: 'Product_Name', width: 34 },
       { header: 'SKU', key: 'SKU', width: 16 },
       { header: 'Category', key: 'Category', width: 16 },
+      { header: 'Brand', key: 'Brand', width: 16 },
       { header: 'MRP', key: 'MRP', width: 12 },
       { header: 'Retail_Price', key: 'Retail_Price', width: 14 },
       { header: 'Mechanic_Price', key: 'Mechanic_Price', width: 16 },
@@ -2722,7 +3678,7 @@ async function startServer() {
     headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF047857' } };
 
     for (const p of store.PRODUCTS) {
-      sheet.addRow(p);
+      sheet.addRow({ ...p, Brand: p.Brand || '' });
     }
 
     const buf = await workbook.xlsx.writeBuffer();
@@ -2802,6 +3758,9 @@ async function startServer() {
       category: 'Category',
       cat: 'Category',
       group: 'Category',
+      brand: 'Brand',
+      manufacturer: 'Brand',
+      make: 'Brand',
       mrp: 'MRP',
       retailprice: 'Retail_Price',
       retailrate: 'Retail_Price',
@@ -2909,6 +3868,7 @@ async function startServer() {
       }
 
       const category = getField('Category') || 'General';
+      const brand = getField('Brand');
       const mrp = parseExcelNumber(getField('MRP'), 0);
       const retailPrice = parseExcelNumber(getField('Retail_Price'), 0);
       const mechanicPrice = parseExcelNumber(getField('Mechanic_Price'), 0);
@@ -2930,6 +3890,7 @@ async function startServer() {
           Product_Name: productName,
           SKU: sku,
           Category: category,
+          ...(colMap.Brand ? { Brand: brand } : existing.Brand ? { Brand: existing.Brand } : {}),
           MRP: colMap.MRP ? mrp : existing.MRP,
           Retail_Price: colMap.Retail_Price ? retailPrice : existing.Retail_Price,
           Mechanic_Price: colMap.Mechanic_Price ? mechanicPrice : existing.Mechanic_Price,
@@ -2962,6 +3923,7 @@ async function startServer() {
           Product_Name: productName,
           SKU: sku,
           Category: category,
+          ...(brand ? { Brand: brand } : {}),
           MRP: mrp,
           Retail_Price: retailPrice,
           Mechanic_Price: mechanicPrice,
@@ -3003,6 +3965,491 @@ async function startServer() {
       skipped,
       errors: errors.slice(0, 15),
     });
+  });
+
+  app.post('/api/owner/products/import-mechanic-price-excel', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const fileName = String(req.body?.fileName || '').trim();
+    const rawBase64 = String(req.body?.fileBase64 || '').trim();
+    const confirmed = req.body?.confirmed === true;
+    const sheetCredentials = req.body?.sheetCredentials || {};
+    const rawManualConfirmations =
+      req.body?.manualConfirmations && typeof req.body.manualConfirmations === 'object'
+        ? (req.body.manualConfirmations as Record<string, unknown>)
+        : {};
+
+    const manualConfirmations: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawManualConfirmations)) {
+      const cleanPid = String(v || '').trim();
+      if (cleanPid) manualConfirmations[String(k).trim()] = cleanPid;
+    }
+
+    if (!rawBase64) {
+      res.status(400).json({ ok: false, error: 'Please select an Excel (.xlsx, .xls) or CSV file.' });
+      return;
+    }
+
+    const lowerName = fileName.toLowerCase();
+    if (!lowerName.endsWith('.xlsx') && !lowerName.endsWith('.xls') && !lowerName.endsWith('.csv')) {
+      res.status(400).json({ ok: false, error: 'Only .xlsx, .xls, or .csv files are supported.' });
+      return;
+    }
+
+    const strippedBase64 = rawBase64.includes(',') ? rawBase64.split(',').pop() || '' : rawBase64;
+    const buffer = Buffer.from(strippedBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > 6 * 1024 * 1024) {
+      res.status(400).json({ ok: false, error: 'File must be non-empty and under 6 MB.' });
+      return;
+    }
+
+    const parsedWorkbook = parseMechanicPriceWorkbook(buffer, fileName);
+    if (!parsedWorkbook.ok) {
+      res.status(400).json({ ok: false, error: parsedWorkbook.error });
+      return;
+    }
+
+    const store = loadStore();
+    const rawUrl = String(sheetCredentials?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({
+        ok: false,
+        error: 'Google Apps Script URL is not configured. Configure it in Users & Settings first.',
+      });
+      return;
+    }
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+
+    // Resolve Apps Script Owner token when credentials are provided or cached
+    let ownerSheetToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+    const sheetUsername = String(sheetCredentials?.username || '').trim();
+    const sheetPassword = String(sheetCredentials?.password || '');
+
+    if (sheetUsername && sheetPassword) {
+      let authRes = await callAppsScript<{ token?: string; sessionToken?: string; error?: string }>(
+        check.url,
+        {
+          action: 'login',
+          username: sheetUsername.toLowerCase(),
+          password: sheetPassword,
+          expectedRole: 'OWNER',
+        },
+        20000
+      );
+      let tok = String(authRes.token || authRes.sessionToken || '').trim();
+      if (!tok && sheetUsername !== sheetUsername.toLowerCase()) {
+        authRes = await callAppsScript<{ token?: string; sessionToken?: string; error?: string }>(
+          check.url,
+          {
+            action: 'login',
+            username: sheetUsername,
+            password: sheetPassword,
+            expectedRole: 'OWNER',
+          },
+          20000
+        );
+        tok = String(authRes.token || authRes.sessionToken || '').trim();
+      }
+      if (!(authRes.ok === true || authRes.success === true) || !tok) {
+        res.status(401).json({ ok: false, error: authRes.error || 'Google Sheet Owner authentication failed.' });
+        return;
+      }
+      ownerSheetToken = tok;
+      cacheAppsScriptToken(check.url.toString(), sheetUsername, 'OWNER', tok);
+    }
+
+    if (confirmed && !ownerSheetToken) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter your Google Sheet Owner username and password to authorize updating Google Sheets.',
+      });
+      return;
+    }
+
+    // Fetch live Google Sheets PRODUCTS snapshot (authenticated getOwnerProducts preferred; public GET allowed ONLY for preview)
+    let rawSheetProducts: Array<Record<string, unknown>> = [];
+    let usedAuthenticatedSheetRead = false;
+
+    if (ownerSheetToken) {
+      try {
+        const ownerRead = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          { action: 'getOwnerProducts', token: ownerSheetToken },
+          30000
+        );
+        if ((ownerRead.ok === true || ownerRead.success === true) && Array.isArray(ownerRead.products)) {
+          rawSheetProducts = ownerRead.products;
+          usedAuthenticatedSheetRead = true;
+        } else if (confirmed) {
+          if (ownerRead.error && /unauthorized|expired|session/i.test(ownerRead.error)) {
+            invalidateCachedAppsScriptToken(check.url.toString());
+          }
+          res.status(502).json({
+            ok: false,
+            error:
+              ownerRead.error ||
+              'Apps Script getOwnerProducts failed. Copy Code.gs (v4.0) and deploy a New version before importing.',
+          });
+          return;
+        }
+      } catch (err) {
+        if (confirmed) {
+          res.status(502).json({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Unable to read live Google Sheets PRODUCTS via getOwnerProducts.',
+          });
+          return;
+        }
+      }
+    }
+
+    if (!usedAuthenticatedSheetRead) {
+      try {
+        const pubRead = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          'products',
+          {},
+          25000
+        );
+        if (!(pubRead.ok === true || pubRead.success === true) || !Array.isArray(pubRead.products)) {
+          throw new Error(pubRead.error || 'Apps Script did not return valid Google Sheets PRODUCTS rows.');
+        }
+        // Enrich omitted Mechanic_Price/Purchase_Price from local mirror during unauthenticated preview
+        const localByPid = new Map<string, ProductRecord>();
+        const localSkuCounts = new Map<string, number>();
+        const localBySku = new Map<string, ProductRecord>();
+        for (const lp of store.PRODUCTS) {
+          if (lp.Product_ID) localByPid.set(lp.Product_ID.trim(), lp);
+          const sKey = String(lp.SKU || '').trim().toUpperCase();
+          if (sKey) {
+            localSkuCounts.set(sKey, (localSkuCounts.get(sKey) || 0) + 1);
+            if (!localBySku.has(sKey)) localBySku.set(sKey, lp);
+          }
+        }
+        rawSheetProducts = pubRead.products.map((rp) => {
+          const pid = String(rp.Product_ID || '').trim();
+          const skuUpper = String(rp.SKU || '').trim().toUpperCase();
+          const localMatch =
+            (pid ? localByPid.get(pid) : undefined) ||
+            (skuUpper && localSkuCounts.get(skuUpper) === 1 ? localBySku.get(skuUpper) : undefined);
+          return {
+            ...rp,
+            Mechanic_Price:
+              rp.Mechanic_Price !== undefined && rp.Mechanic_Price !== ''
+                ? rp.Mechanic_Price
+                : localMatch?.Mechanic_Price ?? '',
+            Purchase_Price:
+              rp.Purchase_Price !== undefined && rp.Purchase_Price !== ''
+                ? rp.Purchase_Price
+                : localMatch?.Purchase_Price ?? '',
+          };
+        });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error:
+            err instanceof Error
+              ? `Could not load Google Sheets PRODUCTS: ${err.message}`
+              : 'Unable to reach Google Sheets Web App.',
+        });
+        return;
+      }
+    }
+
+    const preSheetSnapshots: SheetProductSnapshot[] = [];
+    for (let i = 0; i < rawSheetProducts.length; i++) {
+      const snap = normalizeSheetProductSnapshot(rawSheetProducts[i], i);
+      if (snap) preSheetSnapshots.push(snap);
+    }
+
+    const plan = buildMechanicPriceImportPlan(parsedWorkbook.rows, preSheetSnapshots, manualConfirmations);
+
+    if (!confirmed) {
+      res.json({
+        ok: true,
+        preview: true,
+        fileName,
+        usedAuthenticatedSheetRead,
+        hasCachedOwnerAuth: Boolean(ownerSheetToken),
+        totalSheetProducts: preSheetSnapshots.length,
+        totalExcelRows: plan.totalExcelRows,
+        matchedCount: plan.matchedCount,
+        unmatchedCount: plan.unmatchedCount,
+        duplicateSkuConflicts: plan.duplicateSkuConflicts,
+        missingPricesCount: plan.missingPricesCount,
+        itemsToUpdateCount: plan.itemsToUpdateCount,
+        itemsToUpdate: plan.itemsToUpdate,
+        unmatchedItems: plan.unmatchedItems,
+        duplicateSkuItems: plan.duplicateSkuItems,
+        missingPriceItems: plan.missingPriceItems,
+      });
+      return;
+    }
+
+    const importId = `IMP-MECH-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+
+    if (plan.itemsToUpdate.length === 0) {
+      const emptyReport: StoredMechanicPriceImportReport = {
+        importId,
+        createdAt: new Date().toISOString(),
+        performedBy: req.user?.username || 'owner',
+        fileName,
+        updated: 0,
+        skipped: plan.missingPricesCount,
+        unmatched: plan.unmatchedCount,
+        failed: plan.duplicateSkuConflicts,
+        totalVerified: preSheetSnapshots.length,
+        results: [],
+        unmatchedItems: plan.unmatchedItems,
+        duplicateSkuItems: plan.duplicateSkuItems,
+        missingPriceItems: plan.missingPriceItems,
+        backups: [],
+      };
+      rememberMechanicPriceImportReport(emptyReport);
+      res.json({
+        ok: true,
+        preview: false,
+        ...emptyReport,
+        message: 'No matched rows with valid prices to update.',
+      });
+      return;
+    }
+
+    // Step 1: Create local pre-update backup of existing Mechanic_Price values BEFORE modifying Google Sheets
+    const backups = plan.itemsToUpdate.map((item) => ({
+      productId: item.productId,
+      sku: item.sku,
+      productName: item.productName,
+      previousMechanicPrice: item.currentMechanicPrice,
+      newMechanicPrice: item.newMechanicPrice,
+    }));
+
+    const localBackupFileName = `mechanic-price-backup-${importId}.json`;
+    const localBackupPath = path.resolve(BACKUPS_DIR, localBackupFileName);
+    if (!localBackupPath.startsWith(BACKUPS_DIR + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Invalid backup destination.' });
+      return;
+    }
+    try {
+      fs.writeFileSync(
+        localBackupPath,
+        JSON.stringify(
+          {
+            importId,
+            createdAt: new Date().toISOString(),
+            performedBy: req.user?.username || 'owner',
+            sourceFile: fileName,
+            totalRows: backups.length,
+            rows: backups,
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+    } catch (backupErr) {
+      res.status(500).json({
+        ok: false,
+        error:
+          backupErr instanceof Error
+            ? `Aborting import because pre-update backup failed: ${backupErr.message}`
+            : 'Aborting import because pre-update backup could not be saved.',
+      });
+      return;
+    }
+
+    // Step 2: Update ONLY Mechanic_Price in Google Sheets in safe chunks of 200 (NEVER triggers Zoho sync)
+    const preSnapshotByPid = new Map<string, SheetProductSnapshot>();
+    for (const s of preSheetSnapshots) {
+      preSnapshotByPid.set(s.Product_ID.trim(), s);
+    }
+
+    const batchErrorsByPid = new Map<string, string>();
+    let backupFileUrl = '';
+    const BATCH_SIZE = 200;
+
+    for (let start = 0; start < plan.itemsToUpdate.length; start += BATCH_SIZE) {
+      const chunk = plan.itemsToUpdate.slice(start, start + BATCH_SIZE);
+      const updateResp = await callAppsScript<{
+        updated?: number;
+        backupFileUrl?: string;
+        results?: Array<{ productId?: string; sku?: string; ok?: boolean; error?: string }>;
+      }>(
+        check.url,
+        {
+          action: 'updateMechanicPricesBatch',
+          token: ownerSheetToken,
+          createDriveBackup: start === 0,
+          items: chunk.map((it) => ({
+            productId: it.productId,
+            sku: it.sku,
+            mechanicPrice: it.newMechanicPrice,
+          })),
+        },
+        45000
+      );
+
+      if (!(updateResp.ok === true || updateResp.success === true)) {
+        res.status(502).json({
+          ok: false,
+          error: updateResp.error || 'Failed to update mechanic prices in Google Sheets.',
+          localBackupFileName,
+        });
+        return;
+      }
+
+      if (updateResp.backupFileUrl && !backupFileUrl) {
+        backupFileUrl = String(updateResp.backupFileUrl);
+      }
+      if (Array.isArray(updateResp.results)) {
+        for (const rowRes of updateResp.results) {
+          const rPid = String(rowRes.productId || '').trim();
+          if (rPid && rowRes.ok !== true) {
+            batchErrorsByPid.set(rPid, rowRes.error || 'Batch update failed for this row.');
+          }
+        }
+      }
+    }
+
+    // Step 3: Mandatory authenticated read-back verification from Google Sheets
+    let postSnapshots: SheetProductSnapshot[] = [];
+    try {
+      const verifyResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+        check.url,
+        { action: 'getOwnerProducts', token: ownerSheetToken },
+        30000
+      );
+      if (!(verifyResp.ok === true || verifyResp.success === true) || !Array.isArray(verifyResp.products)) {
+        throw new Error(verifyResp.error || 'Google Sheets read-back verification failed.');
+      }
+      for (let i = 0; i < verifyResp.products.length; i++) {
+        const snap = normalizeSheetProductSnapshot(verifyResp.products[i], i);
+        if (snap) postSnapshots.push(snap);
+      }
+    } catch (verifyErr) {
+      res.status(502).json({
+        ok: false,
+        error:
+          verifyErr instanceof Error
+            ? `Mechanic prices were written, but Google Sheets read-back verification failed: ${verifyErr.message}`
+            : 'Google Sheets read-back verification failed.',
+        localBackupFileName,
+        backupFileUrl,
+      });
+      return;
+    }
+
+    const verified = verifyMechanicPriceReadback(
+      plan.itemsToUpdate,
+      preSnapshotByPid,
+      postSnapshots,
+      batchErrorsByPid
+    );
+
+    // Refresh local store.PRODUCTS mirror strictly from Google Sheets snapshot (keeping Zoho_Item_ID intact)
+    const existingMaps = buildExistingProductLookupMaps(store.PRODUCTS);
+    store.PRODUCTS = postSnapshots.map((s) => {
+      const existing = existingMaps.byId.get(s.Product_ID);
+      return {
+        Product_ID: s.Product_ID,
+        Product_Name: s.Product_Name,
+        SKU: s.SKU,
+        Category: s.Category,
+        ...(s.Brand ? { Brand: s.Brand } : existing?.Brand ? { Brand: existing.Brand } : {}),
+        MRP: s.MRP,
+        Retail_Price: s.Retail_Price,
+        Mechanic_Price: s.Mechanic_Price ?? 0,
+        Purchase_Price: s.Purchase_Price ?? 0,
+        Current_Stock: s.Current_Stock,
+        Minimum_Stock: s.Minimum_Stock,
+        Status: s.Status,
+        Image_URL: s.Image_URL,
+        ...(s.Zoho_Item_ID || existing?.Zoho_Item_ID
+          ? { Zoho_Item_ID: s.Zoho_Item_ID || existing?.Zoho_Item_ID }
+          : {}),
+      };
+    });
+    saveStore(store);
+
+    const report: StoredMechanicPriceImportReport = {
+      importId,
+      createdAt: new Date().toISOString(),
+      performedBy: req.user?.username || 'owner',
+      fileName,
+      updated: verified.verifiedUpdatedCount,
+      skipped: plan.missingPricesCount,
+      unmatched: plan.unmatchedCount,
+      failed: verified.verifiedFailedCount + plan.duplicateSkuConflicts,
+      totalVerified: postSnapshots.length,
+      backupFileUrl: backupFileUrl || undefined,
+      localBackupFileName,
+      results: verified.results,
+      unmatchedItems: plan.unmatchedItems,
+      duplicateSkuItems: plan.duplicateSkuItems,
+      missingPriceItems: plan.missingPriceItems,
+      backups,
+    };
+    rememberMechanicPriceImportReport(report);
+
+    res.json({
+      ok: true,
+      preview: false,
+      ...report,
+    });
+  });
+
+  app.get('/api/owner/products/mechanic-price-import/:importId/export', requireAuth(['OWNER']), (req, res) => {
+    const importId = String(req.params.importId || '').trim();
+    if (!/^IMP-MECH-[A-Za-z0-9_-]{4,64}$/.test(importId)) {
+      res.status(400).json({ ok: false, error: 'Invalid import report ID.' });
+      return;
+    }
+
+    const report = recentMechanicPriceImports.get(importId);
+    if (!report) {
+      res.status(404).json({ ok: false, error: 'Import report expired or not found. Run a preview/import first.' });
+      return;
+    }
+
+    const kind = String(req.query.kind || 'result').trim().toLowerCase();
+    const format = String(req.query.format || 'xlsx').trim().toLowerCase() === 'csv' ? 'csv' : 'xlsx';
+
+    if (kind === 'backup') {
+      const payload = JSON.stringify(
+        {
+          importId: report.importId,
+          createdAt: report.createdAt,
+          performedBy: report.performedBy,
+          sourceFile: report.fileName,
+          count: report.backups.length,
+          rows: report.backups,
+        },
+        null,
+        2
+      );
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="mechanic-price-backup-${importId}.json"`);
+      res.send(payload);
+      return;
+    }
+
+    const outBuf = buildMechanicPriceReportWorkbookBuffer(report, format);
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="mechanic-price-import-${importId}.csv"`);
+    } else {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="mechanic-price-import-${importId}.xlsx"`);
+    }
+    res.send(outBuf);
   });
 
   app.post('/api/owner/upload-image', requireAuth(['OWNER']), async (req, res) => {
@@ -3149,10 +4596,11 @@ async function startServer() {
 
   async function fetchAppsScriptJson<T extends Record<string, unknown>>(
     targetUrl: URL,
-    init: RequestInit = {}
+    init: RequestInit = {},
+    timeoutMs = 15000
   ): Promise<T & AppsScriptJsonResponse> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const resp = await fetch(targetUrl.toString(), {
         ...init,
@@ -3228,14 +4676,14 @@ async function startServer() {
           ok: false,
           success: false,
           error:
-            `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v3.1) for authenticated write/push sync (login, claimOwner, saveProduct, updateStock, uploadProductImage, syncProductsBatch). Click "Copy Code.gs", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
+            `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v4.0) for authenticated endpoints (getOwnerProducts, getMechanicProducts, updateMechanicPricesBatch, updateProductsCategoryBatch, syncProductsBatch). Click "Copy Code.gs", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
         };
       }
 
       return parsed;
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('Google Apps Script request timed out after 15 seconds.');
+        throw new Error(`Google Apps Script request timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
       }
       throw err;
     } finally {
@@ -3246,63 +4694,132 @@ async function startServer() {
   async function callAppsScriptGet<T extends Record<string, unknown>>(
     baseUrl: URL,
     action: 'health' | 'products' | 'search' | 'authStatus',
-    extraParams: Record<string, string> = {}
+    extraParams: Record<string, string> = {},
+    timeoutMs = 15000
   ): Promise<T & AppsScriptJsonResponse> {
     const apiUrl = buildAppsScriptApiUrl(baseUrl, action, extraParams);
-    return fetchAppsScriptJson<T>(apiUrl, { method: 'GET' });
+    return fetchAppsScriptJson<T>(apiUrl, { method: 'GET' }, timeoutMs);
   }
 
   async function callAppsScript<T extends Record<string, unknown>>(
     url: URL,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    timeoutMs = 15000
   ): Promise<T & AppsScriptJsonResponse> {
-    return fetchAppsScriptJson<T>(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    return fetchAppsScriptJson<T>(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      timeoutMs
+    );
+  }
+
+  interface ExistingProductLookupMaps {
+    byId: Map<string, ProductRecord>;
+    bySkuUnique: Map<string, ProductRecord>;
+    skuCounts: Map<string, number>;
+  }
+
+  function buildExistingProductLookupMaps(products: ProductRecord[]): ExistingProductLookupMaps {
+    const byId = new Map<string, ProductRecord>();
+    const skuCounts = new Map<string, number>();
+    const bySkuFirst = new Map<string, ProductRecord>();
+    for (const p of products) {
+      if (p.Product_ID) byId.set(String(p.Product_ID).trim(), p);
+      const sKey = String(p.SKU || '').trim().toUpperCase();
+      if (sKey) {
+        skuCounts.set(sKey, (skuCounts.get(sKey) || 0) + 1);
+        if (!bySkuFirst.has(sKey)) bySkuFirst.set(sKey, p);
+      }
+    }
+    const bySkuUnique = new Map<string, ProductRecord>();
+    for (const [sKey, count] of skuCounts.entries()) {
+      if (count === 1) {
+        const match = bySkuFirst.get(sKey);
+        if (match) bySkuUnique.set(sKey, match);
+      }
+    }
+    return { byId, bySkuUnique, skuCounts };
   }
 
   function normalizeSheetProductRow(
     raw: Record<string, unknown>,
     idx: number,
-    existingBySku: Map<string, ProductRecord>
+    existingLookup: ExistingProductLookupMaps | Map<string, ProductRecord>
   ): ProductRecord | null {
-    const rawId = String(raw.Product_ID || '').trim();
-    const rawName = String(raw.Product_Name || '').trim();
-    const sku = String(raw.SKU || '').trim();
+    const normKey = (s: string): string => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const pickField = (keys: string[]): unknown => {
+      for (const k of keys) {
+        if (raw[k] !== undefined && raw[k] !== null && String(raw[k]).trim() !== '') {
+          return raw[k];
+        }
+      }
+      const rawKeys = Object.keys(raw);
+      for (const k of keys) {
+        const target = normKey(k);
+        for (const rk of rawKeys) {
+          if (normKey(rk) === target && raw[rk] !== undefined && raw[rk] !== null && String(raw[rk]).trim() !== '') {
+            return raw[rk];
+          }
+        }
+      }
+      return undefined;
+    };
+
+    const rawId = String(pickField(['Product_ID', 'productId', 'product_id', 'Product ID']) || '').trim();
+    const rawName = String(pickField(['Product_Name', 'productName', 'product_name', 'Product Name']) || '').trim();
+    const sku = String(pickField(['SKU', 'sku']) || '').trim();
     const name = rawName || rawId;
     if (!name && !sku) return null;
 
     const skuKey = sku.toUpperCase();
-    const existing = skuKey ? existingBySku.get(skuKey) : undefined;
-    const mrp = Number(raw.MRP || 0) || 0;
-    const hasExplicitRetail =
-      raw.Retail_Price !== '' && raw.Retail_Price !== null && raw.Retail_Price !== undefined;
-    const retailPrice = hasExplicitRetail ? Number(raw.Retail_Price || 0) || 0 : mrp;
-    const mechanicPrice =
-      raw.Mechanic_Price !== '' && raw.Mechanic_Price !== null && raw.Mechanic_Price !== undefined
-        ? Number(raw.Mechanic_Price || 0) || 0
-        : existing?.Mechanic_Price ?? retailPrice;
-    const purchasePrice =
-      raw.Purchase_Price !== '' && raw.Purchase_Price !== null && raw.Purchase_Price !== undefined
-        ? Number(raw.Purchase_Price || 0) || 0
-        : existing?.Purchase_Price ?? 0;
+    const existing =
+      existingLookup instanceof Map
+        ? skuKey
+          ? existingLookup.get(skuKey)
+          : undefined
+        : (rawId ? existingLookup.byId.get(rawId) : undefined) ||
+          (!rawId && skuKey ? existingLookup.bySkuUnique.get(skuKey) : undefined);
 
-    const currentStock = Math.max(0, Number(raw.Current_Stock || 0) || 0);
-    const minimumStock = Math.max(0, Number(raw.Minimum_Stock ?? 1) || 0);
-    const rawStatus = String(raw.Status || 'ACTIVE').trim().toUpperCase();
+    const parseSheetNum = (v: unknown): number | null => {
+      if (v === '' || v === null || v === undefined) return null;
+      const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
+      return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : null;
+    };
+
+    const resolvePriceField = (keys: string[], fallback: number): number => {
+      const parsed = parseSheetNum(pickField(keys));
+      if (parsed !== null && parsed > 0) return parsed;
+      if (fallback > 0) return fallback;
+      return parsed ?? 0;
+    };
+
+    const mrp = resolvePriceField(['MRP', 'mrp', 'Max Retail Price'], existing?.MRP ?? 0);
+    const retailPrice = resolvePriceField(['Retail_Price', 'retailPrice', 'retail_price', 'Retail Price'], existing?.Retail_Price ?? 0);
+    const mechanicPrice = resolvePriceField(['Mechanic_Price', 'mechanicPrice', 'mechanic_price', 'Mechanic Price'], existing?.Mechanic_Price ?? 0);
+    const purchasePrice = resolvePriceField(['Purchase_Price', 'purchasePrice', 'purchase_price', 'Purchase Price'], existing?.Purchase_Price ?? 0);
+
+    const currentStock = Math.max(0, Math.floor(parseSheetNum(pickField(['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? existing?.Current_Stock ?? 0));
+    const minimumStock = Math.max(0, Math.floor(parseSheetNum(pickField(['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? existing?.Minimum_Stock ?? 5));
+    const rawStatus = String(pickField(['Status', 'status']) || 'ACTIVE').trim().toUpperCase();
     const status: 'ACTIVE' | 'INACTIVE' = rawStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
 
+    const brand = String(pickField(['Brand', 'brand']) || existing?.Brand || '').trim();
+    const category = String(pickField(['Category', 'category']) || existing?.Category || 'General').trim() || 'General';
     return {
       Product_ID:
+        rawId ||
         existing?.Product_ID ||
-        (rawName && rawId ? rawId : `PRD-${(sku || `ROW-${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '')}`),
+        `PRD-${(sku || `ROW-${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '')}`,
       Product_Name: name || sku,
-      SKU: sku || rawId,
-      Category: String(raw.Category || existing?.Category || 'General').trim() || 'General',
+      SKU: sku,
+      Category: category,
+      ...(brand ? { Brand: brand } : {}),
       MRP: mrp,
       Retail_Price: retailPrice,
       Mechanic_Price: mechanicPrice,
@@ -3311,9 +4828,9 @@ async function startServer() {
       Minimum_Stock: minimumStock,
       Status: status,
       Image_URL: sanitizeImageUrl(
-        String(raw.Image_URL || existing?.Image_URL || ''),
+        String(pickField(['Image_URL', 'imageUrl', 'image_url', 'Image URL']) || existing?.Image_URL || ''),
         name || sku,
-        String(raw.Category || existing?.Category || 'General').trim() || 'General',
+        category,
         sku || rawId
       ),
       ...(existing?.Zoho_Item_ID ? { Zoho_Item_ID: existing.Zoho_Item_ID } : {}),
@@ -3458,36 +4975,59 @@ async function startServer() {
     }
 
     try {
-      const prodData = await callAppsScriptGet<{
-        total?: number;
-        products?: Array<Record<string, unknown>>;
-      }>(check.url, 'products');
-
-      if (!(prodData.success === true || prodData.ok === true) || !Array.isArray(prodData.products)) {
-        res.status(502).json({
-          ok: false,
-          error: prodData.error || 'Apps Script did not return a valid products list.',
-        });
-        return;
+      let rawProducts: Array<Record<string, unknown>> | null = null;
+      const ownerToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+      if (ownerToken) {
+        try {
+          const authResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+            check.url,
+            { action: 'getOwnerProducts', token: ownerToken },
+            30000
+          );
+          if ((authResp.success === true || authResp.ok === true) && Array.isArray(authResp.products)) {
+            rawProducts = authResp.products;
+          } else if (authResp.error && /unauthorized|expired|session/i.test(authResp.error)) {
+            invalidateCachedAppsScriptToken(check.url.toString());
+          }
+        } catch {
+          // Fall back cleanly to public GET products
+        }
       }
 
-      const existingBySku = new Map<string, ProductRecord>();
-      store.PRODUCTS.forEach((p) => {
-        if (p.SKU) existingBySku.set(p.SKU.trim().toUpperCase(), p);
-      });
+      if (!rawProducts) {
+        const prodData = await callAppsScriptGet<{
+          total?: number;
+          products?: Array<Record<string, unknown>>;
+        }>(check.url, 'products', {}, 25000);
+
+        if (!(prodData.success === true || prodData.ok === true) || !Array.isArray(prodData.products)) {
+          res.status(502).json({
+            ok: false,
+            error: prodData.error || 'Apps Script did not return a valid products list.',
+          });
+          return;
+        }
+        rawProducts = prodData.products;
+      }
+
+      const existingLookup = buildExistingProductLookupMaps(store.PRODUCTS);
 
       let imported = 0;
       let updated = 0;
       let skipped = 0;
 
-      for (let i = 0; i < prodData.products.length; i++) {
-        const normalized = normalizeSheetProductRow(prodData.products[i], i, existingBySku);
+      for (let i = 0; i < rawProducts.length; i++) {
+        const normalized = normalizeSheetProductRow(rawProducts[i], i, existingLookup);
         if (!normalized) {
           skipped++;
           continue;
         }
+        const pidKey = normalized.Product_ID.trim();
         const skuKey = normalized.SKU.trim().toUpperCase();
-        const idx = store.PRODUCTS.findIndex((p) => p.SKU.trim().toUpperCase() === skuKey);
+        let idx = store.PRODUCTS.findIndex((p) => p.Product_ID.trim() === pidKey);
+        if (idx === -1 && !rawProducts[i].Product_ID && skuKey && existingLookup.skuCounts.get(skuKey) === 1) {
+          idx = store.PRODUCTS.findIndex((p) => p.SKU.trim().toUpperCase() === skuKey);
+        }
         if (idx >= 0) {
           store.PRODUCTS[idx] = normalized;
           updated++;
@@ -3495,7 +5035,7 @@ async function startServer() {
           store.PRODUCTS.push(normalized);
           imported++;
         }
-        existingBySku.set(skuKey, normalized);
+        existingLookup.byId.set(pidKey, normalized);
       }
 
       store.SETTINGS.appsScriptUrl = check.url.toString();
@@ -3503,7 +5043,7 @@ async function startServer() {
 
       res.json({
         ok: true,
-        total: prodData.products.length,
+        total: rawProducts.length,
         imported,
         updated,
         skipped,
@@ -3515,6 +5055,226 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Failed to pull products from Google Apps Script.',
       });
     }
+  });
+
+  /* ---------- DEDICATED AUTHORITATIVE MRP RECOVERY WORKFLOW ---------- */
+
+  app.post('/api/owner/products/recover-mrp/preview', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const sheetCreds = req.body?.sheetCredentials || {};
+    const rawUrl = String(sheetCreds.appsScriptUrl || req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const sheetUsername = String(sheetCreds.username || req.body?.username || '').trim();
+    const sheetPassword = String(sheetCreds.password || req.body?.password || '');
+    const expectedCount = Math.max(1, Number(req.body?.expectedProductCount || 448));
+
+    if (!rawUrl) {
+      res.status(400).json({
+        ok: false,
+        error: 'Google Apps Script URL is not configured. Configure it in Users & Settings first.',
+      });
+      return;
+    }
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+
+    let ownerToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER', sheetUsername);
+
+    if (sheetUsername && sheetPassword) {
+      try {
+        const loginResp = await callAppsScript<{
+          token?: string;
+          sessionToken?: string;
+          accessToken?: string;
+          data?: { token?: string; sessionToken?: string };
+          error?: string;
+        }>(check.url, {
+          action: 'login',
+          username: sheetUsername.toLowerCase(),
+          password: sheetPassword,
+          expectedRole: 'OWNER',
+        });
+        const extractedToken = String(
+          loginResp.token ||
+            loginResp.sessionToken ||
+            loginResp.accessToken ||
+            loginResp.data?.token ||
+            loginResp.data?.sessionToken ||
+            ''
+        ).trim();
+
+        if (!(loginResp.ok === true || loginResp.success === true) || !extractedToken) {
+          res.status(401).json({
+            ok: false,
+            error:
+              loginResp.error ||
+              'Google Sheet Owner authentication failed. Enter valid credentials from your Google Sheet USERS tab.',
+          });
+          return;
+        }
+        ownerToken = extractedToken;
+        cacheAppsScriptToken(check.url.toString(), sheetUsername, 'OWNER', ownerToken);
+      } catch (authErr) {
+        res.status(502).json({
+          ok: false,
+          error: authErr instanceof Error ? authErr.message : 'Google Sheet Owner login connection failed.',
+        });
+        return;
+      }
+    }
+
+    if (!ownerToken) {
+      res.status(401).json({
+        ok: false,
+        error:
+          'Google Sheet Owner credentials (username and password) are required to authenticate and retrieve full product records for MRP recovery.',
+      });
+      return;
+    }
+
+    // Retrieve all products strictly through authenticated getOwnerProducts
+    try {
+      const authResp = await callAppsScript<{
+        products?: Array<Record<string, unknown>>;
+        error?: string;
+      }>(
+        check.url,
+        { action: 'getOwnerProducts', token: ownerToken },
+        30000
+      );
+
+      if (!(authResp.ok === true || authResp.success === true) || !Array.isArray(authResp.products)) {
+        if (authResp.error && /unauthorized|expired|session/i.test(authResp.error)) {
+          invalidateCachedAppsScriptToken(check.url.toString(), sheetUsername);
+        }
+        res.status(502).json({
+          ok: false,
+          error:
+            authResp.error ||
+            'Apps Script "getOwnerProducts" failed. Ensure Code.gs v4.0 is deployed in your Google Sheet.',
+        });
+        return;
+      }
+
+      const sheetProducts = authResp.products;
+
+      // Verify completeness: must return all expected products
+      if (sheetProducts.length < expectedCount) {
+        res.status(400).json({
+          ok: false,
+          error: `Incomplete Google Sheets response: expected at least ${expectedCount} products, but received ${sheetProducts.length}. Stopping recovery to prevent partial data corruption.`,
+          receivedCount: sheetProducts.length,
+          expectedCount,
+        });
+        return;
+      }
+
+      // Build read-only preview plan with strict validation
+      const plan = buildMrpRecoveryPlan(store.PRODUCTS, sheetProducts, {
+        sourceMethod: 'getOwnerProducts',
+        expectedCount,
+      });
+
+      rememberMrpRecoveryPreview(plan);
+      res.json(plan);
+    } catch (fetchErr) {
+      res.status(502).json({
+        ok: false,
+        error: fetchErr instanceof Error ? fetchErr.message : 'Failed to retrieve products from Google Apps Script.',
+      });
+    }
+  });
+
+  app.post('/api/owner/products/recover-mrp/apply', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const confirmed = req.body?.confirmed === true;
+    const previewId = String(req.body?.previewId || '').trim();
+
+    if (!confirmed) {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit Owner confirmation (confirmed: true) is required before applying MRP recovery.',
+      });
+      return;
+    }
+
+    if (!previewId) {
+      res.status(400).json({
+        ok: false,
+        error: 'Preview ID (previewId) is required. Run MRP recovery preview first.',
+      });
+      return;
+    }
+
+    const previewEntry = recentMrpRecoveryPreviews.get(previewId);
+    if (!previewEntry) {
+      res.status(400).json({
+        ok: false,
+        error: 'MRP recovery preview has expired or was not found. Please run a fresh preview before applying.',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const result = applyMrpRecovery({
+      products: store.PRODUCTS,
+      plan: previewEntry.plan,
+      backupsDir: BACKUPS_DIR,
+      performedBy: req.user?.username || 'owner',
+      confirmed: true,
+      saveStoreFn: () => saveStore(store),
+      loadStoreFn: () => loadStore().PRODUCTS,
+    });
+
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+
+    // Invalidate used preview
+    recentMrpRecoveryPreviews.delete(previewId);
+
+    res.json(result);
+  });
+
+  app.post('/api/owner/products/recover-mrp/rollback', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const confirmed = req.body?.confirmed === true;
+    const backupIdOrFile = String(req.body?.backupId || req.body?.backupFileName || '').trim();
+
+    if (!confirmed) {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit Owner confirmation (confirmed: true) is required before rolling back MRP recovery.',
+      });
+      return;
+    }
+
+    if (!backupIdOrFile) {
+      res.status(400).json({
+        ok: false,
+        error: 'Backup ID or backup file name is required for rollback.',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const result = rollbackMrpRecovery({
+      products: store.PRODUCTS,
+      backupIdOrFile,
+      backupsDir: BACKUPS_DIR,
+      confirmed: true,
+      saveStoreFn: () => saveStore(store),
+      loadStoreFn: () => loadStore().PRODUCTS,
+    });
+
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+
+    res.json(result);
   });
 
   app.get('/api/owner/sheets-search', requireAuth(['OWNER']), async (req, res) => {
@@ -3583,6 +5343,18 @@ async function startServer() {
     const parsedUrl = urlCheck.url;
     if (!sheetUsername || !sheetPassword) {
       res.status(400).json({ ok: false, error: 'Enter your Google Sheet Owner username and password to authorize sync.' });
+      return;
+    }
+
+    const batchResolution = resolveBatchProductsPayload(req.body, store.PRODUCTS, {
+      allowStoreFallback: true,
+    });
+    if (!batchResolution.ok) {
+      res.status(400).json({
+        ok: false,
+        error: batchResolution.error,
+        errorCode: batchResolution.errorCode,
+      });
       return;
     }
 
@@ -3740,30 +5512,107 @@ async function startServer() {
         }
       }
 
+      if (sheetToken) {
+        cacheAppsScriptToken(parsedUrl.toString(), sheetUsername, 'OWNER', sheetToken);
+      }
+
+      const rawTestLimit = Number(req.body?.testLimit || 0);
+      const testLimit = Number.isFinite(rawTestLimit) && rawTestLimit > 0 ? Math.floor(rawTestLimit) : 0;
+
+      const sourceProducts: Array<Record<string, unknown>> = batchResolution.products;
+
+      const readStr = (obj: Record<string, unknown>, keys: string[]): string => {
+        for (const k of keys) {
+          const v = obj[k];
+          if (v !== undefined && v !== null) {
+            const s = String(v).trim();
+            if (s !== '') return s;
+          }
+        }
+        return '';
+      };
+
+      const hasPendingLocalPhoto = (obj: Record<string, unknown>): boolean => {
+        const img = readStr(obj, ['Image_URL', 'image_url', 'imageUrl']);
+        return Boolean(img && (img.startsWith('/uploads/') || img.startsWith('/src/assets/images/')));
+      };
+
+      let targetProducts = sourceProducts;
+      if (testLimit > 0 && sourceProducts.length > testLimit) {
+        const withLocalPhoto = sourceProducts.filter(hasPendingLocalPhoto);
+        const withoutLocalPhoto = sourceProducts.filter((p) => !hasPendingLocalPhoto(p));
+        targetProducts = [...withLocalPhoto, ...withoutLocalPhoto].slice(0, testLimit);
+      }
+
+      const validationErrors: string[] = [];
+      const validatedItems: Array<{
+        raw: Record<string, unknown>;
+        storeProd: ProductRecord | undefined;
+        pid: string;
+        sku: string;
+        name: string;
+        imageUrl: string;
+      }> = [];
+
+      const storeByPid = new Map<string, ProductRecord>();
+      for (const sp of store.PRODUCTS) {
+        if (sp.Product_ID) storeByPid.set(String(sp.Product_ID).trim(), sp);
+      }
+
+      for (let i = 0; i < targetProducts.length; i++) {
+        const item = targetProducts[i] || {};
+        const pid = readStr(item, ['Product_ID', 'product_id', 'productId']);
+        const sku = readStr(item, ['SKU', 'sku', 'Sku']);
+        const name = readStr(item, ['Product_Name', 'product_name', 'productName', 'Name', 'name']);
+
+        if (!pid || !sku) {
+          const missingLabel = !pid && !sku ? 'Product_ID and SKU' : !pid ? 'Product_ID' : 'SKU';
+          validationErrors.push(
+            `Row ${i + 1} (${name || sku || pid || 'Unnamed Product'}): Missing ${missingLabel}.`
+          );
+          continue;
+        }
+
+        validatedItems.push({
+          raw: item,
+          storeProd: storeByPid.get(pid),
+          pid,
+          sku,
+          name: name || pid,
+          imageUrl: readStr(item, ['Image_URL', 'image_url', 'imageUrl']),
+        });
+      }
+
+      if (validatedItems.length === 0) {
+        failSync(
+          400,
+          validationErrors[0] || 'All products in batch are missing Product_ID or SKU.'
+        );
+        return;
+      }
+
       let uploadedImages = 0;
       const imageErrors: string[] = [];
 
       const imageCandidates: Array<{
-        prod: ProductRecord;
+        entry: (typeof validatedItems)[number];
         localFile: string;
         ext: string;
         mimeType: string;
       }> = [];
 
-      for (const prod of store.PRODUCTS) {
-        if (
-          prod.Image_URL &&
-          (prod.Image_URL.startsWith('/uploads/') || prod.Image_URL.startsWith('/src/assets/images/'))
-        ) {
-          const baseDir = prod.Image_URL.startsWith('/uploads/')
+      for (const entry of validatedItems) {
+        const imgUrl = entry.imageUrl;
+        if (imgUrl && (imgUrl.startsWith('/uploads/') || imgUrl.startsWith('/src/assets/images/'))) {
+          const baseDir = imgUrl.startsWith('/uploads/')
             ? UPLOADS_DIR
             : path.resolve(__dirname, 'src/assets/images');
-          const relName = path.basename(prod.Image_URL);
+          const relName = path.basename(imgUrl);
           const localFile = path.resolve(baseDir, relName);
           if (localFile.startsWith(baseDir + path.sep) && fs.existsSync(localFile)) {
             const ext = path.extname(relName).toLowerCase();
             const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-            imageCandidates.push({ prod, localFile, ext, mimeType });
+            imageCandidates.push({ entry, localFile, ext, mimeType });
           }
         }
       }
@@ -3777,34 +5626,38 @@ async function startServer() {
         total: totalImages,
         message:
           totalImages > 0
-            ? `Uploading ${totalImages} product photo${totalImages === 1 ? '' : 's'} to Google Drive...`
+            ? `Uploading ${totalImages} product photo${totalImages === 1 ? '' : 's'} to Google Drive (KMS_PRODUCT_IMAGES)...`
             : 'No local product photos pending upload.',
       });
 
-      // Upload local product images to Google Drive via Apps Script so Image_URL works in Google Sheets & mobile
       for (let idx = 0; idx < imageCandidates.length; idx++) {
-        const { prod, localFile, ext, mimeType } = imageCandidates[idx];
-        const startPercent = Math.round(20 + (idx / Math.max(1, totalImages)) * 60);
+        const { entry, localFile, ext, mimeType } = imageCandidates[idx];
+        const startPercent = Math.round(20 + (idx / Math.max(1, totalImages)) * 55);
         emit({
           type: 'progress',
           step: 'images',
           percent: startPercent,
           current: idx + 1,
           total: totalImages,
-          message: `Uploading photo ${idx + 1} of ${totalImages} (${prod.SKU})...`,
+          message: `Uploading photo ${idx + 1} of ${totalImages} (${entry.pid} · ${entry.sku})...`,
         });
 
         try {
           const bytes = fs.readFileSync(localFile);
+          const safeFileStem = `${entry.pid}_${entry.sku}`.replace(/[^a-zA-Z0-9._-]/g, '_');
           const upData = await callAppsScript<{ imageUrl?: string }>(parsedUrl, {
             action: 'uploadProductImage',
             token: sheetToken,
-            fileName: `${prod.SKU}${ext}`,
+            fileName: `${safeFileStem}${ext}`,
             mimeType,
             imageBase64: bytes.toString('base64'),
           });
           if ((upData.ok || upData.success) && upData.imageUrl) {
-            prod.Image_URL = upData.imageUrl;
+            entry.imageUrl = upData.imageUrl;
+            entry.raw.Image_URL = upData.imageUrl;
+            if (entry.storeProd) {
+              entry.storeProd.Image_URL = upData.imageUrl;
+            }
             uploadedImages++;
           } else {
             const errMsg = upData.error || 'Drive upload rejected';
@@ -3815,7 +5668,7 @@ async function startServer() {
               );
               return;
             }
-            imageErrors.push(`${prod.SKU}: ${errMsg}`);
+            imageErrors.push(`${entry.sku}: ${errMsg}`);
           }
         } catch (imgErr) {
           const msg = imgErr instanceof Error ? imgErr.message : 'Image upload failed';
@@ -3826,69 +5679,141 @@ async function startServer() {
             );
             return;
           }
-          imageErrors.push(`${prod.SKU}: ${msg}`);
+          imageErrors.push(`${entry.sku}: ${msg}`);
         }
       }
 
       emit({
         type: 'progress',
         step: 'sheets',
-        percent: 85,
+        percent: 82,
         current: totalImages,
         total: totalImages,
-        message: `Updating PRODUCTS sheet (${store.PRODUCTS.length} spare parts)...`,
+        message: `Syncing ${validatedItems.length} product${validatedItems.length === 1 ? '' : 's'} to Google Sheet PRODUCTS...`,
       });
 
-      const syncData = await callAppsScript<{ updated?: number; inserted?: number }>(parsedUrl, {
-        action: 'syncProductsBatch',
-        token: sheetToken,
-        products: store.PRODUCTS,
-      });
-      if (!(syncData.ok || syncData.success)) {
-        failSync(502, syncData.error || 'Google Sheets sync failed.');
-        return;
+      const batchPayload = validatedItems.map(({ raw, pid, sku, name, imageUrl }) => ({
+        Product_ID: pid,
+        product_id: pid,
+        Product_Name: name,
+        product_name: name,
+        SKU: sku,
+        sku: sku,
+        Category: String(raw.Category ?? raw.category ?? 'General').trim() || 'General',
+        MRP: Number(raw.MRP ?? raw.mrp ?? 0) || 0,
+        Retail_Price: Number(raw.Retail_Price ?? raw.retailPrice ?? 0) || 0,
+        Mechanic_Price: Number(raw.Mechanic_Price ?? raw.mechanicPrice ?? 0) || 0,
+        Purchase_Price: Number(raw.Purchase_Price ?? raw.purchasePrice ?? 0) || 0,
+        Current_Stock: Math.max(0, Number(raw.Current_Stock ?? raw.currentStock ?? 0) || 0),
+        Minimum_Stock: Math.max(0, Number(raw.Minimum_Stock ?? raw.minimumStock ?? 5) || 0),
+        Status: String(raw.Status ?? raw.status ?? 'ACTIVE').trim().toUpperCase() || 'ACTIVE',
+        Image_URL: imageUrl,
+      }));
+
+      let totalInserted = 0;
+      let totalUpdated = 0;
+      let totalUnchanged = 0;
+      let totalSkipped = 0;
+      let totalFailed = validationErrors.length;
+      let totalVerified = 0;
+      const batchErrors = [...validationErrors];
+      const BATCH_SIZE = 200;
+
+      for (let start = 0; start < batchPayload.length; start += BATCH_SIZE) {
+        const chunk = batchPayload.slice(start, start + BATCH_SIZE);
+        const syncData = await callAppsScript<{
+          added?: number;
+          inserted?: number;
+          updated?: number;
+          unchanged?: number;
+          skipped?: number;
+          failed?: number;
+          errors?: string[];
+          totalVerified?: number;
+        }>(
+          parsedUrl,
+          {
+            action: 'syncProductsBatch',
+            token: sheetToken,
+            preserveExistingFields: true,
+            products: chunk,
+          },
+          45000
+        );
+
+        if (!(syncData.ok || syncData.success)) {
+          failSync(502, syncData.error || 'Google Sheets sync failed.');
+          return;
+        }
+
+        totalInserted += Number(syncData.added ?? syncData.inserted ?? 0);
+        totalUpdated += Number(syncData.updated ?? 0);
+        totalUnchanged += Number(syncData.unchanged ?? 0);
+        totalSkipped += Number(syncData.skipped ?? 0);
+        totalFailed += Number(syncData.failed ?? 0);
+        if (typeof syncData.totalVerified === 'number') {
+          totalVerified = syncData.totalVerified;
+        }
+        if (Array.isArray(syncData.errors)) {
+          for (const errLine of syncData.errors) {
+            batchErrors.push(String(errLine));
+          }
+        }
       }
-
-      emit({
-        type: 'progress',
-        step: 'sheets',
-        percent: 93,
-        current: totalImages,
-        total: totalImages,
-        message: `Syncing SALES ledger (${store.SALES.length} invoices) to Google Sheet...`,
-      });
 
       let syncedSales = 0;
-      try {
-        const salesSyncData = await callAppsScript<{ syncedSales?: number }>(parsedUrl, {
-          action: 'syncSalesBatch',
-          token: sheetToken,
-          sales: store.SALES,
-          saleItems: store.SALE_ITEMS,
+      if (testLimit === 0) {
+        emit({
+          type: 'progress',
+          step: 'sheets',
+          percent: 93,
+          current: totalImages,
+          total: totalImages,
+          message: `Syncing SALES ledger (${store.SALES.length} invoices) to Google Sheet...`,
         });
-        if (salesSyncData.ok || salesSyncData.success) {
-          syncedSales = Number(salesSyncData.syncedSales || 0);
+
+        try {
+          const salesSyncData = await callAppsScript<{ syncedSales?: number }>(parsedUrl, {
+            action: 'syncSalesBatch',
+            token: sheetToken,
+            sales: store.SALES,
+            saleItems: store.SALE_ITEMS,
+          });
+          if (salesSyncData.ok || salesSyncData.success) {
+            syncedSales = Number(salesSyncData.syncedSales || 0);
+          }
+        } catch {
+          // Non-fatal if older Code.gs deployment does not support syncSalesBatch yet
         }
-      } catch {
-        // Non-fatal if older Code.gs deployment does not support syncSalesBatch yet
       }
 
       saveStore(store);
       const resultPayload = {
         ok: true,
-        updated: syncData.updated || 0,
-        inserted: syncData.inserted || 0,
+        received: targetProducts.length,
+        added: totalInserted,
+        inserted: totalInserted,
+        updated: totalUpdated,
+        unchanged: totalUnchanged,
+        skipped: totalSkipped,
+        failed: totalFailed,
+        errors: batchErrors,
+        totalVerified,
         uploadedImages,
         imageErrors,
         syncedSales,
         ownerAutoClaimed,
+        testLimit,
       };
       if (wantStream) {
         emit({
           type: 'complete',
           step: 'done',
           percent: 100,
-          message: 'Google Sheet synchronization complete.',
+          message:
+            testLimit > 0
+              ? `2-product test sync complete (${validatedItems.length} tested).`
+              : 'Google Sheet synchronization complete.',
           ...resultPayload,
         });
         res.end();
@@ -3900,6 +5825,611 @@ async function startServer() {
         502,
         err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.'
       );
+    }
+  });
+
+  /* ---------- MASTER PRODUCT SYNCHRONIZATION AUDIT (STRICTLY 12 FIELDS, NO GST / HSN) ---------- */
+
+  const MASTER_AUDIT_FIELDS = [
+    { key: 'skuId', label: 'Product ID / SKU' },
+    { key: 'productName', label: 'Product Name' },
+    { key: 'category', label: 'Category' },
+    { key: 'brand', label: 'Brand' },
+    { key: 'mrp', label: 'MRP' },
+    { key: 'retailPrice', label: 'Retail Price' },
+    { key: 'mechanicPrice', label: 'Mechanic Price' },
+    { key: 'purchaseCost', label: 'Purchase Cost' },
+    { key: 'stockQuantity', label: 'Stock Quantity' },
+    { key: 'minimumStock', label: 'Minimum Stock' },
+    { key: 'status', label: 'Product Status' },
+    { key: 'image', label: 'Product Image' },
+  ] as const;
+
+  type MasterAuditFieldKey = (typeof MASTER_AUDIT_FIELDS)[number]['key'];
+
+  interface AuditProductSnapshot {
+    skuId: string;
+    productId: string;
+    sku: string;
+    zohoItemId?: string;
+    productName: string;
+    category: string;
+    brand: string;
+    mrp: number | null;
+    retailPrice: number | null;
+    mechanicPrice: number | null;
+    purchaseCost: number | null;
+    stockQuantity: number | null;
+    minimumStock: number | null;
+    status: string;
+    image: string;
+  }
+
+  async function fetchZohoItemsReadOnlyForAudit(store: StoreData): Promise<{
+    connected: boolean;
+    reachable: boolean;
+    error?: string;
+    items: AuditProductSnapshot[];
+  }> {
+    const hasZohoConfig = Boolean(
+      (store.ZOHO && (store.ZOHO.refreshToken || store.ZOHO.accessToken)) ||
+        (process.env.ZOHO_REFRESH_TOKEN || '').trim()
+    );
+    if (!hasZohoConfig) {
+      return {
+        connected: false,
+        reachable: false,
+        error: 'Zoho Books is not connected.',
+        items: [],
+      };
+    }
+
+    try {
+      const { items: rawItems } = await fetchAllZohoItemsPaginated((forceRefresh) =>
+        ensureValidZohoAccessToken(store, Boolean(forceRefresh))
+      );
+      const items: AuditProductSnapshot[] = [];
+
+      for (const item of rawItems) {
+        const zohoItemId = String(item.item_id || '').trim();
+        const name = String(item.name || '').trim();
+        if (!zohoItemId || !name) continue;
+        const snap = normalizeZohoItemToSnapshot(item);
+        const cfMech = extractZohoCustomNumber(item, ['mechanic_price', 'mechanic rate', 'cf_mechanic_price']);
+        const descMech = Number(/Mechanic Price:\s*([0-9.]+)/i.exec(String(item.description || ''))?.[1] || 0);
+        const retail = item.rate !== undefined && item.rate !== null ? Math.max(0, Number(item.rate)) : null;
+        const purchase =
+          item.purchase_rate !== undefined && item.purchase_rate !== null
+            ? Math.max(0, Number(item.purchase_rate))
+            : null;
+        const mechVal = cfMech ?? (descMech > 0 ? descMech : null);
+        const stockRaw = item.stock_on_hand ?? item.available_stock;
+        const stockQty =
+          stockRaw !== undefined && stockRaw !== null ? Math.max(0, Math.floor(Number(stockRaw))) : null;
+        const minStock =
+          item.reorder_level !== undefined && item.reorder_level !== null
+            ? Math.max(0, Math.floor(Number(item.reorder_level)))
+            : null;
+
+        items.push({
+          skuId: `${zohoItemId} / ${snap.sku}`,
+          productId: zohoItemId,
+          sku: snap.sku,
+          zohoItemId,
+          productName: snap.productName,
+          category: snap.category,
+          brand: snap.brand,
+          mrp: snap.mrp,
+          retailPrice: retail,
+          mechanicPrice: mechVal,
+          purchaseCost: purchase,
+          stockQuantity: stockQty,
+          minimumStock: minStock,
+          status: snap.status,
+          image: snap.imageUrl,
+        });
+      }
+
+      return { connected: true, reachable: true, items };
+    } catch (err) {
+      return {
+        connected: true,
+        reachable: false,
+        error: sanitizeZohoText(err instanceof Error ? err.message : 'Unable to fetch Zoho Books items for audit.'),
+        items: [],
+      };
+    }
+  }
+
+  async function fetchSheetsProductsReadOnlyForAudit(store: StoreData): Promise<{
+    configured: boolean;
+    reachable: boolean;
+    error?: string;
+    items: AuditProductSnapshot[];
+  }> {
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    if (!rawUrl) {
+      return {
+        configured: false,
+        reachable: false,
+        error: 'Google Apps Script URL is not configured.',
+        items: [],
+      };
+    }
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      return {
+        configured: true,
+        reachable: false,
+        error: check.error,
+        items: [],
+      };
+    }
+
+    try {
+      let rawRows: Array<Record<string, unknown>> | null = null;
+      const ownerToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+      if (ownerToken) {
+        try {
+          const authData = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+            check.url,
+            { action: 'getOwnerProducts', token: ownerToken },
+            25000
+          );
+          if ((authData.success === true || authData.ok === true) && Array.isArray(authData.products)) {
+            rawRows = authData.products;
+          }
+        } catch {
+          // Fall back cleanly to public GET products
+        }
+      }
+
+      if (!rawRows) {
+        const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          'products',
+          {},
+          20000
+        );
+        if (!(data.success === true || data.ok === true) || !Array.isArray(data.products)) {
+          return {
+            configured: true,
+            reachable: false,
+            error: data.error || 'Apps Script did not return a valid products list.',
+            items: [],
+          };
+        }
+        rawRows = data.products;
+      }
+
+      const items: AuditProductSnapshot[] = [];
+      for (const raw of rawRows) {
+        const productId = String(raw.Product_ID || '').trim();
+        const sku = String(raw.SKU || productId).trim().toUpperCase();
+        const productName = String(raw.Product_Name || productId || sku).trim();
+        if (!sku && !productName) continue;
+        const parseNumOrNull = (v: unknown) => {
+          if (v === '' || v === null || v === undefined) return null;
+          const n = Number(v);
+          return Number.isFinite(n) ? Math.max(0, n) : null;
+        };
+        const status =
+          String(raw.Status || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+
+        items.push({
+          skuId: productId ? `${productId} / ${sku}` : sku,
+          productId: productId || sku,
+          sku,
+          productName,
+          category: String(raw.Category || 'General').trim() || 'General',
+          brand: String(raw.Brand || raw.brand || '').trim(),
+          mrp: parseNumOrNull(raw.MRP),
+          retailPrice: parseNumOrNull(raw.Retail_Price),
+          mechanicPrice: parseNumOrNull(raw.Mechanic_Price),
+          purchaseCost: parseNumOrNull(raw.Purchase_Price),
+          stockQuantity:
+            parseNumOrNull(raw.Current_Stock) !== null
+              ? Math.floor(parseNumOrNull(raw.Current_Stock)!)
+              : null,
+          minimumStock:
+            parseNumOrNull(raw.Minimum_Stock) !== null
+              ? Math.floor(parseNumOrNull(raw.Minimum_Stock)!)
+              : null,
+          status,
+          image: String(raw.Image_URL || '').trim(),
+        });
+      }
+
+      return { configured: true, reachable: true, items };
+    } catch (err) {
+      return {
+        configured: true,
+        reachable: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Google Sheets Web App.',
+        items: [],
+      };
+    }
+  }
+
+  async function runMasterProductSyncAudit(store: StoreData) {
+    const kmsSnapshots: AuditProductSnapshot[] = store.PRODUCTS.map((p) => ({
+      skuId: `${p.Product_ID} / ${p.SKU.trim().toUpperCase()}`,
+      productId: p.Product_ID,
+      sku: p.SKU.trim().toUpperCase(),
+      zohoItemId: p.Zoho_Item_ID,
+      productName: String(p.Product_Name || '').trim(),
+      category: String(p.Category || 'General').trim() || 'General',
+      brand: String(p.Brand || '').trim(),
+      mrp: Number.isFinite(Number(p.MRP)) ? Number(p.MRP) : 0,
+      retailPrice: Number.isFinite(Number(p.Retail_Price)) ? Number(p.Retail_Price) : 0,
+      mechanicPrice: Number.isFinite(Number(p.Mechanic_Price)) ? Number(p.Mechanic_Price) : 0,
+      purchaseCost: Number.isFinite(Number(p.Purchase_Price)) ? Number(p.Purchase_Price) : 0,
+      stockQuantity: Number.isFinite(Number(p.Current_Stock)) ? Math.floor(Number(p.Current_Stock)) : 0,
+      minimumStock: Number.isFinite(Number(p.Minimum_Stock)) ? Math.floor(Number(p.Minimum_Stock)) : 0,
+      status: p.Status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      image: String(p.Image_URL || '').trim(),
+    }));
+
+    const [sheetsRes, zohoRes] = await Promise.all([
+      fetchSheetsProductsReadOnlyForAudit(store),
+      fetchZohoItemsReadOnlyForAudit(store),
+    ]);
+
+    const kmsBySku = new Map<string, AuditProductSnapshot>();
+    for (const item of kmsSnapshots) {
+      if (item.sku) kmsBySku.set(item.sku, item);
+    }
+    const sheetsBySku = new Map<string, AuditProductSnapshot>();
+    for (const item of sheetsRes.items) {
+      if (item.sku) sheetsBySku.set(item.sku, item);
+    }
+    const zohoBySku = new Map<string, AuditProductSnapshot>();
+    const zohoById = new Map<string, AuditProductSnapshot>();
+    for (const item of zohoRes.items) {
+      if (item.sku) zohoBySku.set(item.sku, item);
+      if (item.zohoItemId) zohoById.set(item.zohoItemId, item);
+    }
+
+    const orderedKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    const addKey = (sku: string) => {
+      const k = sku.trim().toUpperCase();
+      if (!k || seenKeys.has(k)) return;
+      seenKeys.add(k);
+      orderedKeys.push(k);
+    };
+    kmsSnapshots.forEach((p) => addKey(p.sku));
+    sheetsRes.items.forEach((p) => addKey(p.sku));
+    zohoRes.items.forEach((p) => addKey(p.sku));
+
+    const fieldMismatchCounts: Record<MasterAuditFieldKey, number> = {
+      skuId: 0,
+      productName: 0,
+      category: 0,
+      brand: 0,
+      mrp: 0,
+      retailPrice: 0,
+      mechanicPrice: 0,
+      purchaseCost: 0,
+      stockQuantity: 0,
+      minimumStock: 0,
+      status: 0,
+      image: 0,
+    };
+
+    const normalizeStr = (v: unknown) => String(v ?? '').trim().toLowerCase();
+    const isSameNumber = (vals: Array<number | null>): boolean => {
+      const present = vals.filter((v): v is number => v !== null && Number.isFinite(v));
+      if (present.length <= 1) return true;
+      return present.every((v) => Math.abs(v - present[0]) <= 0.01);
+    };
+    const isSameImagePresence = (vals: string[]): boolean => {
+      if (vals.length <= 1) return true;
+      const flags = vals.map((v) => Boolean(v.trim()));
+      return flags.every((f) => f === flags[0]);
+    };
+
+    let matchedCount = 0;
+    let mismatchCount = 0;
+    let missingInKmsCount = 0;
+    let missingInSheetsCount = 0;
+    let missingInZohoCount = 0;
+
+    const rows = orderedKeys.map((skuKey) => {
+      const kms = kmsBySku.get(skuKey) || null;
+      const googleSheets = sheetsBySku.get(skuKey) || null;
+      const zohoBooks =
+        zohoBySku.get(skuKey) ||
+        (kms?.zohoItemId ? zohoById.get(kms.zohoItemId) || null : null);
+
+      const availableSnapshots = [kms, googleSheets, zohoBooks].filter(
+        (s): s is AuditProductSnapshot => s !== null
+      );
+
+      const mismatchFields: MasterAuditFieldKey[] = [];
+      if (availableSnapshots.length > 1) {
+        if (new Set(availableSnapshots.map((s) => normalizeStr(s.sku))).size > 1) {
+          mismatchFields.push('skuId');
+        }
+        if (new Set(availableSnapshots.map((s) => normalizeStr(s.productName))).size > 1) {
+          mismatchFields.push('productName');
+        }
+        if (new Set(availableSnapshots.map((s) => normalizeStr(s.category || 'General'))).size > 1) {
+          mismatchFields.push('category');
+        }
+        if (new Set(availableSnapshots.map((s) => normalizeStr(s.brand))).size > 1) {
+          mismatchFields.push('brand');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.mrp))) {
+          mismatchFields.push('mrp');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.retailPrice))) {
+          mismatchFields.push('retailPrice');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.mechanicPrice))) {
+          mismatchFields.push('mechanicPrice');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.purchaseCost))) {
+          mismatchFields.push('purchaseCost');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.stockQuantity))) {
+          mismatchFields.push('stockQuantity');
+        }
+        if (!isSameNumber(availableSnapshots.map((s) => s.minimumStock))) {
+          mismatchFields.push('minimumStock');
+        }
+        if (new Set(availableSnapshots.map((s) => normalizeStr(s.status || 'ACTIVE'))).size > 1) {
+          mismatchFields.push('status');
+        }
+        if (!isSameImagePresence(availableSnapshots.map((s) => s.image))) {
+          mismatchFields.push('image');
+        }
+      }
+
+      for (const fKey of mismatchFields) {
+        fieldMismatchCounts[fKey] += 1;
+      }
+
+      const missingIn: Array<'KMS Local' | 'Google Sheets' | 'Zoho Books'> = [];
+      if (!kms) {
+        missingIn.push('KMS Local');
+        missingInKmsCount++;
+      }
+      if (sheetsRes.reachable && !googleSheets) {
+        missingIn.push('Google Sheets');
+        missingInSheetsCount++;
+      }
+      if (zohoRes.reachable && !zohoBooks) {
+        missingIn.push('Zoho Books');
+        missingInZohoCount++;
+      }
+
+      let auditStatus: 'MATCHED' | 'MISMATCH' | 'MISSING' = 'MATCHED';
+      if (missingIn.length > 0) {
+        auditStatus = 'MISSING';
+      }
+      if (mismatchFields.length > 0) {
+        auditStatus = 'MISMATCH';
+      }
+
+      if (auditStatus === 'MATCHED') matchedCount++;
+      else mismatchCount++;
+
+      const displaySnap = kms || googleSheets || zohoBooks;
+      return {
+        sku: skuKey,
+        productId: kms?.productId || googleSheets?.productId || zohoBooks?.productId || skuKey,
+        productName: displaySnap?.productName || skuKey,
+        auditStatus,
+        missingIn,
+        mismatchFields,
+        kms,
+        googleSheets,
+        zohoBooks,
+      };
+    });
+
+    return {
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      auditFields: MASTER_AUDIT_FIELDS.map((f) => ({ key: f.key, label: f.label })),
+      sources: {
+        kmsLocal: { reachable: true, count: kmsSnapshots.length },
+        googleSheets: {
+          configured: sheetsRes.configured,
+          reachable: sheetsRes.reachable,
+          count: sheetsRes.items.length,
+          error: sheetsRes.error || null,
+        },
+        zohoBooks: {
+          connected: zohoRes.connected,
+          reachable: zohoRes.reachable,
+          count: zohoRes.items.length,
+          error: zohoRes.error || null,
+        },
+      },
+      summary: {
+        totalUniqueProducts: rows.length,
+        matchedCount,
+        mismatchCount,
+        missingInKmsCount,
+        missingInSheetsCount,
+        missingInZohoCount,
+        fieldMismatchCounts,
+      },
+      rows,
+    };
+  }
+
+  app.get('/api/owner/products/sync-audit', requireAuth(['OWNER']), async (_req, res) => {
+    try {
+      const store = loadStore();
+      const report = await runMasterProductSyncAudit(store);
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to run Master Product Synchronization Audit.',
+      });
+    }
+  });
+
+  app.get('/api/owner/products/sync-audit/excel', requireAuth(['OWNER']), async (_req, res) => {
+    try {
+      const store = loadStore();
+      const report = await runMasterProductSyncAudit(store);
+      const workbook = new ExcelJS.Workbook();
+
+      const summarySheet = workbook.addWorksheet('Audit Summary');
+      summarySheet.columns = [
+        { header: 'Metric / Field', key: 'metric', width: 34 },
+        { header: 'Value', key: 'value', width: 42 },
+      ];
+      summarySheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      summarySheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF047857' } };
+
+      summarySheet.addRow({ metric: 'Generated At', value: report.generatedAt });
+      summarySheet.addRow({ metric: 'Total Unique SKUs', value: report.summary.totalUniqueProducts });
+      summarySheet.addRow({ metric: 'Matched Products', value: report.summary.matchedCount });
+      summarySheet.addRow({ metric: 'Products With Mismatches / Missing', value: report.summary.mismatchCount });
+      summarySheet.addRow({ metric: 'KMS Local Storage Count', value: report.sources.kmsLocal.count });
+      summarySheet.addRow({
+        metric: 'Google Sheets Status / Count',
+        value: report.sources.googleSheets.reachable
+          ? `Connected (${report.sources.googleSheets.count})`
+          : report.sources.googleSheets.error || 'Not configured',
+      });
+      summarySheet.addRow({
+        metric: 'Zoho Books Status / Count',
+        value: report.sources.zohoBooks.reachable
+          ? `Connected (${report.sources.zohoBooks.count})`
+          : report.sources.zohoBooks.error || 'Not connected',
+      });
+      for (const f of report.auditFields) {
+        summarySheet.addRow({
+          metric: `Field Mismatches — ${f.label}`,
+          value: report.summary.fieldMismatchCounts[f.key],
+        });
+      }
+
+      const buildAuditDetailSheet = (
+        name: string,
+        sourceRows: typeof report.rows
+      ) => {
+        const sheet = workbook.addWorksheet(name);
+        sheet.columns = [
+          { header: 'SKU', key: 'sku', width: 16 },
+          { header: 'Product Name', key: 'productName', width: 30 },
+          { header: 'Audit Status', key: 'auditStatus', width: 14 },
+          { header: 'Mismatched Fields (12-Field Spec)', key: 'mismatchFields', width: 36 },
+          { header: 'Missing In', key: 'missingIn', width: 22 },
+          { header: 'KMS Product ID / SKU', key: 'kmsSkuId', width: 22 },
+          { header: 'Sheet Product ID / SKU', key: 'sheetSkuId', width: 22 },
+          { header: 'Zoho Product ID / SKU', key: 'zohoSkuId', width: 22 },
+          { header: 'KMS Product Name', key: 'kmsName', width: 26 },
+          { header: 'Sheet Product Name', key: 'sheetName', width: 26 },
+          { header: 'Zoho Product Name', key: 'zohoName', width: 26 },
+          { header: 'KMS Category', key: 'kmsCategory', width: 18 },
+          { header: 'Sheet Category', key: 'sheetCategory', width: 18 },
+          { header: 'Zoho Category', key: 'zohoCategory', width: 18 },
+          { header: 'KMS Brand', key: 'kmsBrand', width: 16 },
+          { header: 'Sheet Brand', key: 'sheetBrand', width: 16 },
+          { header: 'Zoho Brand', key: 'zohoBrand', width: 16 },
+          { header: 'KMS MRP', key: 'kmsMrp', width: 12 },
+          { header: 'Sheet MRP', key: 'sheetMrp', width: 12 },
+          { header: 'Zoho MRP', key: 'zohoMrp', width: 12 },
+          { header: 'KMS Retail Price', key: 'kmsRetail', width: 15 },
+          { header: 'Sheet Retail Price', key: 'sheetRetail', width: 15 },
+          { header: 'Zoho Retail Price', key: 'zohoRetail', width: 15 },
+          { header: 'KMS Mechanic Price', key: 'kmsMech', width: 16 },
+          { header: 'Sheet Mechanic Price', key: 'sheetMech', width: 16 },
+          { header: 'Zoho Mechanic Price', key: 'zohoMech', width: 16 },
+          { header: 'KMS Purchase Cost', key: 'kmsPurchase', width: 16 },
+          { header: 'Sheet Purchase Cost', key: 'sheetPurchase', width: 16 },
+          { header: 'Zoho Purchase Cost', key: 'zohoPurchase', width: 16 },
+          { header: 'KMS Stock Quantity', key: 'kmsStock', width: 16 },
+          { header: 'Sheet Stock Quantity', key: 'sheetStock', width: 16 },
+          { header: 'Zoho Stock Quantity', key: 'zohoStock', width: 16 },
+          { header: 'KMS Minimum Stock', key: 'kmsMin', width: 16 },
+          { header: 'Sheet Minimum Stock', key: 'sheetMin', width: 16 },
+          { header: 'Zoho Minimum Stock', key: 'zohoMin', width: 16 },
+          { header: 'KMS Product Status', key: 'kmsStatus', width: 16 },
+          { header: 'Sheet Product Status', key: 'sheetStatus', width: 16 },
+          { header: 'Zoho Product Status', key: 'zohoStatus', width: 16 },
+          { header: 'KMS Product Image', key: 'kmsImage', width: 28 },
+          { header: 'Sheet Product Image', key: 'sheetImage', width: 28 },
+          { header: 'Zoho Product Image', key: 'zohoImage', width: 28 },
+        ];
+        const headerRow = sheet.getRow(1);
+        headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF047857' } };
+
+        const labelByKey = new Map(report.auditFields.map((f) => [f.key, f.label]));
+        for (const r of sourceRows) {
+          sheet.addRow({
+            sku: r.sku,
+            productName: r.productName,
+            auditStatus: r.auditStatus,
+            mismatchFields: r.mismatchFields.map((k) => labelByKey.get(k) || k).join(', ') || 'None',
+            missingIn: r.missingIn.join(', ') || 'None',
+            kmsSkuId: r.kms?.skuId || '—',
+            sheetSkuId: r.googleSheets?.skuId || '—',
+            zohoSkuId: r.zohoBooks?.skuId || '—',
+            kmsName: r.kms?.productName || '—',
+            sheetName: r.googleSheets?.productName || '—',
+            zohoName: r.zohoBooks?.productName || '—',
+            kmsCategory: r.kms?.category || '—',
+            sheetCategory: r.googleSheets?.category || '—',
+            zohoCategory: r.zohoBooks?.category || '—',
+            kmsBrand: r.kms?.brand || '—',
+            sheetBrand: r.googleSheets?.brand || '—',
+            zohoBrand: r.zohoBooks?.brand || '—',
+            kmsMrp: r.kms?.mrp ?? '—',
+            sheetMrp: r.googleSheets?.mrp ?? '—',
+            zohoMrp: r.zohoBooks?.mrp ?? '—',
+            kmsRetail: r.kms?.retailPrice ?? '—',
+            sheetRetail: r.googleSheets?.retailPrice ?? '—',
+            zohoRetail: r.zohoBooks?.retailPrice ?? '—',
+            kmsMech: r.kms?.mechanicPrice ?? '—',
+            sheetMech: r.googleSheets?.mechanicPrice ?? '—',
+            zohoMech: r.zohoBooks?.mechanicPrice ?? '—',
+            kmsPurchase: r.kms?.purchaseCost ?? '—',
+            sheetPurchase: r.googleSheets?.purchaseCost ?? '—',
+            zohoPurchase: r.zohoBooks?.purchaseCost ?? '—',
+            kmsStock: r.kms?.stockQuantity ?? '—',
+            sheetStock: r.googleSheets?.stockQuantity ?? '—',
+            zohoStock: r.zohoBooks?.stockQuantity ?? '—',
+            kmsMin: r.kms?.minimumStock ?? '—',
+            sheetMin: r.googleSheets?.minimumStock ?? '—',
+            zohoMin: r.zohoBooks?.minimumStock ?? '—',
+            kmsStatus: r.kms?.status || '—',
+            sheetStatus: r.googleSheets?.status || '—',
+            zohoStatus: r.zohoBooks?.status || '—',
+            kmsImage: r.kms?.image || '—',
+            sheetImage: r.googleSheets?.image || '—',
+            zohoImage: r.zohoBooks?.image || '—',
+          });
+        }
+      };
+
+      buildAuditDetailSheet('Master Sync Audit', report.rows);
+      buildAuditDetailSheet(
+        'Mismatches Only',
+        report.rows.filter((r) => r.auditStatus !== 'MATCHED')
+      );
+
+      const buf = await workbook.xlsx.writeBuffer();
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="KMS_Master_Sync_Audit.xlsx"');
+      res.send(Buffer.from(buf));
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to generate Master Sync Audit Excel report.',
+      });
     }
   });
 
@@ -4443,19 +6973,41 @@ async function startServer() {
       (process.env.ZOHO_CLIENT_ID || '').trim() &&
         (process.env.ZOHO_CLIENT_SECRET || '').trim()
     );
-    if ((!store.ZOHO || (!store.ZOHO.refreshToken && !store.ZOHO.accessToken)) && (process.env.ZOHO_REFRESH_TOKEN || '').trim()) {
+    if (
+      (!store.ZOHO || (!store.ZOHO.refreshToken && !store.ZOHO.accessToken)) &&
+      (process.env.ZOHO_REFRESH_TOKEN || '').trim()
+    ) {
       try {
         await ensureValidZohoAccessToken(store);
       } catch {
-        // Status still reflects disconnected cleanly if env bootstrap fails
+        // Diagnostics captures safe error state without exposing secrets
       }
     }
     const zoho = store.ZOHO;
+    if (zoho?.organizationId && zoho.organizationId.trim() !== ENFORCED_ZOHO_ORG_ID) {
+      const orgErr = validateEnforcedZohoOrganizationId(zoho.organizationId, 'stored connection');
+      if (!orgErr.ok) {
+        const activeReg = parseZohoRegion(zoho.region);
+        lastZohoOAuthDiag = {
+          errorCode: 'org_id_mismatch',
+          message: orgErr.error,
+          region: activeReg,
+          accountsBase: ZOHO_REGIONS[activeReg].accountsBase,
+          apiBase: ZOHO_REGIONS[activeReg].apiBase,
+          checkedRegions: [activeReg],
+          tokenSource: zoho.refreshToken ? 'owner_oauth_store' : 'env_refresh_token',
+          at: new Date().toISOString(),
+        };
+      }
+    }
+    const diagnostics = inspectZohoConfig(store);
     res.json({
       ok: true,
       configured,
       connected: Boolean(zoho && (zoho.refreshToken || zoho.accessToken)),
       region: zoho?.region || parseZohoRegion(process.env.ZOHO_REGION || 'in'),
+      enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+      confirmedUserId: CONFIRMED_ZOHO_USER_ID,
       organizationId: zoho?.organizationId || '',
       organizationName: zoho?.organizationName || '',
       organizations: zoho?.organizations || [],
@@ -4463,23 +7015,231 @@ async function startServer() {
       lastSyncAt: zoho?.lastSyncAt || '',
       syncedSalesCount: zoho?.syncedSaleIds?.length || 0,
       redirectUri: getZohoRedirectUri(req),
+      diagnostics,
     });
   });
 
-  app.get('/api/owner/zoho/auth-url', requireAuth(['OWNER']), (req, res) => {
+  app.post('/api/owner/zoho/test-connection', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
+    const envClientId = (process.env.ZOHO_CLIENT_ID || '').trim();
+    const envClientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
+    const envRefreshToken = (process.env.ZOHO_REFRESH_TOKEN || '').trim();
+    const activeRegion = parseZohoRegion(store.ZOHO?.region || process.env.ZOHO_REGION || 'in');
+    const regionCfg = ZOHO_REGIONS[activeRegion];
+    const refreshToken = store.ZOHO?.refreshToken || envRefreshToken;
+    const tokenSource: 'env_refresh_token' | 'owner_oauth_store' | 'none' = store.ZOHO?.refreshToken
+      ? 'owner_oauth_store'
+      : envRefreshToken
+        ? 'env_refresh_token'
+        : 'none';
+
+    try {
+      const verification = await verifyLiveZohoConnection({
+        envOrganizationId: envOrgId,
+        storedOrganizationId: store.ZOHO?.organizationId || '',
+        clientId: envClientId,
+        clientSecret: envClientSecret,
+        refreshToken,
+        tokenSource,
+        region: activeRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        onTokenRefreshed: (accessToken, expiresInSec, organizations, chosen) => {
+          store.ZOHO = {
+            region: activeRegion,
+            accessToken,
+            refreshToken,
+            expiresAt: Date.now() + expiresInSec * 1000,
+            organizationId: chosen.organizationId,
+            organizationName: chosen.name || 'Zoho Books Organization',
+            organizations,
+            connectedAt: store.ZOHO?.connectedAt || new Date().toISOString(),
+            lastSyncAt: store.ZOHO?.lastSyncAt || '',
+            syncedSaleIds: store.ZOHO?.syncedSaleIds || [],
+          };
+          saveStore(store);
+        },
+      });
+
+      if (verification.verified) {
+        lastZohoOAuthDiag = null;
+        res.json({
+          ...verification,
+          diagnostics: inspectZohoConfig(store),
+        });
+        return;
+      }
+
+      if (verification.errorCode && verification.errorCode !== 'not_configured') {
+        lastZohoOAuthDiag = {
+          errorCode: sanitizeZohoText(verification.errorCode),
+          message: sanitizeZohoText(verification.error || 'Zoho Books connection verification failed.'),
+          region: activeRegion,
+          accountsBase: regionCfg.accountsBase,
+          apiBase: regionCfg.apiBase,
+          checkedRegions: [activeRegion],
+          tokenSource,
+          availableOrganizations: verification.organizations.length > 0 ? verification.organizations : undefined,
+          at: new Date().toISOString(),
+        };
+      } else {
+        lastZohoOAuthDiag = null;
+      }
+
+      const failureStatus =
+        verification.errorCode === 'not_configured' || verification.errorCode === 'missing_oauth_credentials'
+          ? 400
+          : 502;
+
+      res.status(failureStatus).json({
+        ...verification,
+        diagnostics: inspectZohoConfig(store),
+      });
+    } catch (err) {
+      const rawMsg = sanitizeZohoText(
+        err instanceof Error ? err.message : 'Zoho OAuth live verification failed.'
+      );
+      lastZohoOAuthDiag = {
+        errorCode: 'verification_error',
+        message: rawMsg,
+        region: activeRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        checkedRegions: [activeRegion],
+        tokenSource,
+        at: new Date().toISOString(),
+      };
+      res.status(502).json({
+        ok: false,
+        verified: false,
+        enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+        confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+        envOrganizationId: envOrgId,
+        connectedOrganizationId: '',
+        connectedOrganizationName: '',
+        currencyCode: '',
+        region: activeRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        tokenSource,
+        organizations: [],
+        error: rawMsg,
+        errorCode: 'verification_error',
+        steps: {
+          envOrgValidation: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          oauthRefresh: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          organizationsApi: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          organizationMatch: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+        },
+        diagnostics: inspectZohoConfig(store),
+      });
+    }
+  });
+
+  app.get('/api/owner/zoho/verify', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
+    const envClientId = (process.env.ZOHO_CLIENT_ID || '').trim();
+    const envClientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
+    const envRefreshToken = (process.env.ZOHO_REFRESH_TOKEN || '').trim();
+    const activeRegion = parseZohoRegion(store.ZOHO?.region || process.env.ZOHO_REGION || 'in');
+    const regionCfg = ZOHO_REGIONS[activeRegion];
+    const refreshToken = store.ZOHO?.refreshToken || envRefreshToken;
+    const tokenSource: 'env_refresh_token' | 'owner_oauth_store' | 'none' = store.ZOHO?.refreshToken
+      ? 'owner_oauth_store'
+      : envRefreshToken
+        ? 'env_refresh_token'
+        : 'none';
+
+    try {
+      const verification = await verifyLiveZohoConnection({
+        envOrganizationId: envOrgId,
+        storedOrganizationId: store.ZOHO?.organizationId || '',
+        clientId: envClientId,
+        clientSecret: envClientSecret,
+        refreshToken,
+        tokenSource,
+        region: activeRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        // Strictly read-only: does not mutate store or sync products
+      });
+
+      const httpStatus = verification.verified
+        ? 200
+        : verification.errorCode === 'not_configured' || verification.errorCode === 'missing_oauth_credentials'
+          ? 400
+          : 502;
+
+      res.status(httpStatus).json({
+        ...verification,
+        diagnostics: inspectZohoConfig(store),
+      });
+    } catch (err) {
+      const rawMsg = sanitizeZohoText(
+        err instanceof Error ? err.message : 'Zoho live verification failed.'
+      );
+      res.status(502).json({
+        ok: false,
+        verified: false,
+        enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+        confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+        envOrganizationId: envOrgId,
+        connectedOrganizationId: '',
+        connectedOrganizationName: '',
+        currencyCode: '',
+        region: activeRegion,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        tokenSource,
+        organizations: [],
+        error: rawMsg,
+        errorCode: 'verification_error',
+        steps: {
+          envOrgValidation: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          oauthRefresh: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          organizationsApi: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+          organizationMatch: { ok: false, status: 'SKIPPED', message: 'Verification aborted.' },
+        },
+        diagnostics: inspectZohoConfig(store),
+      });
+    }
+  });
+
+  const buildZohoAuthUrlForOwner = (req: Request, rawRegion: unknown, clearMismatchedStore: boolean) => {
     const clientId = (process.env.ZOHO_CLIENT_ID || '').trim();
     const clientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
+    const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
     const redirectUri = getZohoRedirectUri(req);
 
     if (!clientId || !clientSecret) {
-      res.status(400).json({
-        ok: false,
+      return {
+        ok: false as const,
+        status: 400,
         error: `Set ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET in AI Studio Secrets first. Add this Redirect URI in Zoho API Console: ${redirectUri}`,
-      });
-      return;
+      };
     }
 
-    const region = parseZohoRegion(req.query.region);
+    if (envOrgId && envOrgId !== ENFORCED_ZOHO_ORG_ID) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: `Server environment ZOHO_ORGANIZATION_ID is "${envOrgId}", expected ${ENFORCED_ZOHO_ORG_ID}. Update ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run / AI Studio Secrets first.`,
+      };
+    }
+
+    if (clearMismatchedStore) {
+      const store = loadStore();
+      if (store.ZOHO) {
+        delete store.ZOHO;
+        // Preserve all existing 448 KMS products, sales, users, and Google Sheets data
+        saveStore(store);
+      }
+      lastZohoOAuthDiag = null;
+    }
+
+    const region = parseZohoRegion(rawRegion || process.env.ZOHO_REGION || 'in');
     const regionCfg = ZOHO_REGIONS[region];
 
     const now = Date.now();
@@ -4500,11 +7260,33 @@ async function startServer() {
       prompt: 'consent',
     });
 
-    res.json({
-      ok: true,
+    return {
+      ok: true as const,
       url: `${regionCfg.accountsBase}/oauth/v2/auth?${params.toString()}`,
       redirectUri,
-    });
+      accountsBase: regionCfg.accountsBase,
+      enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+      confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+    };
+  };
+
+  app.get('/api/owner/zoho/auth-url', requireAuth(['OWNER']), (req, res) => {
+    const clearExisting = String(req.query.reconnect || '').trim() === '1';
+    const built = buildZohoAuthUrlForOwner(req, req.query.region, clearExisting);
+    if (!built.ok) {
+      res.status(built.status).json({ ok: false, error: built.error });
+      return;
+    }
+    res.json(built);
+  });
+
+  app.post('/api/owner/zoho/reconnect', requireAuth(['OWNER']), (req, res) => {
+    const built = buildZohoAuthUrlForOwner(req, req.body?.region, true);
+    if (!built.ok) {
+      res.status(built.status).json({ ok: false, error: built.error });
+      return;
+    }
+    res.json(built);
   });
 
   const handleZohoCallback = async (req: Request, res: Response) => {
@@ -4539,7 +7321,7 @@ async function startServer() {
           ? `Zoho Redirect URI mismatch (${oauthError}). Add ${getZohoRedirectUri(req)} to Authorized Redirect URIs in Zoho API Console.`
           : `Zoho authorization declined: ${oauthError}`;
       sendPopupResult(
-        { type: 'ZOHO_OAUTH_ERROR', error: errDetail },
+        { type: 'ZOHO_OAUTH_ERROR', errorCode: 'oauth_declined', error: errDetail },
         errDetail
       );
       return;
@@ -4549,7 +7331,7 @@ async function startServer() {
     if (state) zohoOAuthStates.delete(state);
     if (!stateEntry || Date.now() > stateEntry.exp || !code) {
       sendPopupResult(
-        { type: 'ZOHO_OAUTH_ERROR', error: 'Invalid or expired Zoho OAuth state. Please try connecting again.' },
+        { type: 'ZOHO_OAUTH_ERROR', errorCode: 'invalid_state', error: 'Invalid or expired Zoho OAuth state. Please try connecting again.' },
         'Invalid or expired Zoho OAuth session. Please try again.'
       );
       return;
@@ -4557,9 +7339,10 @@ async function startServer() {
 
     const clientId = (process.env.ZOHO_CLIENT_ID || '').trim();
     const clientSecret = (process.env.ZOHO_CLIENT_SECRET || '').trim();
+    const envOrgId = (process.env.ZOHO_ORGANIZATION_ID || '').trim();
     if (!clientId || !clientSecret) {
       sendPopupResult(
-        { type: 'ZOHO_OAUTH_ERROR', error: 'ZOHO_CLIENT_ID or ZOHO_CLIENT_SECRET is missing on server.' },
+        { type: 'ZOHO_OAUTH_ERROR', errorCode: 'missing_credentials', error: 'ZOHO_CLIENT_ID or ZOHO_CLIENT_SECRET is missing on server.' },
         'Zoho server credentials missing.'
       );
       return;
@@ -4570,71 +7353,79 @@ async function startServer() {
     const redirectUri = stateEntry.redirectUri || getZohoRedirectUri(req);
 
     try {
-      const tokenParams = new URLSearchParams({
+      const exchange = await completeZohoOAuthExchange({
         code,
-        client_id: clientId,
-        client_secret: clientSecret,
-        redirect_uri: redirectUri,
-        grant_type: 'authorization_code',
+        clientId,
+        clientSecret,
+        redirectUri,
+        accountsBase: regionCfg.accountsBase,
+        apiBase: regionCfg.apiBase,
+        envOrganizationId: envOrgId,
       });
-      const tokenRes = await fetch(`${regionCfg.accountsBase}/oauth/v2/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: tokenParams.toString(),
-      });
-      const tokenData = (await tokenRes.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error?: string;
-      };
-      if (!tokenRes.ok || !tokenData.access_token) {
-        throw new Error(tokenData.error || 'Failed to exchange Zoho authorization code.');
+
+      if (!exchange.ok) {
+        const store = loadStore();
+        if (store.ZOHO && store.ZOHO.organizationId !== ENFORCED_ZOHO_ORG_ID) {
+          delete store.ZOHO;
+          saveStore(store);
+        }
+        lastZohoOAuthDiag = {
+          errorCode: sanitizeZohoText(exchange.errorCode),
+          message: sanitizeZohoText(exchange.error),
+          region,
+          accountsBase: regionCfg.accountsBase,
+          apiBase: regionCfg.apiBase,
+          checkedRegions: [region],
+          tokenSource: 'owner_oauth_store',
+          availableOrganizations: exchange.organizations.length > 0 ? exchange.organizations : undefined,
+          at: new Date().toISOString(),
+        };
+        sendPopupResult(
+          {
+            type: 'ZOHO_OAUTH_ERROR',
+            errorCode: exchange.errorCode,
+            error: exchange.error,
+            availableOrganizations: exchange.organizations,
+            enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+            confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+          },
+          exchange.error
+        );
+        return;
       }
 
-      const orgResp = await zohoApiRequest<{
-        organizations?: Array<{
-          organization_id?: string;
-          name?: string;
-          currency_code?: string;
-          is_default_org?: boolean;
-        }>;
-      }>(regionCfg.apiBase, '/organizations', tokenData.access_token);
-
-      const organizations: ZohoOrganization[] = (orgResp.organizations || []).map((org) => ({
-        organizationId: String(org.organization_id || ''),
-        name: String(org.name || 'Zoho Books Organization'),
-        currencyCode: String(org.currency_code || 'INR'),
-        isDefault: Boolean(org.is_default_org),
-      })).filter((o) => Boolean(o.organizationId));
-
-      if (organizations.length === 0) {
-        throw new Error('No Zoho Books organization found on this Zoho account.');
-      }
-
-      const chosen = organizations.find((o) => o.isDefault) || organizations[0];
+      const chosen = exchange.organization;
       const store = loadStore();
       store.ZOHO = {
         region,
-        accessToken: tokenData.access_token,
-        refreshToken: tokenData.refresh_token || store.ZOHO?.refreshToken || '',
-        expiresAt: Date.now() + Number(tokenData.expires_in || 3600) * 1000,
+        accessToken: exchange.accessToken,
+        refreshToken: exchange.refreshToken || store.ZOHO?.refreshToken || '',
+        expiresAt: Date.now() + exchange.expiresIn * 1000,
         organizationId: chosen.organizationId,
         organizationName: chosen.name,
-        organizations,
+        organizations: exchange.organizations,
         connectedAt: new Date().toISOString(),
         lastSyncAt: store.ZOHO?.lastSyncAt || '',
         syncedSaleIds: store.ZOHO?.syncedSaleIds || [],
       };
+      lastZohoOAuthDiag = null;
       saveStore(store);
 
       sendPopupResult(
-        { type: 'ZOHO_OAUTH_SUCCESS', organizationName: chosen.name },
-        `Connected to Zoho Books (${chosen.name}). This window will close automatically.`
+        {
+          type: 'ZOHO_OAUTH_SUCCESS',
+          organizationId: chosen.organizationId,
+          organizationName: chosen.name,
+          currencyCode: chosen.currencyCode || 'INR',
+          organizations: exchange.organizations,
+          enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+          confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+        },
+        `Connected to Zoho Books (${chosen.name} · Org ${chosen.organizationId}). This window will close automatically.`
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Zoho OAuth exchange failed.';
-      sendPopupResult({ type: 'ZOHO_OAUTH_ERROR', error: msg }, msg);
+      const msg = sanitizeZohoText(err instanceof Error ? err.message : 'Zoho OAuth exchange failed.');
+      sendPopupResult({ type: 'ZOHO_OAUTH_ERROR', errorCode: 'oauth_exchange_error', error: msg }, msg);
     }
   };
 
@@ -4647,13 +7438,22 @@ async function startServer() {
       return;
     }
     const orgId = String(req.body?.organizationId || '').trim();
+    const orgCheck = validateEnforcedZohoOrganizationId(orgId, 'organization selection');
+    if (!orgCheck.ok) {
+      res.status(400).json({ ok: false, error: orgCheck.error });
+      return;
+    }
     const found = store.ZOHO.organizations.find((o) => o.organizationId === orgId);
     if (!found) {
-      res.status(404).json({ ok: false, error: 'Organization not found.' });
+      res.status(404).json({
+        ok: false,
+        error: `Required Zoho Organization ID ${ENFORCED_ZOHO_ORG_ID} was not found in authorized organizations. Reconnect Zoho Books.`,
+      });
       return;
     }
     store.ZOHO.organizationId = found.organizationId;
     store.ZOHO.organizationName = found.name;
+    lastZohoOAuthDiag = null;
     saveStore(store);
     res.json({ ok: true, organizationId: found.organizationId, organizationName: found.name });
   });
@@ -4697,11 +7497,16 @@ async function startServer() {
         }
       }
 
+      const imageOrgCheck = validateEnforcedZohoOrganizationId(orgId, 'uploadZohoItemImage');
+      if (!imageOrgCheck.ok) {
+        return;
+      }
+
       if (imageBuffer && imageBuffer.length > 0) {
         const form = new FormData();
         form.append('image', new Blob([new Uint8Array(imageBuffer)], { type: mimeType }), filename);
         await fetch(
-          `${apiBase}/items/${encodeURIComponent(itemId)}/image?organization_id=${encodeURIComponent(orgId)}`,
+          `${apiBase}/items/${encodeURIComponent(itemId)}/image?organization_id=${encodeURIComponent(imageOrgCheck.orgId)}`,
           {
             method: 'POST',
             headers: {
@@ -4716,246 +7521,170 @@ async function startServer() {
     }
   }
 
-  async function fetchZohoItemImage(
-    apiBase: string,
-    orgId: string,
-    token: string,
-    itemId: string,
-    imageName?: string
-  ): Promise<string> {
-    try {
-      const resp = await fetch(
-        `${apiBase}/items/${encodeURIComponent(itemId)}/image?organization_id=${encodeURIComponent(orgId)}`,
-        {
-          headers: {
-            Authorization: `Zoho-oauthtoken ${token}`,
-          },
-        }
-      );
-      if (resp.ok) {
-        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-        if (contentType.includes('image/')) {
-          const ab = await resp.arrayBuffer();
-          const buffer = Buffer.from(ab);
-          if (buffer.length > 0) {
-            const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
-            const baseName = imageName ? path.basename(imageName, path.extname(imageName)) : `zoho-${itemId}`;
-            const filename = `${baseName}-${crypto.randomUUID()}.${ext}`;
-            const targetPath = path.resolve(UPLOADS_DIR, filename);
-            if (targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-              fs.writeFileSync(targetPath, buffer);
-              return `/uploads/${filename}`;
-            }
-          }
-        }
-      }
-    } catch {
-      // Ignore fetch image error
-    }
-    return '';
-  }
-
   app.post('/api/owner/zoho/sync-items', requireAuth(['OWNER']), async (_req, res) => {
     const store = loadStore();
     try {
-      const { token, apiBase, orgId } = await ensureValidZohoAccessToken(store);
-      const existingBySku = new Map<string, string>();
-      let page = 1;
-      let hasMore = true;
+      const result = await pushKmsProductsToZoho({
+        products: store.PRODUCTS,
+        getAuth: (forceRefresh) => ensureValidZohoAccessToken(store, Boolean(forceRefresh)),
+        uploadImageFn: uploadZohoItemImage,
+      });
 
-      while (hasMore && page <= 5) {
-        const listRes = await zohoApiRequest<{
-          items?: Array<{ item_id?: string; sku?: string }>;
-          page_context?: { has_more_page?: boolean };
-        }>(apiBase, `/items?organization_id=${encodeURIComponent(orgId)}&page=${page}&per_page=200`, token);
-
-        for (const item of listRes.items || []) {
-          const sku = String(item.sku || '').trim().toUpperCase();
-          if (sku && item.item_id) {
-            existingBySku.set(sku, String(item.item_id));
-          }
+      if (result.created > 0 || result.updated > 0) {
+        if (store.ZOHO) {
+          store.ZOHO.lastSyncAt = new Date().toISOString();
         }
-        hasMore = Boolean(listRes.page_context?.has_more_page);
-        page++;
+        saveStore(store);
       }
 
-      let created = 0;
-      let updated = 0;
-      let skipped = 0;
-
-      for (const prod of store.PRODUCTS) {
-        const sku = prod.SKU.trim().toUpperCase();
-        if (!sku || !prod.Product_Name.trim()) {
-          skipped++;
-          continue;
-        }
-        const zohoItemId = existingBySku.get(sku);
-        const payload: Record<string, unknown> = {
-          name: prod.Product_Name,
-          sku,
-          rate: prod.Retail_Price,
-          purchase_rate: prod.Purchase_Price,
-          item_type: 'sales_and_purchases',
-          product_type: 'goods',
-          reorder_level: prod.Minimum_Stock,
-          description: `Category: ${prod.Category} | MRP: ${prod.MRP} | Mechanic Price: ${prod.Mechanic_Price}`,
-        };
-
-        let targetItemId = zohoItemId;
-        if (zohoItemId) {
-          await zohoApiRequest(
-            apiBase,
-            `/items/${encodeURIComponent(zohoItemId)}?organization_id=${encodeURIComponent(orgId)}`,
-            token,
-            { method: 'PUT', body: JSON.stringify(payload) }
-          );
-          updated++;
-        } else {
-          if (prod.Current_Stock > 0) {
-            payload.initial_stock = prod.Current_Stock;
-            payload.initial_stock_rate = prod.Purchase_Price > 0 ? prod.Purchase_Price : prod.Retail_Price;
-          }
-          const createRes = await zohoApiRequest<{ item?: { item_id?: string } }>(
-            apiBase,
-            `/items?organization_id=${encodeURIComponent(orgId)}`,
-            token,
-            { method: 'POST', body: JSON.stringify(payload) }
-          );
-          targetItemId = createRes.item?.item_id;
-          created++;
-        }
-
-        if (targetItemId) {
-          prod.Zoho_Item_ID = String(targetItemId);
-          if (prod.Image_URL) {
-            await uploadZohoItemImage(apiBase, orgId, token, targetItemId, prod.Image_URL);
-          }
-        }
+      if (!result.ok) {
+        res.status(502).json({
+          ...result,
+          error:
+            result.failedItems[0]?.reason ||
+            'Failed to push products to Zoho Books.',
+        });
+        return;
       }
 
-      if (store.ZOHO) {
-        store.ZOHO.lastSyncAt = new Date().toISOString();
-      }
-      saveStore(store);
-
-      res.json({ ok: true, created, updated, skipped });
+      res.json(result);
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to push items to Zoho Books.',
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        failed: 0,
+        skippedItems: [],
+        failedItems: [],
+        error: sanitizeZohoText(err instanceof Error ? err.message : 'Failed to push items to Zoho Books.'),
+      });
+    }
+  });
+
+  app.post('/api/owner/zoho/pull-items/preview', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    try {
+      const approvedFields: ApprovedImportFields = normalizeApprovedFields(req.body?.approvedFields);
+      const { items: zohoItems, pagesFetched, orgId } = await fetchAllZohoItemsPaginated((forceRefresh) =>
+        ensureValidZohoAccessToken(store, Boolean(forceRefresh))
+      );
+
+      const plan = buildZohoToKmsImportPlan({
+        existingProducts: store.PRODUCTS,
+        zohoItems,
+        organizationId: orgId,
+        pagesFetched,
+        approvedFields,
+      });
+
+      const compactRows = plan.rows.map((r) => ({
+        Product_ID: r.Product_ID,
+        Zoho_Item_ID: r.Zoho_Item_ID,
+        SKU: r.SKU,
+        Product_Name: r.Product_Name,
+        Category: r.Category,
+        Brand: r.Brand,
+        MRP: r.MRP,
+        Retail_Price: r.Retail_Price,
+        Mechanic_Price: r.Mechanic_Price,
+        Purchase_Price: r.Purchase_Price,
+        Current_Stock: r.Current_Stock,
+        Minimum_Stock: r.Minimum_Stock,
+        Status: r.Status,
+        Image_URL: r.Image_URL,
+        action: r.action,
+        matchBy: r.matchBy,
+        reason: r.reason,
+        isDuplicateConflict: Boolean(r.isDuplicateConflict),
+        safeUpdateFields: r.safeUpdateFields,
+        protectedDiffFields: r.protectedDiffFields,
+      }));
+
+      res.json({
+        ok: true,
+        preview: {
+          organizationId: plan.organizationId,
+          pagesFetched: plan.pagesFetched,
+          totalZohoItems: plan.totalZohoItems,
+          activeCount: plan.activeCount,
+          inactiveCount: plan.inactiveCount,
+          newCount: plan.newCount,
+          matchedCount: plan.matchedCount,
+          updatedCount: plan.updatedCount,
+          skippedCount: plan.skippedCount,
+          failedCount: plan.failedCount,
+          duplicateConflictCount: plan.duplicateConflictCount,
+          protectedDiffCounts: plan.protectedDiffCounts,
+          approvedFields,
+          rows: compactRows,
+        },
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: sanitizeZohoText(err instanceof Error ? err.message : 'Failed to preview Zoho Books items.'),
       });
     }
   });
 
   app.post('/api/owner/zoho/pull-items', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    if (req.body?.confirmed !== true) {
+      res.status(400).json({
+        ok: false,
+        error: 'Import preview confirmation is required before applying Zoho Books items to KMS.',
+      });
+      return;
+    }
+
     const store = loadStore();
     try {
-      const { token, apiBase, orgId } = await ensureValidZohoAccessToken(store);
-      let page = 1;
-      let hasMore = true;
-      let inserted = 0;
-      let updated = 0;
-      const batchTs = Date.now();
-      let idxCounter = 0;
+      const approvedFields: ApprovedImportFields = normalizeApprovedFields(req.body?.approvedFields);
+      const { items: zohoItems, pagesFetched, orgId } = await fetchAllZohoItemsPaginated((forceRefresh) =>
+        ensureValidZohoAccessToken(store, Boolean(forceRefresh))
+      );
 
-      while (hasMore && page <= 5) {
-        const listRes = await zohoApiRequest<{
-          items?: Array<{
-            item_id?: string;
-            name?: string;
-            sku?: string;
-            rate?: number;
-            purchase_rate?: number;
-            stock_on_hand?: number;
-            reorder_level?: number;
-            status?: string;
-            image_name?: string;
-          }>;
-          page_context?: { has_more_page?: boolean };
-        }>(apiBase, `/items?organization_id=${encodeURIComponent(orgId)}&page=${page}&per_page=200`, token);
+      const plan = buildZohoToKmsImportPlan({
+        existingProducts: store.PRODUCTS,
+        zohoItems,
+        organizationId: orgId,
+        pagesFetched,
+        approvedFields,
+      });
 
-        for (const item of listRes.items || []) {
-          idxCounter++;
-          const name = String(item.name || '').trim();
-          const sku = String(item.sku || `ZOHO-${item.item_id || idxCounter}`).trim().toUpperCase();
-          if (!name) continue;
+      const applied = applyZohoImportPlanToStore({
+        products: store.PRODUCTS,
+        stockMovements: store.STOCK_MOVEMENTS,
+        plan,
+        performedBy: req.user?.username || 'owner',
+      });
 
-          const retail = Math.max(0, Number(item.rate || 0));
-          const purchase = Math.max(0, Number(item.purchase_rate || 0));
-          const stockQty = Math.max(0, Math.floor(Number(item.stock_on_hand || 0)));
-          const minStock = Math.max(0, Math.floor(Number(item.reorder_level || 5)));
-          const status: 'ACTIVE' | 'INACTIVE' =
-            String(item.status || '').toLowerCase() === 'inactive' ? 'INACTIVE' : 'ACTIVE';
-
-          let itemImage = '';
-          if (item.item_id && item.image_name) {
-            itemImage = await fetchZohoItemImage(apiBase, orgId, token, item.item_id, item.image_name);
-          }
-
-          const existingIdx = store.PRODUCTS.findIndex((p) => p.SKU.toUpperCase() === sku);
-          if (existingIdx >= 0) {
-            const existing = store.PRODUCTS[existingIdx];
-            store.PRODUCTS[existingIdx] = {
-              ...existing,
-              Product_Name: name,
-              Retail_Price: retail > 0 ? retail : existing.Retail_Price,
-              Purchase_Price: purchase > 0 ? purchase : existing.Purchase_Price,
-              Minimum_Stock: minStock,
-              Status: status,
-              Image_URL: itemImage || existing.Image_URL,
-              Zoho_Item_ID: item.item_id ? String(item.item_id) : existing.Zoho_Item_ID,
-            };
-            updated++;
-          } else {
-            const newProduct: ProductRecord = {
-              Product_ID: `PRD-${batchTs}-${idxCounter}`,
-              Product_Name: name,
-              SKU: sku,
-              Category: 'Zoho Import',
-              MRP: retail,
-              Retail_Price: retail,
-              Mechanic_Price: Math.round(retail * 0.85),
-              Purchase_Price: purchase,
-              Current_Stock: stockQty,
-              Minimum_Stock: minStock,
-              Status: status,
-              Image_URL: itemImage,
-              ...(item.item_id ? { Zoho_Item_ID: String(item.item_id) } : {}),
-            };
-            store.PRODUCTS.unshift(newProduct);
-            if (stockQty > 0) {
-              store.STOCK_MOVEMENTS.unshift({
-                Movement_ID: `MOV-${batchTs}-${idxCounter}`,
-                Date: new Date().toISOString(),
-                Product_ID: newProduct.Product_ID,
-                Product_Name: newProduct.Product_Name,
-                SKU: newProduct.SKU,
-                Movement_Type: 'OPENING',
-                Reference_ID: newProduct.Product_ID,
-                Qty_Change: stockQty,
-                Stock_Before: 0,
-                Stock_After: stockQty,
-                Notes: 'Imported from Zoho Books',
-                Performed_By: req.user?.username || 'owner',
-              });
-            }
-            inserted++;
-          }
-        }
-        hasMore = Boolean(listRes.page_context?.has_more_page);
-        page++;
-      }
-
+      store.PRODUCTS = applied.products;
+      store.STOCK_MOVEMENTS = applied.stockMovements;
       if (store.ZOHO) {
         store.ZOHO.lastSyncAt = new Date().toISOString();
       }
       saveStore(store);
 
-      res.json({ ok: true, inserted, updated });
+      res.json({
+        ok: true,
+        organizationId: orgId,
+        pagesFetched,
+        totalZohoItems: plan.totalZohoItems,
+        activeCount: plan.activeCount,
+        inactiveCount: plan.inactiveCount,
+        inserted: applied.inserted,
+        updated: applied.updated,
+        matched: plan.matchedCount,
+        unchanged: applied.unchanged,
+        skipped: applied.skipped,
+        failed: applied.failed,
+        duplicateConflictCount: plan.duplicateConflictCount,
+      });
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to pull items from Zoho Books.',
+        error: sanitizeZohoText(err instanceof Error ? err.message : 'Failed to pull items from Zoho Books.'),
       });
     }
   });
@@ -4963,7 +7692,6 @@ async function startServer() {
   app.post('/api/owner/products/bulk-category', requireAuth(['OWNER']), async (req, res) => {
     const confirmed = req.body?.confirmed === true;
     const targetCategory = String(req.body?.targetCategory || '').trim();
-    const rawProductIds: unknown[] = Array.isArray(req.body?.productIds) ? req.body.productIds : [];
 
     if (!confirmed) {
       res.status(400).json({
@@ -4980,20 +7708,13 @@ async function startServer() {
       return;
     }
 
-    const uniqueProductIds: string[] = [];
-    const seenIds = new Set<string>();
-    for (const rawId of rawProductIds) {
-      const pid = String(rawId || '').trim();
-      if (pid && !seenIds.has(pid)) {
-        seenIds.add(pid);
-        uniqueProductIds.push(pid);
-      }
-    }
-
-    if (uniqueProductIds.length === 0) {
+    const store = loadStore();
+    const batchResolution = resolveProductIdsBatchPayload(req.body, store.PRODUCTS);
+    if (!batchResolution.ok) {
       res.status(400).json({
         ok: false,
-        error: 'Select at least one product to update.',
+        error: batchResolution.error,
+        errorCode: batchResolution.errorCode,
       });
       return;
     }
@@ -5015,39 +7736,14 @@ async function startServer() {
       zohoBooks: ChannelOutcome;
     };
 
-    const store = loadStore();
-    const productById = new Map<string, ProductRecord>();
-    for (const p of store.PRODUCTS) {
-      productById.set(p.Product_ID, p);
-    }
-
     const results: BulkItemOutcome[] = [];
     const validProducts: ProductRecord[] = [];
     let storeModified = false;
 
-    for (const pid of uniqueProductIds) {
-      const existing = productById.get(pid);
-      if (!existing) {
-        results.push({
-          productId: pid,
-          productName: '(Missing Product)',
-          sku: '',
-          previousCategory: '',
-          targetCategory,
-          kms: { status: 'failed', message: 'Product not found in KMS inventory.' },
-          googleSheets: updateGoogleSheets
-            ? { status: 'failed', message: 'Product not found in KMS inventory.' }
-            : { status: 'pending', message: 'Google Sheets sync not selected.' },
-          zohoBooks: updateZohoBooks
-            ? { status: 'failed', message: 'Product not found in KMS inventory.' }
-            : { status: 'pending', message: 'Zoho Books sync not selected.' },
-        });
-        continue;
-      }
-
+    for (const existing of batchResolution.products) {
       const prevCat = existing.Category;
       if (updateKms && existing.Category !== targetCategory) {
-        // Update ONLY Category field, preserving all prices, GST, HSN, stock, status, and images
+        // Update ONLY Category field, preserving all prices, stock, status, and images
         existing.Category = targetCategory;
         storeModified = true;
       }
@@ -5146,6 +7842,7 @@ async function startServer() {
                 'Google Sheet Owner authentication failed. Verify credentials and ensure Code.gs is deployed.'
             );
           } else {
+            cacheAppsScriptToken(urlCheck.url.toString(), sheetUsername, 'OWNER', sheetToken);
             const batchPayloadItems = validProducts.map((p) => ({
               productId: p.Product_ID,
               sku: p.SKU,
@@ -5159,12 +7856,16 @@ async function startServer() {
                 category?: string;
                 error?: string;
               }>;
-            }>(urlCheck.url, {
-              action: 'updateProductsCategoryBatch',
-              token: sheetToken,
-              targetCategory,
-              items: batchPayloadItems,
-            });
+            }>(
+              urlCheck.url,
+              {
+                action: 'updateProductsCategoryBatch',
+                token: sheetToken,
+                targetCategory,
+                items: batchPayloadItems,
+              },
+              45000
+            );
 
             if (
               !(sheetUpdateResp.ok === true || sheetUpdateResp.success === true) ||
@@ -5399,7 +8100,7 @@ async function startServer() {
     res.json({
       ok: true,
       targetCategory,
-      totalRequested: uniqueProductIds.length,
+      totalRequested: batchResolution.productIds.length,
       summary: {
         kms: summarize((r) => r.kms),
         googleSheets: summarize((r) => r.googleSheets),
@@ -5511,7 +8212,8 @@ async function startServer() {
   app.post('/api/owner/zoho/disconnect', requireAuth(['OWNER']), (_req, res) => {
     const store = loadStore();
     delete store.ZOHO;
-    store.PRODUCTS = [];
+    lastZohoOAuthDiag = null;
+    // Never delete existing KMS product or transaction data when disconnecting Zoho
     saveStore(store);
     res.json({ ok: true });
   });
@@ -5560,23 +8262,82 @@ async function startServer() {
 
   /* ---------- VITE DEV / STATIC PROD ---------- */
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.endsWith('/manifest.json') || normalized.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.endsWith('/sw.js') || /\/workbox-[^/]+\.js$/.test(normalized)) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Service-Worker-Allowed', '/');
+          } else if (normalized.endsWith('/index.html') || normalized.endsWith('/offline.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.use('/assets', (_req, res) => {
+      res.status(404).end();
+    });
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`KMS Auto Traders server running on http://localhost:${PORT}`);
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', (err) => {
+      console.error(
+        `[SERVER LISTEN ERROR] Failed to bind 0.0.0.0:${PORT}:`,
+        err instanceof Error ? err.stack || err.message : err
+      );
+      reject(err);
+    });
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(
+        `KMS Auto Traders server listening on http://0.0.0.0:${PORT} (NODE_ENV=${process.env.NODE_ENV || 'development'})`
+      );
+      resolve();
+    });
   });
 }
 
-startServer();
+process.on('uncaughtException', (err) => {
+  console.error('[UNCAUGHT EXCEPTION]', err instanceof Error ? err.stack || err.message : err);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error(
+    '[UNHANDLED REJECTION]',
+    reason instanceof Error ? reason.stack || reason.message : reason
+  );
+});
+
+startServer().catch((err) => {
+  console.error(
+    '[FATAL STARTUP ERROR]',
+    err instanceof Error ? err.stack || err.message : err
+  );
+  process.exit(1);
+});

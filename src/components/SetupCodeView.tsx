@@ -3,11 +3,11 @@ import { useEffect, useState } from 'react';
 import type { CodeBundleFile } from '../types';
 
 interface SetupCodeViewProps {
-  ownerToken?: string;
+  isOwnerAuthenticated?: boolean;
   onBack: () => void;
 }
 
-export function SetupCodeView({ ownerToken, onBack }: SetupCodeViewProps) {
+export function SetupCodeView({ isOwnerAuthenticated = false, onBack }: SetupCodeViewProps) {
   const [files, setFiles] = useState<CodeBundleFile[]>([]);
   const [selectedId, setSelectedId] = useState('apps-script');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -15,7 +15,7 @@ export function SetupCodeView({ ownerToken, onBack }: SetupCodeViewProps) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!ownerToken) {
+    if (!isOwnerAuthenticated) {
       setAuthError('Owner authentication is required to view backend and Android source files.');
       setLoading(false);
       return;
@@ -23,7 +23,8 @@ export function SetupCodeView({ ownerToken, onBack }: SetupCodeViewProps) {
     setAuthError(null);
     setLoading(true);
     fetch('/api/code-bundle', {
-      headers: { Authorization: `Bearer ${ownerToken}` },
+      credentials: 'same-origin',
+      cache: 'no-store',
     })
       .then((r) => r.json())
       .then((data) => {
@@ -38,7 +39,7 @@ export function SetupCodeView({ ownerToken, onBack }: SetupCodeViewProps) {
         setAuthError('Unable to load source code bundle.');
       })
       .finally(() => setLoading(false));
-  }, [ownerToken]);
+  }, [isOwnerAuthenticated]);
 
   const activeFile = files.find((f) => f.id === selectedId) || files[0];
 

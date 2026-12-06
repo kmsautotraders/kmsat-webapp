@@ -25,24 +25,47 @@ function getInitialPortalState(): {
   customerTab: 'catalog' | 'ledger';
   customerCode: string;
   mechanicUser: string;
+  requestedOwnerDashboard: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { screen: 'home', customerTab: 'catalog', customerCode: '', mechanicUser: '' };
+    return {
+      screen: 'home',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: '',
+      requestedOwnerDashboard: false,
+    };
   }
 
   const pathname = normalizePathname(window.location.pathname);
   if (pathname === PRIVATE_OWNER_LOGIN_PATH) {
-    return { screen: 'login-owner', customerTab: 'catalog', customerCode: '', mechanicUser: '' };
+    return {
+      screen: 'login-owner',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: '',
+      requestedOwnerDashboard: false,
+    };
   }
 
   if (pathname === OWNER_DASHBOARD_PATH) {
-    // Unauthenticated or URL-tampered direct visits to /owner-dashboard are redirected to homepage.
-    window.history.replaceState({}, '', '/');
-    return { screen: 'home', customerTab: 'catalog', customerCode: '', mechanicUser: '' };
+    return {
+      screen: 'home',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: '',
+      requestedOwnerDashboard: true,
+    };
   }
 
   if (pathname === '/setup-code') {
-    return { screen: 'setup-code', customerTab: 'catalog', customerCode: '', mechanicUser: '' };
+    return {
+      screen: 'setup-code',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: '',
+      requestedOwnerDashboard: false,
+    };
   }
 
   const params = new URLSearchParams(window.location.search);
@@ -57,12 +80,25 @@ function getInitialPortalState(): {
       customerTab: tab === 'ledger' ? 'ledger' : 'catalog',
       customerCode: cid,
       mechanicUser: '',
+      requestedOwnerDashboard: false,
     };
   }
   if (portal === 'mechanic') {
-    return { screen: 'login-mechanic', customerTab: 'catalog', customerCode: '', mechanicUser: user };
+    return {
+      screen: 'login-mechanic',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: user,
+      requestedOwnerDashboard: false,
+    };
   }
-  return { screen: 'home', customerTab: 'catalog', customerCode: '', mechanicUser: '' };
+  return {
+    screen: 'home',
+    customerTab: 'catalog',
+    customerCode: '',
+    mechanicUser: '',
+    requestedOwnerDashboard: false,
+  };
 }
 
 export default function App() {
@@ -70,6 +106,7 @@ export default function App() {
   const [screen, setScreen] = useState<AppScreen>(initialPortal.screen);
   const [session, setSession] = useState<UserSession | null>(null);
   const [ownerVerified, setOwnerVerified] = useState(false);
+  const [sessionChecking, setSessionChecking] = useState(true);
   const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
@@ -118,16 +155,21 @@ export default function App() {
     }
   }, []);
 
-  const verifyOwnerWithBackend = useCallback(async (token: string): Promise<boolean> => {
+  const verifyOwnerWithBackend = useCallback(async (csrfToken?: string, bearerToken?: string): Promise<boolean> => {
     try {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
       const res = await fetch('/api/auth/verify-owner', {
-        headers: { Authorization: `Bearer ${token}` },
+        headers,
+        credentials: 'same-origin',
         cache: 'no-store',
       });
       if (res.status === 401 || res.status === 403) return false;
       if (res.status === 404) {
         const fallbackRes = await fetch('/api/owner/dashboard', {
-          headers: { Authorization: `Bearer ${token}` },
+          headers,
+          credentials: 'same-origin',
           cache: 'no-store',
         });
         if (!fallbackRes.ok) return false;
@@ -150,6 +192,118 @@ export default function App() {
     }
   }, []);
 
+  // Validate HttpOnly cookie session on initial page load / PWA launch / browser refresh
+  useEffect(() => {
+    let active = true;
+    setSessionChecking(true);
+
+    fetch('/api/auth/session', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) return null;
+        return (await res.json()) as {
+          ok?: boolean;
+          authenticated?: boolean;
+          csrfToken?: string;
+          user?: {
+            userId: string;
+            username: string;
+            fullName: string;
+            role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+            customerCode?: string;
+          } | null;
+        };
+      })
+      .then(async (data) => {
+        if (!active) return;
+        const pathname = typeof window !== 'undefined' ? normalizePathname(window.location.pathname) : '/';
+
+        if (!data || !data.ok || !data.authenticated || !data.user) {
+          setSession(null);
+          setOwnerVerified(false);
+          if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
+            window.history.replaceState({}, '', '/');
+            setScreen('home');
+          }
+          return;
+        }
+
+        const hydrated: UserSession = {
+          csrfToken: data.csrfToken,
+          userId: data.user.userId,
+          username: data.user.username,
+          fullName: data.user.fullName,
+          role: data.user.role,
+          customerCode: data.user.customerCode,
+        };
+
+        if (hydrated.role === 'OWNER') {
+          const verified = await verifyOwnerWithBackend(hydrated.csrfToken);
+          if (!active) return;
+          if (!verified) {
+            setSession(null);
+            setOwnerVerified(false);
+            if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
+              window.history.replaceState({}, '', '/');
+            }
+            setScreen('home');
+            return;
+          }
+          setSession(hydrated);
+          setOwnerVerified(true);
+          if (pathname !== '/setup-code') {
+            setScreen('owner');
+            if (typeof window !== 'undefined' && pathname !== OWNER_DASHBOARD_PATH) {
+              window.history.replaceState({}, '', OWNER_DASHBOARD_PATH);
+            }
+          }
+          return;
+        }
+
+        if (hydrated.role === 'MECHANIC') {
+          setOwnerVerified(false);
+          setSession(hydrated);
+          if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
+            window.history.replaceState({}, '', '/?portal=mechanic');
+          }
+          if (pathname !== '/setup-code') {
+            setScreen('mechanic');
+          }
+          return;
+        }
+
+        if (hydrated.role === 'CUSTOMER') {
+          setOwnerVerified(false);
+          setSession(hydrated);
+          if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
+            window.history.replaceState({}, '', '/?portal=customer');
+          }
+          if (pathname !== '/setup-code') {
+            setScreen('customer');
+          }
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        const pathname = typeof window !== 'undefined' ? normalizePathname(window.location.pathname) : '/';
+        if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
+          window.history.replaceState({}, '', '/');
+          setScreen('home');
+        }
+      })
+      .finally(() => {
+        if (active) setSessionChecking(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [verifyOwnerWithBackend]);
+
   const goHome = useCallback(() => {
     setScreen('home');
     if (typeof window !== 'undefined') {
@@ -160,22 +314,28 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
-    const activeToken = session?.token;
-    if (activeToken) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${activeToken}` },
-      }).catch(() => {
-        // Best-effort token revocation on backend
-      });
+    const headers: Record<string, string> = {};
+    if (session?.csrfToken) {
+      headers['X-CSRF-Token'] = session.csrfToken;
     }
+    if (session?.token) {
+      headers.Authorization = `Bearer ${session.token}`;
+    }
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+    }).catch(() => {
+      // Best-effort token revocation on backend
+    });
     setSession(null);
     setOwnerVerified(false);
     goHome();
-  }, [session?.token, goHome]);
+  }, [session?.csrfToken, session?.token, goHome]);
 
   // Verify Owner authorization with backend whenever Owner Dashboard is active
   useEffect(() => {
+    if (sessionChecking) return;
     let active = true;
     const isOwnerScreen = screen === 'owner';
     const isOwnerPath =
@@ -191,7 +351,7 @@ export default function App() {
       return;
     }
 
-    verifyOwnerWithBackend(session.token).then((valid) => {
+    verifyOwnerWithBackend(session.csrfToken, session.token).then((valid) => {
       if (!active) return;
       if (!valid) {
         handleLogout();
@@ -201,7 +361,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [screen, session, ownerVerified, verifyOwnerWithBackend, handleLogout]);
+  }, [sessionChecking, screen, session, ownerVerified, verifyOwnerWithBackend, handleLogout]);
 
   // Keep browser navigation (Back/Forward/manual URL changes) synchronized and enforce Owner route guard
   useEffect(() => {
@@ -235,7 +395,7 @@ export default function App() {
 
   async function handleAuthenticated(nextSession: UserSession) {
     if (nextSession.role === 'OWNER') {
-      const verified = await verifyOwnerWithBackend(nextSession.token);
+      const verified = await verifyOwnerWithBackend(nextSession.csrfToken, nextSession.token);
       if (!verified) {
         setSession(null);
         setOwnerVerified(false);
@@ -250,17 +410,43 @@ export default function App() {
       return;
     }
 
+    if (nextSession.role === 'CUSTOMER') {
+      setOwnerVerified(false);
+      setSession(nextSession);
+      setScreen('customer');
+      return;
+    }
+
     setOwnerVerified(false);
     setSession(nextSession);
     setScreen('mechanic');
+  }
+
+  if (sessionChecking && initialPortal.requestedOwnerDashboard) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-zinc-950 flex items-center justify-center p-6 text-sm font-semibold text-slate-600 dark:text-zinc-300">
+        Restoring secure session...
+      </div>
+    );
   }
 
   let viewContent = (
     <HomeView
       isDark={isDark}
       onToggleTheme={() => setIsDark((d) => !d)}
-      onCustomerClick={() => setScreen('customer')}
-      onMechanicLoginClick={() => setScreen('login-mechanic')}
+      onCustomerClick={() => {
+        setScreen('customer');
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({}, '', '/?portal=customer');
+        }
+      }}
+      onMechanicLoginClick={() => {
+        if (session?.role === 'MECHANIC') {
+          setScreen('mechanic');
+        } else {
+          setScreen('login-mechanic');
+        }
+      }}
     />
   );
 
@@ -270,6 +456,9 @@ export default function App() {
         onBack={goHome}
         initialTab={initialPortal.customerTab}
         initialCustomerCode={initialPortal.customerCode}
+        session={session?.role === 'CUSTOMER' ? session : null}
+        onAuthenticated={(custSession) => setSession(custSession)}
+        onLogout={handleLogout}
       />
     );
   } else if (screen === 'login-mechanic') {
@@ -296,7 +485,7 @@ export default function App() {
   } else if (screen === 'setup-code') {
     viewContent = (
       <SetupCodeView
-        ownerToken={session?.role === 'OWNER' && ownerVerified ? session.token : undefined}
+        isOwnerAuthenticated={Boolean(session?.role === 'OWNER' && ownerVerified)}
         onBack={goHome}
       />
     );

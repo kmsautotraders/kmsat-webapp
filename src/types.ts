@@ -8,7 +8,8 @@ export type AppScreen =
   | 'setup-code';
 
 export interface UserSession {
-  token: string;
+  token?: string;
+  csrfToken?: string;
   userId: string;
   username: string;
   fullName: string;
@@ -35,6 +36,7 @@ export interface MechanicProduct {
   category: string;
   mrp: number;
   mechanicPrice: number;
+  mechanicPriceMissing?: boolean;
   currentStock: number;
   availabilityStatus: string;
   imageUrl?: string;
@@ -45,6 +47,7 @@ export interface OwnerProduct {
   Product_Name: string;
   SKU: string;
   Category: string;
+  Brand?: string;
   MRP: number;
   Retail_Price: number;
   Mechanic_Price: number;
@@ -377,10 +380,267 @@ export interface AccountingSummaryResponse {
   };
 }
 
+export type MasterAuditFieldKey =
+  | 'skuId'
+  | 'productName'
+  | 'category'
+  | 'brand'
+  | 'mrp'
+  | 'retailPrice'
+  | 'mechanicPrice'
+  | 'purchaseCost'
+  | 'stockQuantity'
+  | 'minimumStock'
+  | 'status'
+  | 'image';
+
+export interface AuditProductSnapshot {
+  skuId: string;
+  productId: string;
+  sku: string;
+  zohoItemId?: string;
+  productName: string;
+  category: string;
+  brand: string;
+  mrp: number | null;
+  retailPrice: number | null;
+  mechanicPrice: number | null;
+  purchaseCost: number | null;
+  stockQuantity: number | null;
+  minimumStock: number | null;
+  status: string;
+  image: string;
+}
+
+export interface MasterSyncAuditRow {
+  sku: string;
+  productId: string;
+  productName: string;
+  auditStatus: 'MATCHED' | 'MISMATCH' | 'MISSING';
+  missingIn: Array<'KMS Local' | 'Google Sheets' | 'Zoho Books'>;
+  mismatchFields: MasterAuditFieldKey[];
+  kms: AuditProductSnapshot | null;
+  googleSheets: AuditProductSnapshot | null;
+  zohoBooks: AuditProductSnapshot | null;
+}
+
+export interface MasterSyncAuditResponse {
+  ok: boolean;
+  generatedAt: string;
+  auditFields: Array<{ key: MasterAuditFieldKey; label: string }>;
+  sources: {
+    kmsLocal: { reachable: boolean; count: number };
+    googleSheets: { configured: boolean; reachable: boolean; count: number; error: string | null };
+    zohoBooks: { connected: boolean; reachable: boolean; count: number; error: string | null };
+  };
+  summary: {
+    totalUniqueProducts: number;
+    matchedCount: number;
+    mismatchCount: number;
+    missingInKmsCount: number;
+    missingInSheetsCount: number;
+    missingInZohoCount: number;
+    fieldMismatchCounts: Record<MasterAuditFieldKey, number>;
+  };
+  rows: MasterSyncAuditRow[];
+}
+
 export interface CodeBundleFile {
   id: string;
   label: string;
   relPath: string;
   lang: string;
   content: string;
+}
+
+export interface ZohoApprovedImportFields {
+  retailPrice: boolean;
+  mechanicPrice: boolean;
+  purchasePrice: boolean;
+  currentStock: boolean;
+  minimumStock: boolean;
+  imageUrl: boolean;
+}
+
+export type ZohoProtectedFieldKey = keyof ZohoApprovedImportFields;
+
+export interface ZohoPullPreviewRow {
+  Product_ID: string;
+  Zoho_Item_ID: string;
+  SKU: string;
+  Product_Name: string;
+  Category: string;
+  Brand: string;
+  MRP: number;
+  Retail_Price: number;
+  Mechanic_Price: number;
+  Purchase_Price: number;
+  Current_Stock: number;
+  Minimum_Stock: number;
+  Status: 'ACTIVE' | 'INACTIVE';
+  Image_URL: string;
+  action: 'NEW' | 'UPDATE' | 'UNCHANGED' | 'SKIPPED' | 'FAILED';
+  matchBy: 'Zoho_Item_ID' | 'SKU' | 'NONE';
+  reason?: string;
+  isDuplicateConflict?: boolean;
+  safeUpdateFields: string[];
+  protectedDiffFields: ZohoProtectedFieldKey[];
+}
+
+export interface ZohoPullPreviewResponse {
+  ok: boolean;
+  error?: string;
+  preview?: {
+    organizationId: string;
+    pagesFetched: number;
+    totalZohoItems: number;
+    activeCount: number;
+    inactiveCount: number;
+    newCount: number;
+    matchedCount: number;
+    updatedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    duplicateConflictCount: number;
+    protectedDiffCounts: Record<ZohoProtectedFieldKey, number>;
+    approvedFields: ZohoApprovedImportFields;
+    rows: ZohoPullPreviewRow[];
+  };
+}
+
+export interface ZohoPushIssue {
+  productId: string;
+  sku: string;
+  productName: string;
+  reason: string;
+  httpStatus?: number;
+  zohoCode?: number;
+}
+
+export interface ZohoPushResult {
+  ok: boolean;
+  organizationId?: string;
+  pagesFetched?: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  skippedItems?: ZohoPushIssue[];
+  failedItems?: ZohoPushIssue[];
+  notice?: string;
+  error?: string;
+}
+
+export interface MechanicCandidateMatch {
+  productId: string;
+  sku: string;
+  productName: string;
+  currentMechanicPrice: number | null;
+}
+
+export interface MechanicPriceUpdateItem {
+  row: number;
+  productId: string;
+  sku: string;
+  productName: string;
+  excelProductName: string;
+  matchMethod: 'Product_ID' | 'SKU' | 'MANUAL_CONFIRM';
+  currentMechanicPrice: number | null;
+  newMechanicPrice: number;
+  mrp: number;
+  retailPrice: number;
+  purchasePrice: number | null;
+  status: 'ACTIVE' | 'INACTIVE';
+}
+
+export interface MechanicPriceDuplicateItem {
+  row: number;
+  productId: string;
+  sku: string;
+  productName: string;
+  mechanicPrice: number | null;
+  reason: string;
+  matchingProducts: MechanicCandidateMatch[];
+}
+
+export interface MechanicPriceUnmatchedItem {
+  row: number;
+  productId: string;
+  sku: string;
+  productName: string;
+  mechanicPrice: number | null;
+  reason: string;
+  candidateMatches: MechanicCandidateMatch[];
+}
+
+export interface MechanicPriceMissingItem {
+  row: number;
+  productId: string;
+  sku: string;
+  productName: string;
+  rawValue: string;
+  reason: string;
+}
+
+export interface MechanicPriceImportPreviewResponse {
+  ok: boolean;
+  preview: true;
+  fileName: string;
+  usedAuthenticatedSheetRead: boolean;
+  hasCachedOwnerAuth: boolean;
+  totalSheetProducts: number;
+  totalExcelRows: number;
+  matchedCount: number;
+  unmatchedCount: number;
+  duplicateSkuConflicts: number;
+  missingPricesCount: number;
+  itemsToUpdateCount: number;
+  itemsToUpdate: MechanicPriceUpdateItem[];
+  unmatchedItems: MechanicPriceUnmatchedItem[];
+  duplicateSkuItems: MechanicPriceDuplicateItem[];
+  missingPriceItems: MechanicPriceMissingItem[];
+  error?: string;
+}
+
+export interface MechanicPriceVerifiedResultRow {
+  row: number;
+  productId: string;
+  sku: string;
+  productName: string;
+  matchMethod: string;
+  previousMechanicPrice: number | null;
+  newMechanicPrice: number;
+  verifiedSheetMechanicPrice: number | null;
+  otherColumnsPreserved: boolean;
+  status: 'UPDATED' | 'FAILED';
+  message: string;
+}
+
+export interface MechanicPriceImportResultResponse {
+  ok: boolean;
+  preview: false;
+  importId: string;
+  createdAt: string;
+  performedBy: string;
+  fileName: string;
+  updated: number;
+  skipped: number;
+  unmatched: number;
+  failed: number;
+  totalVerified: number;
+  backupFileUrl?: string;
+  localBackupFileName?: string;
+  results: MechanicPriceVerifiedResultRow[];
+  unmatchedItems: MechanicPriceUnmatchedItem[];
+  duplicateSkuItems: MechanicPriceDuplicateItem[];
+  missingPriceItems: MechanicPriceMissingItem[];
+  backups: Array<{
+    productId: string;
+    sku: string;
+    productName: string;
+    previousMechanicPrice: number | null;
+    newMechanicPrice: number;
+  }>;
+  message?: string;
+  error?: string;
 }

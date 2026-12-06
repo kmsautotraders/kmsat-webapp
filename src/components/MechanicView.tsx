@@ -63,6 +63,17 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
 
+  const mechanicAuthHeaders = useCallback(
+    (includeJsonContentType = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJsonContentType) headers['Content-Type'] = 'application/json';
+      if (session.csrfToken) headers['X-CSRF-Token'] = session.csrfToken;
+      if (session.token) headers.Authorization = `Bearer ${session.token}`;
+      return headers;
+    },
+    [session.csrfToken, session.token]
+  );
+
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -73,7 +84,8 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     if (category !== 'all') params.set('category', category);
 
     fetch(`/api/mechanic/products?${params.toString()}`, {
-      headers: { Authorization: `Bearer ${session.token}` },
+      headers: mechanicAuthHeaders(),
+      credentials: 'same-origin',
       cache: 'no-store',
     })
       .then(async (res) => {
@@ -83,11 +95,11 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('application/json')) {
-          throw new Error('Unable to reach Zoho Books product API (invalid server response).');
+          throw new Error('Unable to reach Google Sheets product API (invalid server response).');
         }
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Failed to load mechanic catalog from Zoho Books.');
+          throw new Error(data.error || 'Failed to load mechanic catalog from Google Sheets.');
         }
         return data;
       })
@@ -126,7 +138,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         setProducts([]);
         setCategories([]);
         setCatalogMap({});
-        setError(err instanceof Error ? err.message : 'Unable to connect to Zoho Books product API.');
+        setError(err instanceof Error ? err.message : 'Unable to connect to Google Sheets product API.');
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -135,14 +147,16 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     return () => {
       active = false;
     };
-  }, [query, category, session.token, retryTick, onLogout]);
+  }, [query, category, mechanicAuthHeaders, retryTick, onLogout]);
 
   const fetchMechanicOrders = useCallback(async () => {
     setOrdersLoading(true);
     setOrdersError(null);
     try {
       const res = await fetch('/api/mechanic/orders', {
-        headers: { Authorization: `Bearer ${session.token}` },
+        headers: mechanicAuthHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -154,7 +168,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     } finally {
       setOrdersLoading(false);
     }
-  }, [session.token]);
+  }, [mechanicAuthHeaders]);
 
   useEffect(() => {
     fetchMechanicOrders();
@@ -171,7 +185,9 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     setLedgerError(null);
     try {
       const res = await fetch('/api/mechanic/ledger', {
-        headers: { Authorization: `Bearer ${session.token}` },
+        headers: mechanicAuthHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
       const data = (await res.json()) as MechanicLedgerResponse & { error?: string };
       if (!res.ok || !data.ok) {
@@ -183,7 +199,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     } finally {
       setLedgerLoading(false);
     }
-  }, [session.token]);
+  }, [mechanicAuthHeaders]);
 
   useEffect(() => {
     if (activeTab !== 'ledger') return;
@@ -201,10 +217,8 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     try {
       const res = await fetch('/api/mechanic/orders', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
+        headers: mechanicAuthHeaders(true),
+        credentials: 'same-origin',
         body: JSON.stringify({
           contactPhone: contactPhone.trim(),
           notes: orderNotes.trim(),
@@ -240,6 +254,9 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   }
 
   function updateQty(item: MechanicProduct, nextRaw: number) {
+    if (item.mechanicPriceMissing || item.mechanicPrice <= 0) {
+      return;
+    }
     const clamped = Math.max(0, Math.min(item.currentStock, Math.floor(Number.isFinite(nextRaw) ? nextRaw : 0)));
     setCatalogMap((prev) => ({ ...prev, [item.productId]: item }));
     setSelectedQty((prev) => {
@@ -1058,7 +1075,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
               <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-red-800 dark:text-red-200">
-                  Unable to Load Trade Catalog from Zoho Books
+                  Unable to Load Trade Catalog from Google Sheets
                 </h3>
                 <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
               </div>
@@ -1078,8 +1095,8 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
           <div className="p-10 text-center bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl space-y-3">
             <p className="text-sm font-medium text-slate-600 dark:text-zinc-400">
               {query || category !== 'all'
-                ? 'No spare parts matched your search in Zoho Books.'
-                : 'No products returned by Zoho Books.'}
+                ? 'No spare parts matched your search in Google Sheets.'
+                : 'No products returned by Google Sheets.'}
             </p>
             {query || category !== 'all' ? (
               <button
@@ -1099,7 +1116,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Refresh from Zoho Books
+                Refresh from Google Sheets
               </button>
             )}
           </div>
@@ -1108,6 +1125,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             {products.map((item) => {
               const isOut = item.availabilityStatus === 'Out of Stock' || item.currentStock <= 0;
               const isLow = item.availabilityStatus === 'Low Stock';
+              const isUnpriced = Boolean(item.mechanicPriceMissing) || item.mechanicPrice <= 0;
               const qty = selectedQty[item.productId] || 0;
               const lineValue = qty * item.mechanicPrice;
               return (
@@ -1153,12 +1171,25 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                     </div>
 
                     <div className="text-right shrink-0">
-                      <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                        ₹{item.mechanicPrice.toFixed(2)}
-                      </div>
-                      <div className="text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
-                        Special Mechanic Rate
-                      </div>
+                      {isUnpriced ? (
+                        <>
+                          <div className="text-sm font-extrabold text-amber-700 dark:text-amber-400">
+                            Price Not Set
+                          </div>
+                          <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                            Mechanic Rate Pending
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                            ₹{item.mechanicPrice.toFixed(2)}
+                          </div>
+                          <div className="text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
+                            Special Mechanic Rate
+                          </div>
+                        </>
+                      )}
                       <div className="text-xs font-mono tabular-nums text-slate-400 dark:text-zinc-500">
                         MRP ₹{item.mrp.toFixed(2)}
                       </div>
@@ -1170,7 +1201,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={isOut || qty <= 0}
+                        disabled={isOut || isUnpriced || qty <= 0}
                         onClick={() => updateQty(item, qty - 1)}
                         aria-label={`Decrease quantity for ${item.productName}`}
                         className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-zinc-700 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
@@ -1181,7 +1212,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                         type="number"
                         min={0}
                         max={item.currentStock}
-                        disabled={isOut}
+                        disabled={isOut || isUnpriced}
                         value={qty}
                         onChange={(e) => updateQty(item, Number(e.target.value))}
                         aria-label={`Quantity for ${item.productName}`}
@@ -1189,7 +1220,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                       />
                       <button
                         type="button"
-                        disabled={isOut || qty >= item.currentStock}
+                        disabled={isOut || isUnpriced || qty >= item.currentStock}
                         onClick={() => updateQty(item, qty + 1)}
                         aria-label={`Increase quantity for ${item.productName}`}
                         className="min-h-[40px] min-w-[40px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white flex items-center justify-center disabled:opacity-40 cursor-pointer"
@@ -1205,7 +1236,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                         </div>
                       ) : (
                         <span className="text-slate-400 dark:text-zinc-500 font-sans">
-                          {isOut ? 'Unavailable' : 'Select qty to calculate'}
+                          {isOut ? 'Unavailable' : isUnpriced ? 'Mechanic price pending' : 'Select qty to calculate'}
                         </span>
                       )}
                     </div>

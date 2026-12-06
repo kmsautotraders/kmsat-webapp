@@ -1,6 +1,6 @@
 /**
  * KMS AUTO TRADERS — Two Wheeler Spare Parts Stock Management System
- * Google Apps Script Secure Backend (Code.gs v3.1)
+ * Google Apps Script Secure Backend (Code.gs v4.0)
  *
  * Architecture:
  * - Google Sheets acts as the private database (never shared publicly).
@@ -8,10 +8,10 @@
  * - Read API (GET ?page=api&action=health | products | search&q=...) returns JSON.
  * - Plain GET /exec (without page=api) returns an HTML status page.
  * - All write operations (add/update products, Current_Stock updates, image upload,
- *   purchases, sales, batch sync) execute via authenticated POST with HMAC session tokens.
+ *   purchases, sales, category batch, mechanic price batch) execute via authenticated POST with HMAC session tokens.
  */
 
-var API_VERSION = '3.1';
+var API_VERSION = '4.0';
 
 var SHEETS = {
   PRODUCTS: 'PRODUCTS',
@@ -20,14 +20,15 @@ var SHEETS = {
   SALES: 'SALES',
   SALE_ITEMS: 'SALE_ITEMS',
   STOCK_MOVEMENTS: 'STOCK_MOVEMENTS',
+  ORDERS: 'ORDERS',
   SETTINGS: 'SETTINGS'
 };
 
 var HEADERS = {
   PRODUCTS: [
-    'Product_ID', 'Product_Name', 'SKU', 'Category',
+    'Product_ID', 'Product_Name', 'SKU', 'Category', 'Brand',
     'MRP', 'Retail_Price', 'Mechanic_Price', 'Purchase_Price',
-    'Current_Stock', 'Minimum_Stock', 'Status', 'Image_URL'
+    'Current_Stock', 'Minimum_Stock', 'Status', 'Image_URL', 'Zoho_Item_ID'
   ],
   USERS: [
     'User_ID', 'Username', 'Full_Name', 'Phone', 'Role',
@@ -51,8 +52,186 @@ var HEADERS = {
     'Movement_Type', 'Reference_ID', 'Qty_Change', 'Stock_Before',
     'Stock_After', 'Notes', 'Performed_By'
   ],
+  ORDERS: [
+    'Order_ID', 'Date', 'Customer_Name', 'Customer_Phone', 'Vehicle_Model',
+    'Items_Summary', 'Total_Amount', 'Status', 'Notes', 'Entered_By'
+  ],
   SETTINGS: ['Key', 'Value']
 };
+
+var CANONICAL_PRODUCT_HEADER_ALIASES = {
+  productid: 'Product_ID',
+  itemid: 'Product_ID',
+  productname: 'Product_Name',
+  itemname: 'Product_Name',
+  partname: 'Product_Name',
+  sku: 'SKU',
+  partno: 'SKU',
+  partnumber: 'SKU',
+  itemcode: 'SKU',
+  category: 'Category',
+  brand: 'Brand',
+  mrp: 'MRP',
+  maxretailprice: 'MRP',
+  maximumretailprice: 'MRP',
+  retailprice: 'Retail_Price',
+  sellingprice: 'Retail_Price',
+  saleprice: 'Retail_Price',
+  mechanicprice: 'Mechanic_Price',
+  mechprice: 'Mechanic_Price',
+  mechanicrate: 'Mechanic_Price',
+  workshopprice: 'Mechanic_Price',
+  traderate: 'Mechanic_Price',
+  purchaseprice: 'Purchase_Price',
+  costprice: 'Purchase_Price',
+  buyprice: 'Purchase_Price',
+  buyingprice: 'Purchase_Price',
+  landingprice: 'Purchase_Price',
+  currentstock: 'Current_Stock',
+  stock: 'Current_Stock',
+  availableqty: 'Current_Stock',
+  qty: 'Current_Stock',
+  quantity: 'Current_Stock',
+  minimumstock: 'Minimum_Stock',
+  minstock: 'Minimum_Stock',
+  reorderlevel: 'Minimum_Stock',
+  status: 'Status',
+  imageurl: 'Image_URL',
+  image: 'Image_URL',
+  photourl: 'Image_URL',
+  zohoitemid: 'Zoho_Item_ID',
+  stockavailability: 'Stock_Availability',
+  lowstock: 'Low_Stock'
+};
+
+function normalizeHeaderKey_(headerName) {
+  return String(headerName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function resolveCanonicalProductHeader_(headerName) {
+  var raw = String(headerName || '').trim();
+  if (!raw) return '';
+  var norm = normalizeHeaderKey_(raw);
+  if (CANONICAL_PRODUCT_HEADER_ALIASES[norm]) {
+    return CANONICAL_PRODUCT_HEADER_ALIASES[norm];
+  }
+  return '';
+}
+
+function findHeaderColNumber_(headers, targetHeader) {
+  var targetNorm = normalizeHeaderKey_(targetHeader);
+  var targetCanonical = resolveCanonicalProductHeader_(targetHeader) || targetHeader;
+  for (var i = 0; i < headers.length; i++) {
+    if (String(headers[i] || '').trim() === targetHeader) return i + 1;
+  }
+  for (var j = 0; j < headers.length; j++) {
+    if (normalizeHeaderKey_(headers[j]) === targetNorm) return j + 1;
+  }
+  for (var k = 0; k < headers.length; k++) {
+    if (resolveCanonicalProductHeader_(headers[k]) === targetCanonical) return k + 1;
+  }
+  return 0;
+}
+
+function parseSheetNumericValue_(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number') {
+    return isFinite(val) ? Math.round(val * 100) / 100 : null;
+  }
+  var cleaned = String(val).replace(/[₹,\s]/g, '').trim();
+  if (!cleaned) return null;
+  var parsed = Number(cleaned);
+  return isFinite(parsed) ? Math.round(parsed * 100) / 100 : null;
+}
+
+function pickProductField_(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== '') {
+      return obj[k];
+    }
+  }
+  var objKeys = Object.keys(obj);
+  for (var j = 0; j < keys.length; j++) {
+    var targetNorm = normalizeHeaderKey_(keys[j]);
+    for (var m = 0; m < objKeys.length; m++) {
+      var okKey = objKeys[m];
+      if (normalizeHeaderKey_(okKey) === targetNorm) {
+        var val = obj[okKey];
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          return val;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolveUpdatedPrice_(obj, keys, existingVal) {
+  var existingNum = parseSheetNumericValue_(existingVal);
+  var raw = pickProductField_(obj, keys);
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return existingNum !== null && existingNum > 0 ? existingNum : 0;
+  }
+  var parsed = parseSheetNumericValue_(raw);
+  if (parsed === null || parsed <= 0) {
+    return existingNum !== null && existingNum > 0 ? existingNum : 0;
+  }
+  return parsed;
+}
+
+function formatOwnerProductRecord_(p) {
+  var pid = String(pickProductField_(p, ['Product_ID', 'productId', 'product_id']) || '').trim();
+  var name = String(pickProductField_(p, ['Product_Name', 'productName', 'product_name']) || pid).trim();
+  var sku = String(pickProductField_(p, ['SKU', 'sku']) || '').trim();
+  var cat = String(pickProductField_(p, ['Category', 'category']) || 'General').trim() || 'General';
+  var brand = String(pickProductField_(p, ['Brand', 'brand']) || '').trim();
+  var mrp = Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['MRP', 'mrp'])) || 0);
+  var retailPrice = Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Retail_Price', 'retailPrice', 'retail_price'])) || 0);
+  var mechanicPrice = Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Mechanic_Price', 'mechanicPrice', 'mechanic_price'])) || 0);
+  var purchasePrice = Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Purchase_Price', 'purchasePrice', 'purchase_price'])) || 0);
+  var currentStock = Math.max(0, Math.floor(parseSheetNumericValue_(pickProductField_(p, ['Current_Stock', 'currentStock', 'current_stock'])) || 0));
+  var minimumStockRaw = parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']));
+  var minimumStock = minimumStockRaw !== null ? Math.max(0, Math.floor(minimumStockRaw)) : 5;
+  var status = String(pickProductField_(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  var imageUrl = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
+  var zohoItemId = String(pickProductField_(p, ['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id']) || '').trim();
+
+  var out = {
+    Product_ID: pid,
+    Product_Name: name,
+    SKU: sku,
+    Category: cat,
+    Brand: brand,
+    MRP: mrp,
+    Retail_Price: retailPrice,
+    Mechanic_Price: mechanicPrice,
+    Purchase_Price: purchasePrice,
+    Current_Stock: currentStock,
+    Minimum_Stock: minimumStock,
+    Status: status,
+    Image_URL: imageUrl,
+    Zoho_Item_ID: zohoItemId,
+    productId: pid,
+    productName: name,
+    sku: sku,
+    category: cat,
+    brand: brand,
+    mrp: mrp,
+    retailPrice: retailPrice,
+    mechanicPrice: mechanicPrice,
+    purchasePrice: purchasePrice,
+    currentStock: currentStock,
+    minimumStock: minimumStock,
+    status: status,
+    imageUrl: imageUrl
+  };
+  if (p && p._rowNumber !== undefined) {
+    out._rowNumber = p._rowNumber;
+  }
+  return out;
+}
 
 function getSheetHeaders(sheet, sheetName) {
   var lastCol = sheet.getLastColumn();
@@ -78,11 +257,11 @@ function ensureSheet(name) {
     return sheet;
   }
 
-  // Preserve existing column order and append only missing required columns
+  // Preserve existing column order and append only missing required columns (matching normalized header names)
   var existingHeaders = getSheetHeaders(sheet, name);
   var missing = [];
   for (var i = 0; i < required.length; i++) {
-    if (existingHeaders.indexOf(required[i]) === -1) {
+    if (findHeaderColNumber_(existingHeaders, required[i]) === 0) {
       missing.push(required[i]);
     }
   }
@@ -126,51 +305,113 @@ function setupSheets() {
 /* -------------------- HTTP ENTRYPOINTS -------------------- */
 
 function doGet(e) {
+  var sendJson = function (payload) {
+    if (typeof jsonResponse === 'function') {
+      return jsonResponse(payload);
+    }
+    return ContentService
+      .createTextOutput(JSON.stringify(payload))
+      .setMimeType(ContentService.MimeType.JSON);
+  };
+
+  var serveHtmlPage = function (fileName, pageTitle) {
+    return HtmlService
+      .createHtmlOutputFromFile(fileName)
+      .setTitle(pageTitle)
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  };
+
   try {
     var params = (e && e.parameter) || {};
     var page = String(params.page || '').trim().toLowerCase();
     var action = String(params.action || '').trim();
+    var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '3.3';
 
-    // v3.0 / v3.1 Read API routes (?page=api&action=...)
-    if (page === 'api') {
-      switch (action) {
-        case 'health':
-          return jsonResponse({
-            ok: true,
-            message: 'KMS AUTO TRADERS API connected',
-            version: API_VERSION
-          });
-        case 'products':
-          return jsonResponse(handleApiProducts(''));
-        case 'search':
-          return jsonResponse(handleApiProducts(String(params.q || '')));
-        case 'authStatus':
-          return jsonResponse(handleAuthStatus());
-        default:
-          return jsonResponse({ ok: false, error: 'Invalid API action: ' + action });
+    // 1. Preserve API routing (?page=api&action=health and ?action=health, products, search, authStatus)
+    if (action === 'health' || (page === 'api' && action === 'health')) {
+      return sendJson({
+        ok: true,
+        success: true,
+        message: 'KMS AUTO TRADERS API connected',
+        version: apiVersion
+      });
+    }
+    if (action === 'products' || (page === 'api' && action === 'products')) {
+      var getToken = String(params.token || '').trim();
+      if (getToken) {
+        var authPayload = verifyToken(getToken, ['OWNER', 'MECHANIC']);
+        if (String(authPayload.role).toUpperCase() === 'OWNER') {
+          return sendJson(handleOwnerProducts(getToken));
+        }
+        return sendJson(handleMechanicProducts(getToken, params));
       }
+      if (typeof handleApiProducts === 'function') {
+        return sendJson(handleApiProducts(''));
+      }
+      return sendJson({ ok: false, success: false, error: 'Products API handler not found.' });
+    }
+    if (action === 'getOwnerProducts') {
+      return sendJson(handleOwnerProducts(String(params.token || '').trim()));
+    }
+    if (action === 'getMechanicProducts') {
+      return sendJson(handleMechanicProducts(String(params.token || '').trim(), params));
+    }
+    if (action === 'getCustomerProducts') {
+      return sendJson(handleCustomerProducts(params));
+    }
+    if (action === 'search' || (page === 'api' && action === 'search')) {
+      if (typeof handleApiProducts === 'function') {
+        return sendJson(handleApiProducts(String(params.q || params.query || '')));
+      }
+      return sendJson({ ok: false, success: false, error: 'Search API handler not found.' });
+    }
+    if (action === 'authStatus' || (page === 'api' && action === 'authStatus')) {
+      if (typeof handleAuthStatus === 'function') {
+        return sendJson(handleAuthStatus());
+      }
+      return sendJson({ ok: false, success: false, error: 'Auth status handler not found.' });
+    }
+    if (page === 'api') {
+      return sendJson({
+        ok: false,
+        success: false,
+        error: 'Invalid API action: ' + action
+      });
     }
 
-    if (action === 'authStatus') {
-      return jsonResponse(handleAuthStatus());
+    // 2. Page routing (?page=mechanic, ?page=mechanic-import, and /exec -> Index.html)
+    if (page === 'mechanic') {
+      return serveHtmlPage('Mechanic', 'KMS AUTO TRADERS — Mechanic Login');
+    }
+    if (page === 'mechanic-import') {
+      return serveHtmlPage('MechanicPriceImport', 'KMS AUTO TRADERS — Mechanic Price Import');
     }
 
-    // Plain /exec URL serves HTML status page
-    return HtmlService.createHtmlOutput(
-      '<!doctype html><html><head><title>KMS AUTO TRADERS</title>' +
-      '<meta name="viewport" content="width=device-width,initial-scale=1"></head>' +
-      '<body style="font-family:system-ui,sans-serif;padding:24px;max-width:600px;margin:auto;color:#0f172a">' +
-      '<h1 style="margin:0 0 8px">KMS AUTO TRADERS</h1>' +
-      '<p style="color:#475569;margin:0 0 16px">Apps Script API v' + API_VERSION + ' is deployed.</p>' +
-      '<ul style="color:#334155;font-size:14px;line-height:1.8">' +
-      '<li><code>?page=api&amp;action=health</code> — API health check (JSON)</li>' +
-      '<li><code>?page=api&amp;action=products</code> — Read active products (JSON)</li>' +
-      '<li><code>?page=api&amp;action=search&amp;q=TERM</code> — Search products (JSON)</li>' +
-      '<li><code>POST /exec</code> — Authenticated write/sync actions (JSON)</li>' +
-      '</ul></body></html>'
-    );
+    // Preserve Customer homepage routing (/exec -> Index.html)
+    try {
+      return serveHtmlPage('Index', 'KMS AUTO TRADERS');
+    } catch (indexErr) {
+      return HtmlService.createHtmlOutput(
+        '<!doctype html><html><head><title>KMS AUTO TRADERS</title>' +
+        '<meta name="viewport" content="width=device-width,initial-scale=1"></head>' +
+        '<body style="font-family:system-ui,sans-serif;padding:24px;max-width:600px;margin:auto;color:#0f172a">' +
+        '<h1 style="margin:0 0 8px">KMS AUTO TRADERS</h1>' +
+        '<p style="color:#475569;margin:0 0 16px">Apps Script API v' + apiVersion + ' is deployed.</p>' +
+        '<ul style="color:#334155;font-size:14px;line-height:1.8">' +
+        '<li><code>?page=api&amp;action=health</code> — API health check (JSON)</li>' +
+        '<li><code>?page=api&amp;action=products</code> — Read active products (JSON)</li>' +
+        '<li><code>?page=api&amp;action=search&amp;q=TERM</code> — Search products (JSON)</li>' +
+        '<li><code>?page=mechanic</code> — Mechanic Login (<code>Mechanic.html</code>)</li>' +
+        '<li><code>?page=mechanic-import</code> — Mechanic Price Import (<code>MechanicPriceImport.html</code>)</li>' +
+        '</ul></body></html>'
+      );
+    }
   } catch (err) {
-    return jsonResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+    return sendJson({
+      ok: false,
+      success: false,
+      error: err && err.message ? err.message : String(err)
+    });
   }
 }
 
@@ -237,6 +478,8 @@ function doPost(e) {
         return jsonResponse(handleSyncProductsBatch(token, body));
       case 'updateProductsCategoryBatch':
         return jsonResponse(handleUpdateProductsCategoryBatch(token, body));
+      case 'updateMechanicPricesBatch':
+        return jsonResponse(handleUpdateMechanicPricesBatch(token, body));
       case 'deleteProduct':
         return jsonResponse(handleDeleteProduct(token, body));
       case 'recordPurchase':
@@ -452,22 +695,37 @@ function handleApiProducts(searchQuery) {
       if (hay.indexOf(q) === -1) continue;
     }
 
-    var stock = Number(p.Current_Stock || 0) || 0;
-    var minStock = Number(p.Minimum_Stock || 0) || 0;
+    var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
+    var minStockRaw = parseSheetNumericValue_(p.Minimum_Stock);
+    var minStock = minStockRaw !== null ? Math.max(0, Math.floor(minStockRaw)) : 0;
+    var mrp = Math.max(0, parseSheetNumericValue_(p.MRP) || 0);
+    var retailNum = Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
+    var status = String(p.Status || 'ACTIVE').toUpperCase();
+    var imageUrl = sanitizeImageUrl(p.Image_URL);
     var isLow = stock <= minStock;
     out.push({
       Product_ID: pid || name,
       Product_Name: name,
       SKU: sku,
       Category: cat,
-      MRP: Number(p.MRP || 0) || 0,
-      Retail_Price: p.Retail_Price !== '' && p.Retail_Price !== undefined ? Number(p.Retail_Price || 0) : '',
+      MRP: mrp,
+      Retail_Price: retailNum,
       Current_Stock: stock,
       Minimum_Stock: minStock,
-      Status: String(p.Status || 'ACTIVE').toUpperCase(),
-      Image_URL: sanitizeImageUrl(p.Image_URL),
+      Status: status,
+      Image_URL: imageUrl,
       Stock_Availability: stock > 0 ? 'Available' : 'Out of Stock',
-      Low_Stock: isLow
+      Low_Stock: isLow,
+      productId: pid || name,
+      productName: name,
+      sku: sku,
+      category: cat,
+      mrp: mrp,
+      retailPrice: retailNum,
+      currentStock: stock,
+      minimumStock: minStock,
+      status: status,
+      imageUrl: imageUrl
     });
   }
   return { ok: true, total: out.length, products: out };
@@ -478,16 +736,16 @@ function handleApiProducts(searchQuery) {
  * Strictly excludes Mechanic_Price and Purchase_Price!
  */
 function handleCustomerProducts(body) {
-  var q = String(body.query || '').trim().toLowerCase();
-  var category = String(body.category || '').trim().toLowerCase();
+  var q = String((body && body.query) || '').trim().toLowerCase();
+  var category = String((body && body.category) || '').trim().toLowerCase();
   var products = readSheetObjects(SHEETS.PRODUCTS);
   var out = [];
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
-    if (String(p.Status).toUpperCase() === 'INACTIVE') continue;
-    var name = String(p.Product_Name || p.Product_ID || '');
-    var sku = String(p.SKU || '');
-    var cat = String(p.Category || '');
+    if (String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var name = String(p.Product_Name || p.Product_ID || '').trim();
+    var sku = String(p.SKU || '').trim();
+    var cat = String(p.Category || '').trim();
     if (!name && !sku) continue;
     if (q && name.toLowerCase().indexOf(q) === -1 && sku.toLowerCase().indexOf(q) === -1 && cat.toLowerCase().indexOf(q) === -1) {
       continue;
@@ -495,16 +753,17 @@ function handleCustomerProducts(body) {
     if (category && category !== 'all' && cat.toLowerCase() !== category) {
       continue;
     }
-    var stock = Number(p.Current_Stock || 0);
+    var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
+    var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
     out.push({
-      productId: p.Product_ID,
+      productId: String(p.Product_ID || ''),
       productName: name,
       sku: sku,
       category: cat,
-      mrp: Number(p.MRP || 0),
-      retailPrice: Number(p.Retail_Price || 0),
-      availableQty: stock > 0 ? stock : 0,
-      availabilityStatus: computeAvailabilityStatus(stock, p.Minimum_Stock, p.Status),
+      mrp: Math.max(0, parseSheetNumericValue_(p.MRP) || 0),
+      retailPrice: Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0),
+      availableQty: stock,
+      availabilityStatus: computeAvailabilityStatus(stock, minStock, p.Status),
       imageUrl: sanitizeImageUrl(p.Image_URL)
     });
   }
@@ -514,20 +773,20 @@ function handleCustomerProducts(body) {
 /**
  * MECHANIC ENDPOINT:
  * Requires MECHANIC or OWNER token.
- * Strictly returns Mechanic_Price ONLY and NEVER exposes Purchase_Price!
+ * Strictly returns Mechanic_Price (with MRP & Retail_Price) and NEVER exposes Purchase_Price!
  */
 function handleMechanicProducts(token, body) {
   verifyToken(token, ['MECHANIC', 'OWNER']);
-  var q = String(body.query || '').trim().toLowerCase();
-  var category = String(body.category || '').trim().toLowerCase();
+  var q = String((body && body.query) || '').trim().toLowerCase();
+  var category = String((body && body.category) || '').trim().toLowerCase();
   var products = readSheetObjects(SHEETS.PRODUCTS);
   var out = [];
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
-    if (String(p.Status).toUpperCase() === 'INACTIVE') continue;
-    var name = String(p.Product_Name || p.Product_ID || '');
-    var sku = String(p.SKU || '');
-    var cat = String(p.Category || '');
+    if (String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var name = String(p.Product_Name || p.Product_ID || '').trim();
+    var sku = String(p.SKU || '').trim();
+    var cat = String(p.Category || '').trim();
     if (!name && !sku) continue;
     if (q && name.toLowerCase().indexOf(q) === -1 && sku.toLowerCase().indexOf(q) === -1 && cat.toLowerCase().indexOf(q) === -1) {
       continue;
@@ -535,16 +794,21 @@ function handleMechanicProducts(token, body) {
     if (category && category !== 'all' && cat.toLowerCase() !== category) {
       continue;
     }
-    var stock = Number(p.Current_Stock || 0);
+    var parsedMech = parseSheetNumericValue_(p.Mechanic_Price);
+    var hasMech = parsedMech !== null && parsedMech > 0;
+    var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
+    var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
     out.push({
-      productId: p.Product_ID,
+      productId: String(p.Product_ID || ''),
       productName: name,
       sku: sku,
       category: cat,
-      mrp: Number(p.MRP || 0),
-      mechanicPrice: Number(p.Mechanic_Price || 0),
+      mrp: Math.max(0, parseSheetNumericValue_(p.MRP) || 0),
+      retailPrice: Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0),
+      mechanicPrice: parsedMech !== null ? Math.max(0, parsedMech) : 0,
+      mechanicPriceMissing: !hasMech,
       currentStock: stock,
-      availabilityStatus: computeAvailabilityStatus(stock, p.Minimum_Stock, p.Status),
+      availabilityStatus: computeAvailabilityStatus(stock, minStock, p.Status),
       imageUrl: sanitizeImageUrl(p.Image_URL)
     });
   }
@@ -555,16 +819,31 @@ function handleMechanicProducts(token, body) {
 
 function handleOwnerProducts(token) {
   verifyToken(token, ['OWNER']);
-  return { ok: true, products: readSheetObjects(SHEETS.PRODUCTS) };
+  var rawProducts = readSheetObjects(SHEETS.PRODUCTS);
+  var formatted = rawProducts.map(function (p) {
+    return formatOwnerProductRecord_(p);
+  });
+  return { ok: true, total: formatted.length, products: formatted };
 }
 
 function buildRowFromHeaders(headers, existingRowVals, obj) {
   return headers.map(function (h, idx) {
     if (obj[h] !== undefined) return obj[h];
-    if (h === 'Stock_Availability') {
+    var canonical = resolveCanonicalProductHeader_(h);
+    if (canonical && obj[canonical] !== undefined) return obj[canonical];
+    var hNorm = normalizeHeaderKey_(h);
+    if (hNorm) {
+      var objKeys = Object.keys(obj);
+      for (var k = 0; k < objKeys.length; k++) {
+        if (normalizeHeaderKey_(objKeys[k]) === hNorm && obj[objKeys[k]] !== undefined) {
+          return obj[objKeys[k]];
+        }
+      }
+    }
+    if (canonical === 'Stock_Availability' || h === 'Stock_Availability') {
       return Number(obj.Current_Stock || 0) > 0 ? 'Available' : 'Out of Stock';
     }
-    if (h === 'Low_Stock') {
+    if (canonical === 'Low_Stock' || h === 'Low_Stock') {
       return Number(obj.Current_Stock || 0) <= Number(obj.Minimum_Stock || 0);
     }
     return existingRowVals && existingRowVals[idx] !== undefined ? existingRowVals[idx] : '';
@@ -573,9 +852,9 @@ function buildRowFromHeaders(headers, existingRowVals, obj) {
 
 function handleSaveProduct(token, body) {
   var user = verifyToken(token, ['OWNER']);
-  var p = body.product || body;
-  var name = String(p.Product_Name || '').trim();
-  var sku = String(p.SKU || '').trim();
+  var p = (body && body.product) ? body.product : (body || {});
+  var name = String(pickProductField_(p, ['Product_Name', 'productName', 'product_name']) || '').trim();
+  var sku = String(pickProductField_(p, ['SKU', 'sku']) || '').trim();
   if (!name || !sku) {
     return { ok: false, error: 'Product Name and SKU are required.' };
   }
@@ -583,38 +862,66 @@ function handleSaveProduct(token, body) {
   var sheet = ensureSheet(SHEETS.PRODUCTS);
   var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
   var rows = readSheetObjects(SHEETS.PRODUCTS);
-  var productId = String(p.Product_ID || '').trim();
+  var productId = String(pickProductField_(p, ['Product_ID', 'productId', 'product_id']) || '').trim();
 
   var existingIdx = -1;
-  for (var i = 0; i < rows.length; i++) {
-    var rowPid = String(rows[i].Product_ID || '').trim();
-    var rowSku = String(rows[i].SKU || '').trim().toUpperCase();
-    if ((productId && rowPid === productId) || (sku && rowSku === sku.toUpperCase())) {
-      existingIdx = i;
-      break;
+  if (productId) {
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].Product_ID || '').trim() === productId) {
+        existingIdx = i;
+        break;
+      }
+    }
+  }
+  if (existingIdx === -1 && !productId && sku) {
+    var skuMatches = [];
+    for (var sIdx = 0; sIdx < rows.length; sIdx++) {
+      if (String(rows[sIdx].SKU || '').trim().toUpperCase() === sku.toUpperCase()) {
+        skuMatches.push(sIdx);
+      }
+    }
+    if (skuMatches.length === 1) {
+      existingIdx = skuMatches[0];
     }
   }
 
   if (existingIdx !== -1) {
     var existingRow = rows[existingIdx];
     var rowNum = existingRow._rowNumber;
-    var beforeStock = Number(existingRow.Current_Stock || 0);
-    var currentStock = p.Current_Stock !== undefined
-      ? Math.max(0, Number(p.Current_Stock || 0))
+    var beforeStock = Math.max(0, Math.floor(parseSheetNumericValue_(existingRow.Current_Stock) || 0));
+    var rawIncomingStock = pickProductField_(p, ['Current_Stock', 'currentStock', 'current_stock']);
+    var parsedIncomingStock = parseSheetNumericValue_(rawIncomingStock);
+    var currentStock = parsedIncomingStock !== null
+      ? Math.max(0, Math.floor(parsedIncomingStock))
       : beforeStock;
+
+    var rawMinStock = pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']);
+    var parsedMinStock = parseSheetNumericValue_(rawMinStock);
+    var existingMinStock = parseSheetNumericValue_(existingRow.Minimum_Stock);
+    var minStock = parsedMinStock !== null
+      ? Math.max(0, Math.floor(parsedMinStock))
+      : (existingMinStock !== null ? Math.max(0, Math.floor(existingMinStock)) : 5);
+
+    var incomingImage = pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']);
+    var nextImage = incomingImage !== undefined
+      ? sanitizeImageUrl(incomingImage)
+      : sanitizeImageUrl(existingRow.Image_URL);
+
     var updated = {
-      Product_ID: productId || String(existingRow.Product_ID || ('PRD-' + Date.now())),
+      Product_ID: String(existingRow.Product_ID || productId || ('PRD-' + Date.now())).trim(),
       Product_Name: name,
       SKU: sku,
-      Category: String(p.Category || existingRow.Category || 'General').trim(),
-      MRP: Number(p.MRP || 0),
-      Retail_Price: Number(p.Retail_Price || 0),
-      Mechanic_Price: Number(p.Mechanic_Price || 0),
-      Purchase_Price: Number(p.Purchase_Price || 0),
+      Category: String(pickProductField_(p, ['Category', 'category']) || existingRow.Category || 'General').trim(),
+      Brand: String(pickProductField_(p, ['Brand', 'brand']) || existingRow.Brand || '').trim(),
+      MRP: resolveUpdatedPrice_(p, ['MRP', 'mrp'], existingRow.MRP),
+      Retail_Price: resolveUpdatedPrice_(p, ['Retail_Price', 'retailPrice', 'retail_price'], existingRow.Retail_Price),
+      Mechanic_Price: resolveUpdatedPrice_(p, ['Mechanic_Price', 'mechanicPrice', 'mechanic_price'], existingRow.Mechanic_Price),
+      Purchase_Price: resolveUpdatedPrice_(p, ['Purchase_Price', 'purchasePrice', 'purchase_price'], existingRow.Purchase_Price),
       Current_Stock: currentStock,
-      Minimum_Stock: Number(p.Minimum_Stock !== undefined ? p.Minimum_Stock : (existingRow.Minimum_Stock || 5)),
-      Status: String(p.Status || 'ACTIVE').toUpperCase(),
-      Image_URL: sanitizeImageUrl(p.Image_URL !== undefined ? p.Image_URL : existingRow.Image_URL)
+      Minimum_Stock: minStock,
+      Status: String(pickProductField_(p, ['Status', 'status']) || existingRow.Status || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      Image_URL: nextImage,
+      Zoho_Item_ID: String(pickProductField_(p, ['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id']) || existingRow.Zoho_Item_ID || '').trim()
     };
     var existingVals = sheet.getRange(rowNum, 1, 1, headers.length).getValues()[0];
     var rowValues = buildRowFromHeaders(headers, existingVals, updated);
@@ -636,25 +943,29 @@ function handleSaveProduct(token, body) {
         Performed_By: user.username
       });
     }
-    return { ok: true, action: 'updated', product: updated };
+    return { ok: true, action: 'updated', product: formatOwnerProductRecord_(updated) };
   }
 
   // Create new product
   productId = productId || ('PRD-' + Date.now());
-  var initialStock = Math.max(0, Number(p.Current_Stock || p.Opening_Stock || 0));
+  var rawInitStock = pickProductField_(p, ['Current_Stock', 'currentStock', 'current_stock', 'Opening_Stock']);
+  var initialStock = Math.max(0, Math.floor(parseSheetNumericValue_(rawInitStock) || 0));
+  var rawNewMinStock = parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']));
   var created = {
     Product_ID: productId,
     Product_Name: name,
     SKU: sku,
-    Category: String(p.Category || 'General').trim(),
-    MRP: Number(p.MRP || 0),
-    Retail_Price: Number(p.Retail_Price || 0),
-    Mechanic_Price: Number(p.Mechanic_Price || 0),
-    Purchase_Price: Number(p.Purchase_Price || 0),
+    Category: String(pickProductField_(p, ['Category', 'category']) || 'General').trim(),
+    Brand: String(pickProductField_(p, ['Brand', 'brand']) || '').trim(),
+    MRP: Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['MRP', 'mrp'])) || 0),
+    Retail_Price: Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Retail_Price', 'retailPrice', 'retail_price'])) || 0),
+    Mechanic_Price: Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Mechanic_Price', 'mechanicPrice', 'mechanic_price'])) || 0),
+    Purchase_Price: Math.max(0, parseSheetNumericValue_(pickProductField_(p, ['Purchase_Price', 'purchasePrice', 'purchase_price'])) || 0),
     Current_Stock: initialStock,
-    Minimum_Stock: Number(p.Minimum_Stock || 5),
-    Status: String(p.Status || 'ACTIVE').toUpperCase(),
-    Image_URL: sanitizeImageUrl(p.Image_URL)
+    Minimum_Stock: rawNewMinStock !== null ? Math.max(0, Math.floor(rawNewMinStock)) : 5,
+    Status: String(pickProductField_(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+    Image_URL: sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url'])),
+    Zoho_Item_ID: String(pickProductField_(p, ['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id']) || '').trim()
   };
   var newRowValues = buildRowFromHeaders(headers, null, created);
   sheet.appendRow(newRowValues);
@@ -675,7 +986,7 @@ function handleSaveProduct(token, body) {
       Performed_By: user.username
     });
   }
-  return { ok: true, action: 'created', product: created };
+  return { ok: true, action: 'created', product: formatOwnerProductRecord_(created) };
 }
 
 /**
@@ -699,7 +1010,7 @@ function handleUpdateStock(token, body) {
 
   var sheet = ensureSheet(SHEETS.PRODUCTS);
   var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var stockCol = headers.indexOf('Current_Stock') + 1;
+  var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
   if (stockCol <= 0) {
     return { ok: false, error: 'Current_Stock column missing in PRODUCTS sheet.' };
   }
@@ -723,11 +1034,11 @@ function handleUpdateStock(token, body) {
   var minStock = Number(found.Minimum_Stock || 0) || 0;
 
   sheet.getRange(rowNum, stockCol).setValue(nextStock);
-  var availCol = headers.indexOf('Stock_Availability') + 1;
+  var availCol = findHeaderColNumber_(headers, 'Stock_Availability');
   if (availCol > 0) {
     sheet.getRange(rowNum, availCol).setValue(nextStock > 0 ? 'Available' : 'Out of Stock');
   }
-  var lowCol = headers.indexOf('Low_Stock') + 1;
+  var lowCol = findHeaderColNumber_(headers, 'Low_Stock');
   if (lowCol > 0) {
     sheet.getRange(rowNum, lowCol).setValue(nextStock <= minStock);
   }
@@ -798,16 +1109,16 @@ function handleRecordPurchase(token, body) {
   var purchaseId = 'PUR-' + Date.now();
   var nowIso = new Date().toISOString();
 
-  var stockCol = headers.indexOf('Current_Stock') + 1;
+  var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
   if (stockCol > 0) {
     sheet.getRange(prod._rowNumber, stockCol).setValue(after);
   }
-  var purPriceCol = headers.indexOf('Purchase_Price') + 1;
+  var purPriceCol = findHeaderColNumber_(headers, 'Purchase_Price');
   if (purchasePrice > 0 && purPriceCol > 0) {
     sheet.getRange(prod._rowNumber, purPriceCol).setValue(purchasePrice);
   }
 
-  var effectivePrice = purchasePrice > 0 ? purchasePrice : Number(prod.Purchase_Price || 0);
+  var effectivePrice = purchasePrice > 0 ? purchasePrice : (parseSheetNumericValue_(prod.Purchase_Price) || 0);
   var purchaseRecord = {
     Purchase_ID: purchaseId,
     Date: nowIso,
@@ -856,7 +1167,7 @@ function handleRecordSale(token, body) {
   var sheet = ensureSheet(SHEETS.PRODUCTS);
   var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
   var rows = readSheetObjects(SHEETS.PRODUCTS);
-  var stockCol = headers.indexOf('Current_Stock') + 1;
+  var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
 
   var prepared = [];
   var subtotal = 0;
@@ -995,13 +1306,13 @@ function handleOwnerDashboard(token) {
   var stockCostValue = 0;
   var stockRetailValue = 0;
   products.forEach(function (p) {
-    var cur = Number(p.Current_Stock || 0);
-    var min = Number(p.Minimum_Stock || 0);
+    var cur = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
+    var min = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
     totalUnits += cur;
-    stockCostValue += cur * Number(p.Purchase_Price || 0);
-    stockRetailValue += cur * Number(p.Retail_Price || 0);
-    if (cur <= min && String(p.Status).toUpperCase() !== 'INACTIVE') {
-      lowStock.push(p);
+    stockCostValue += cur * Math.max(0, parseSheetNumericValue_(p.Purchase_Price) || 0);
+    stockRetailValue += cur * Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
+    if (cur <= min && String(p.Status || 'ACTIVE').toUpperCase() !== 'INACTIVE') {
+      lowStock.push(formatOwnerProductRecord_(p));
     }
   });
 
@@ -1097,14 +1408,23 @@ function readSheetObjects(sheetName) {
   if (!sheet || sheet.getLastRow() <= 1) return [];
   var values = sheet.getDataRange().getValues();
   var headers = values[0].map(function (h) { return String(h || '').trim(); });
+  var isProductsSheet = sheetName === SHEETS.PRODUCTS;
   var out = [];
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
     if (row.join('') === '') continue;
     var obj = { _rowNumber: r + 1 };
     for (var c = 0; c < headers.length; c++) {
-      if (headers[c]) {
-        obj[headers[c]] = row[c];
+      var rawHeader = headers[c];
+      if (!rawHeader) continue;
+      obj[rawHeader] = row[c];
+      if (isProductsSheet) {
+        var canonical = resolveCanonicalProductHeader_(rawHeader);
+        if (canonical) {
+          if (rawHeader === canonical || obj[canonical] === undefined || obj[canonical] === '') {
+            obj[canonical] = row[c];
+          }
+        }
       }
     }
     out.push(obj);
@@ -1115,9 +1435,7 @@ function readSheetObjects(sheetName) {
 function appendRowObject(sheetName, obj) {
   var sheet = ensureSheet(sheetName);
   var headers = getSheetHeaders(sheet, sheetName);
-  var row = headers.map(function (h) {
-    return obj[h] !== undefined ? obj[h] : '';
-  });
+  var row = buildRowFromHeaders(headers, null, obj);
   sheet.appendRow(row);
 }
 
@@ -1159,142 +1477,620 @@ function handleUploadProductImage(token, body) {
   return { ok: true, imageUrl: imageUrl, fileId: file.getId() };
 }
 
+function describeBatchValueType_(val) {
+  if (val === null) return 'null';
+  if (Array.isArray(val)) return 'array';
+  return typeof val;
+}
+
+function isBatchPlainObject_(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function normalizeAppsScriptBatchPayload_(body, primaryKey, byPid) {
+  if (!isBatchPlainObject_(body)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_REQUEST_BODY',
+      error: 'Invalid request body: expected a JSON object, received ' + describeBatchValueType_(body) + '.'
+    };
+  }
+
+  var altArrayKey = primaryKey === 'items' ? 'products' : 'items';
+  var keysToCheck = [primaryKey, altArrayKey];
+
+  for (var k = 0; k < keysToCheck.length; k++) {
+    var key = keysToCheck[k];
+    if (body[key] !== undefined) {
+      if (!Array.isArray(body[key])) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_' + key.toUpperCase() + '_TYPE',
+          error: 'Invalid "' + key + '" payload: expected an array of objects, received ' + describeBatchValueType_(body[key]) + '.'
+        };
+      }
+      if (body[key].length === 0) {
+        return {
+          ok: false,
+          errorCode: 'EMPTY_' + key.toUpperCase() + '_ARRAY',
+          error: '"' + key + '" array cannot be empty.'
+        };
+      }
+      var validatedList = [];
+      for (var i = 0; i < body[key].length; i++) {
+        if (!isBatchPlainObject_(body[key][i])) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_BATCH_ELEMENT',
+            error: 'Invalid entry at ' + key + '[' + i + ']: expected an object, received ' + describeBatchValueType_(body[key][i]) + '.'
+          };
+        }
+        validatedList.push(body[key][i]);
+      }
+      return { ok: true, items: validatedList, source: key };
+    }
+  }
+
+  if (body.product !== undefined) {
+    if (!isBatchPlainObject_(body.product)) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_SINGLE_PRODUCT',
+        error: 'Invalid "product" payload: expected a single product object, received ' + describeBatchValueType_(body.product) + '.'
+      };
+    }
+    if (Object.keys(body.product).length === 0) {
+      return {
+        ok: false,
+        errorCode: 'EMPTY_SINGLE_PRODUCT',
+        error: 'Single "product" object cannot be empty.'
+      };
+    }
+    return { ok: true, items: [body.product], source: 'product' };
+  }
+
+  if (body.productIds !== undefined) {
+    if (!Array.isArray(body.productIds)) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_PRODUCT_IDS_TYPE',
+        error: 'Invalid "productIds" payload: expected an array of Product_ID strings, received ' + describeBatchValueType_(body.productIds) + '.'
+      };
+    }
+    if (body.productIds.length === 0) {
+      return {
+        ok: false,
+        errorCode: 'EMPTY_PRODUCT_IDS_ARRAY',
+        error: '"productIds" array cannot be empty.'
+      };
+    }
+    if (!isBatchPlainObject_(byPid)) {
+      return {
+        ok: false,
+        errorCode: 'PRODUCT_IDS_UNSUPPORTED',
+        error: '"productIds" lookup is not supported for this operation; provide "' + primaryKey + '" objects.'
+      };
+    }
+    var seen = {};
+    var resolved = [];
+    var unknownIds = [];
+    for (var pIdx = 0; pIdx < body.productIds.length; pIdx++) {
+      var rawId = body.productIds[pIdx];
+      if (typeof rawId !== 'string') {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PRODUCT_ID_ELEMENT',
+          error: 'Invalid entry at productIds[' + pIdx + ']: expected a Product_ID string, received ' + describeBatchValueType_(rawId) + '.'
+        };
+      }
+      var cleanId = rawId.trim();
+      if (!cleanId) {
+        return {
+          ok: false,
+          errorCode: 'EMPTY_PRODUCT_ID_ELEMENT',
+          error: 'Invalid entry at productIds[' + pIdx + ']: Product_ID cannot be empty.'
+        };
+      }
+      if (seen[cleanId]) continue;
+      seen[cleanId] = true;
+      if (!byPid[cleanId]) {
+        unknownIds.push(cleanId);
+        continue;
+      }
+      resolved.push(byPid[cleanId]);
+    }
+    if (unknownIds.length > 0) {
+      return {
+        ok: false,
+        errorCode: 'UNKNOWN_PRODUCT_IDS',
+        error: 'Unknown Product_ID(s) in "productIds": ' + unknownIds.slice(0, 10).join(', ') + (unknownIds.length > 10 ? ' (+' + (unknownIds.length - 10) + ' more)' : '') + '.'
+      };
+    }
+    return { ok: true, items: resolved, source: 'productIds' };
+  }
+
+  return {
+    ok: false,
+    errorCode: 'MISSING_PRODUCTS_PAYLOAD',
+    error: 'Products array is required. Provide "' + primaryKey + '", "' + altArrayKey + '", "product", or "productIds".'
+  };
+}
+
 function handleSyncProductsBatch(token, body) {
   verifyToken(token, ['OWNER']);
-  var incoming = body.products || [];
+  var preserveExistingFields = !body || body.preserveExistingFields !== false;
   var sheet = ensureSheet(SHEETS.PRODUCTS);
   var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
   var existingRows = readSheetObjects(SHEETS.PRODUCTS);
+  var imgCol = findHeaderColNumber_(headers, 'Image_URL');
 
-  var bySku = {};
+  var readField = function (obj, keys) {
+    for (var k = 0; k < keys.length; k++) {
+      var val = obj[keys[k]];
+      if (val !== undefined && val !== null) {
+        var str = String(val).trim();
+        if (str !== '') return str;
+      }
+    }
+    return '';
+  };
+
   var byPid = {};
+  var skuCounts = {};
+  var bySku = {};
   for (var i = 0; i < existingRows.length; i++) {
-    var skuVal = String(existingRows[i].SKU || '').trim().toUpperCase();
-    var pidVal = String(existingRows[i].Product_ID || '').trim();
-    if (skuVal) bySku[skuVal] = existingRows[i];
+    var pidVal = String(existingRows[i].Product_ID !== undefined && existingRows[i].Product_ID !== null ? existingRows[i].Product_ID : '').trim();
+    var skuVal = String(existingRows[i].SKU !== undefined && existingRows[i].SKU !== null ? existingRows[i].SKU : '').trim().toUpperCase();
     if (pidVal) byPid[pidVal] = existingRows[i];
+    if (skuVal) {
+      skuCounts[skuVal] = (skuCounts[skuVal] || 0) + 1;
+      if (!bySku[skuVal]) bySku[skuVal] = [];
+      bySku[skuVal].push(existingRows[i]);
+    }
   }
 
-  var updatedCount = 0;
-  var insertedCount = 0;
-  for (var j = 0; j < incoming.length; j++) {
-    var p = incoming[j];
-    var sku = String(p.SKU || '').trim().toUpperCase();
-    var pid = String(p.Product_ID || '').trim();
-    if (!sku && !pid) continue;
+  var batch = normalizeAppsScriptBatchPayload_(body, 'products', byPid);
+  if (!batch.ok) {
+    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+  }
+  var incoming = batch.items;
 
-    var existingRow = (sku && bySku[sku]) || (pid && byPid[pid]) || null;
-    var rowObj = {
-      Product_ID: pid || (existingRow ? String(existingRow.Product_ID || '') : ('PRD-' + Date.now() + '-' + j)),
-      Product_Name: String(p.Product_Name || p.Product_ID || ''),
-      SKU: sku,
-      Category: String(p.Category || 'General'),
-      MRP: Number(p.MRP || 0),
-      Retail_Price: Number(p.Retail_Price || 0),
-      Mechanic_Price: Number(p.Mechanic_Price || 0),
-      Purchase_Price: Number(p.Purchase_Price || 0),
-      Current_Stock: Math.max(0, Number(p.Current_Stock || 0)),
-      Minimum_Stock: Math.max(0, Number(p.Minimum_Stock !== undefined ? p.Minimum_Stock : 5)),
-      Status: String(p.Status || 'ACTIVE').toUpperCase(),
-      Image_URL: sanitizeImageUrl(p.Image_URL)
-    };
+  var addedCount = 0;
+  var updatedCount = 0;
+  var unchangedCount = 0;
+  var skippedCount = 0;
+  var failedCount = 0;
+  var errors = [];
+
+  for (var j = 0; j < incoming.length; j++) {
+    var p = incoming[j] || {};
+    var pid = readField(p, ['Product_ID', 'product_id', 'productId']);
+    var sku = readField(p, ['SKU', 'sku', 'Sku']);
+    var name = readField(p, ['Product_Name', 'product_name', 'productName', 'Name', 'name']);
+
+    if (!pid && !sku && !name) {
+      skippedCount++;
+      continue;
+    }
+
+    if (!pid || !sku) {
+      failedCount++;
+      var missingPart = !pid && !sku ? 'Product_ID and SKU' : (!pid ? 'Product_ID' : 'SKU');
+      errors.push('Row ' + (j + 1) + ' (' + (name || sku || pid || 'Unnamed Product') + '): Missing ' + missingPart + '.');
+      continue;
+    }
+
+    if (!name) {
+      name = pid;
+    }
+
+    var existingRow = byPid[pid] || null;
+    if (!existingRow) {
+      var skuKey = sku.toUpperCase();
+      if (skuCounts[skuKey] === 1) {
+        var candidate = bySku[skuKey][0];
+        var candidatePid = String(candidate.Product_ID || '').trim();
+        if (!candidatePid) {
+          existingRow = candidate;
+        }
+      }
+    }
+
+    var incomingImg = sanitizeImageUrl(readField(p, ['Image_URL', 'image_url', 'imageUrl']));
 
     if (existingRow) {
       var rowNum = existingRow._rowNumber;
-      var curVals = sheet.getRange(rowNum, 1, 1, headers.length).getValues()[0];
-      var rowVals = buildRowFromHeaders(headers, curVals, rowObj);
-      sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowVals]);
-      updatedCount++;
+      var existingImg = sanitizeImageUrl(existingRow.Image_URL);
+
+      if (preserveExistingFields) {
+        if (imgCol > 0 && incomingImg && incomingImg !== existingImg) {
+          sheet.getRange(rowNum, imgCol).setValue(incomingImg);
+          existingRow.Image_URL = incomingImg;
+          updatedCount++;
+        } else {
+          unchangedCount++;
+        }
+      } else {
+        var curVals = sheet.getRange(rowNum, 1, 1, headers.length).getValues()[0];
+        var rowObj = {
+          Product_ID: existingRow.Product_ID || pid,
+          Product_Name: name,
+          SKU: sku,
+          Category: String(pickProductField_(p, ['Category', 'category']) || existingRow.Category || 'General').trim(),
+          MRP: resolveUpdatedPrice_(p, ['MRP', 'mrp'], existingRow.MRP),
+          Retail_Price: resolveUpdatedPrice_(p, ['Retail_Price', 'retailPrice', 'retail_price'], existingRow.Retail_Price),
+          Mechanic_Price: resolveUpdatedPrice_(p, ['Mechanic_Price', 'mechanicPrice', 'mechanic_price'], existingRow.Mechanic_Price),
+          Purchase_Price: resolveUpdatedPrice_(p, ['Purchase_Price', 'purchasePrice', 'purchase_price'], existingRow.Purchase_Price),
+          Current_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(pickProductField_(p, ['Current_Stock', 'currentStock'])) !== null ? parseSheetNumericValue_(pickProductField_(p, ['Current_Stock', 'currentStock'])) : (parseSheetNumericValue_(existingRow.Current_Stock) || 0))),
+          Minimum_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock'])) !== null ? parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock'])) : (parseSheetNumericValue_(existingRow.Minimum_Stock) || 5))),
+          Status: String(pickProductField_(p, ['Status', 'status']) || existingRow.Status || 'ACTIVE').toUpperCase(),
+          Image_URL: incomingImg || existingImg
+        };
+        var rowVals = buildRowFromHeaders(headers, curVals, rowObj);
+        sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowVals]);
+        updatedCount++;
+      }
     } else {
-      var newVals = buildRowFromHeaders(headers, null, rowObj);
+      var newRowObj = {
+        Product_ID: pid,
+        Product_Name: name,
+        SKU: sku,
+        Category: String(p.Category || p.category || 'General').trim(),
+        MRP: Number(p.MRP !== undefined ? p.MRP : (p.mrp !== undefined ? p.mrp : 0)),
+        Retail_Price: Number(p.Retail_Price !== undefined ? p.Retail_Price : (p.retailPrice !== undefined ? p.retailPrice : 0)),
+        Mechanic_Price: Number(p.Mechanic_Price !== undefined ? p.Mechanic_Price : (p.mechanicPrice !== undefined ? p.mechanicPrice : 0)),
+        Purchase_Price: Number(p.Purchase_Price !== undefined ? p.Purchase_Price : (p.purchasePrice !== undefined ? p.purchasePrice : 0)),
+        Current_Stock: Math.max(0, Number(p.Current_Stock !== undefined ? p.Current_Stock : (p.currentStock !== undefined ? p.currentStock : 0))),
+        Minimum_Stock: Math.max(0, Number(p.Minimum_Stock !== undefined ? p.Minimum_Stock : (p.minimumStock !== undefined ? p.minimumStock : 5))),
+        Status: String(p.Status || p.status || 'ACTIVE').toUpperCase(),
+        Image_URL: incomingImg
+      };
+      var newVals = buildRowFromHeaders(headers, null, newRowObj);
       sheet.appendRow(newVals);
-      var newRowNum = sheet.getLastRow();
-      rowObj._rowNumber = newRowNum;
-      if (sku) bySku[sku] = rowObj;
-      if (rowObj.Product_ID) byPid[rowObj.Product_ID] = rowObj;
-      insertedCount++;
+      newRowObj._rowNumber = sheet.getLastRow();
+      byPid[pid] = newRowObj;
+      addedCount++;
     }
   }
-  return { ok: true, updated: updatedCount, inserted: insertedCount, products: readSheetObjects(SHEETS.PRODUCTS) };
+
+  SpreadsheetApp.flush();
+  var verifiedProducts = readSheetObjects(SHEETS.PRODUCTS);
+
+  return {
+    ok: true,
+    added: addedCount,
+    inserted: addedCount,
+    updated: updatedCount,
+    unchanged: unchangedCount,
+    skipped: skippedCount,
+    failed: failedCount,
+    errors: errors,
+    totalVerified: verifiedProducts.length,
+    products: verifiedProducts
+  };
 }
 
-/**
- * Category-only batch update: updates ONLY the Category cell on matching
- * Product_ID / SKU rows, preserving prices, GST, HSN, stock, images, and extra columns.
- */
 function handleUpdateProductsCategoryBatch(token, body) {
   verifyToken(token, ['OWNER']);
-  var targetCategory = String(body.targetCategory || '').trim();
-  var items = body.items || [];
-  if (!targetCategory) {
-    return { ok: false, error: 'targetCategory is required.' };
+  if (!isBatchPlainObject_(body)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_REQUEST_BODY',
+      error: 'Invalid request body: expected a JSON object, received ' + describeBatchValueType_(body) + '.'
+    };
   }
-  if (!items.length) {
-    return { ok: false, error: 'No items provided for category update.' };
+  var targetCategory = String(body.targetCategory || body.category || '').trim();
+  if (!targetCategory) {
+    return { ok: false, errorCode: 'MISSING_TARGET_CATEGORY', error: 'Target category is required.' };
   }
 
   var sheet = ensureSheet(SHEETS.PRODUCTS);
   var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var catCol = headers.indexOf('Category') + 1;
+  var catCol = findHeaderColNumber_(headers, 'Category');
   if (catCol <= 0) {
     return { ok: false, error: 'Category column missing in PRODUCTS sheet.' };
   }
 
   var existingRows = readSheetObjects(SHEETS.PRODUCTS);
   var byPid = {};
+  var skuCounts = {};
   var bySku = {};
   for (var i = 0; i < existingRows.length; i++) {
     var rowPid = String(existingRows[i].Product_ID || '').trim();
     var rowSku = String(existingRows[i].SKU || '').trim().toUpperCase();
     if (rowPid) byPid[rowPid] = existingRows[i];
-    if (rowSku) bySku[rowSku] = existingRows[i];
+    if (rowSku) {
+      skuCounts[rowSku] = (skuCounts[rowSku] || 0) + 1;
+      if (!bySku[rowSku]) bySku[rowSku] = [];
+      bySku[rowSku].push(existingRows[i]);
+    }
   }
 
+  var batch = normalizeAppsScriptBatchPayload_(body, 'items', byPid);
+  if (!batch.ok) {
+    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+  }
+  var items = batch.items;
+
+  var pendingWrites = [];
   var results = [];
-  var updatedCount = 0;
   for (var j = 0; j < items.length; j++) {
     var reqItem = items[j] || {};
     var pid = String(reqItem.productId || reqItem.Product_ID || '').trim();
     var sku = String(reqItem.sku || reqItem.SKU || '').trim().toUpperCase();
-    var matchedRow = (pid && byPid[pid]) || (sku && bySku[sku]) || null;
+    var matchedRow = null;
+    if (pid && byPid[pid]) {
+      matchedRow = byPid[pid];
+    } else if (!pid && sku && skuCounts[sku] === 1) {
+      matchedRow = bySku[sku][0];
+    } else if (pid && !byPid[pid]) {
+      results.push({
+        productId: pid,
+        sku: sku,
+        ok: false,
+        error: 'Product_ID not found in Google Sheet.'
+      });
+      continue;
+    }
 
     if (!matchedRow) {
       results.push({
         productId: pid,
         sku: sku,
         ok: false,
-        error: 'Matching Product_ID/SKU row not found in Google Sheet PRODUCTS tab.'
+        error: skuCounts[sku] > 1 ? 'Duplicate SKU matches multiple products (use Product_ID).' : 'Product not found in Google Sheet.'
       });
       continue;
     }
 
     var rowNum = matchedRow._rowNumber;
     sheet.getRange(rowNum, catCol).setValue(targetCategory);
-    SpreadsheetApp.flush();
-    var verifiedVal = String(sheet.getRange(rowNum, catCol).getValue() || '').trim();
+    pendingWrites.push({
+      rowNumber: rowNum,
+      productId: String(matchedRow.Product_ID || pid),
+      sku: String(matchedRow.SKU || sku)
+    });
+  }
 
-    if (verifiedVal === targetCategory) {
-      updatedCount++;
-      results.push({
-        productId: pid || String(matchedRow.Product_ID || ''),
-        sku: sku || String(matchedRow.SKU || '').toUpperCase(),
-        ok: true,
-        category: verifiedVal
-      });
-    } else {
-      results.push({
-        productId: pid,
-        sku: sku,
-        ok: false,
-        error: 'Verification read-back mismatch after updating Category cell.'
-      });
+  if (pendingWrites.length > 0) {
+    SpreadsheetApp.flush();
+    var lastRow = sheet.getLastRow();
+    var colVals = lastRow >= 2 ? sheet.getRange(2, catCol, lastRow - 1, 1).getValues() : [];
+    var updatedCount = 0;
+    for (var w = 0; w < pendingWrites.length; w++) {
+      var item = pendingWrites[w];
+      var idxInCol = item.rowNumber - 2;
+      var verifiedCat = idxInCol >= 0 && idxInCol < colVals.length ? String(colVals[idxInCol][0] || '').trim() : '';
+      if (verifiedCat === targetCategory) {
+        updatedCount++;
+        results.push({
+          productId: item.productId,
+          sku: item.sku,
+          ok: true,
+          category: verifiedCat
+        });
+      } else {
+        results.push({
+          productId: item.productId,
+          sku: item.sku,
+          ok: false,
+          category: verifiedCat,
+          error: 'Category verification read-back mismatch.'
+        });
+      }
     }
+    return {
+      ok: true,
+      targetCategory: targetCategory,
+      updated: updatedCount,
+      results: results
+    };
   }
 
   return {
     ok: true,
     targetCategory: targetCategory,
+    updated: 0,
+    results: results
+  };
+}
+
+function handleUpdateMechanicPricesBatch(token, body) {
+  var user = verifyToken(token, ['OWNER']);
+  var batch = normalizeAppsScriptBatchPayload_(body, 'items', null);
+  if (!batch.ok) {
+    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+  }
+  var items = batch.items;
+
+  var sheet = ensureSheet(SHEETS.PRODUCTS);
+  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
+  var mechCol = findHeaderColNumber_(headers, 'Mechanic_Price');
+  if (mechCol <= 0) {
+    return { ok: false, error: 'Mechanic_Price column missing in PRODUCTS sheet.' };
+  }
+
+  var existingRows = readSheetObjects(SHEETS.PRODUCTS);
+  var byPid = {};
+  var skuCounts = {};
+  var bySku = {};
+  for (var i = 0; i < existingRows.length; i++) {
+    var rowPid = String(existingRows[i].Product_ID || '').trim();
+    var rowSku = String(existingRows[i].SKU || '').trim().toUpperCase();
+    if (rowPid) byPid[rowPid] = existingRows[i];
+    if (rowSku) {
+      skuCounts[rowSku] = (skuCounts[rowSku] || 0) + 1;
+      if (!bySku[rowSku]) bySku[rowSku] = [];
+      bySku[rowSku].push(existingRows[i]);
+    }
+  }
+
+  var backups = [];
+  var pendingWrites = [];
+  var results = [];
+  var seenRowNumbers = {};
+
+  for (var j = 0; j < items.length; j++) {
+    var reqItem = items[j] || {};
+    var pid = String(reqItem.productId || reqItem.Product_ID || '').trim();
+    var sku = String(reqItem.sku || reqItem.SKU || '').trim().toUpperCase();
+    var rawPrice = reqItem.mechanicPrice !== undefined ? reqItem.mechanicPrice : reqItem.Mechanic_Price;
+    var newMechPrice = rawPrice === '' || rawPrice === null || rawPrice === undefined ? NaN : Number(rawPrice);
+
+    if (!isFinite(newMechPrice) || newMechPrice < 0) {
+      results.push({
+        productId: pid,
+        sku: sku,
+        ok: false,
+        error: 'Invalid or missing mechanic price.'
+      });
+      continue;
+    }
+
+    var matchedRow = null;
+    if (pid) {
+      if (byPid[pid]) {
+        matchedRow = byPid[pid];
+      } else {
+        results.push({
+          productId: pid,
+          sku: sku,
+          ok: false,
+          error: 'Product_ID not found in Google Sheet.'
+        });
+        continue;
+      }
+    } else if (sku) {
+      if (skuCounts[sku] === 1) {
+        matchedRow = bySku[sku][0];
+      } else if (skuCounts[sku] > 1) {
+        results.push({
+          productId: pid,
+          sku: sku,
+          ok: false,
+          error: 'Duplicate SKU matches multiple products (Product_ID required).'
+        });
+        continue;
+      }
+    }
+
+    if (!matchedRow) {
+      results.push({
+        productId: pid,
+        sku: sku,
+        ok: false,
+        error: 'Product not found in Google Sheet.'
+      });
+      continue;
+    }
+
+    var rowNum = matchedRow._rowNumber;
+    if (seenRowNumbers[rowNum]) {
+      results.push({
+        productId: String(matchedRow.Product_ID || pid),
+        sku: String(matchedRow.SKU || sku),
+        ok: false,
+        error: 'Duplicate product row in update batch.'
+      });
+      continue;
+    }
+    seenRowNumbers[rowNum] = true;
+
+    var prevVal = matchedRow.Mechanic_Price;
+    var prevNum = prevVal === '' || prevVal === null || prevVal === undefined ? null : Number(prevVal);
+
+    backups.push({
+      rowNumber: rowNum,
+      productId: String(matchedRow.Product_ID || pid),
+      productName: String(matchedRow.Product_Name || ''),
+      sku: String(matchedRow.SKU || sku),
+      previousMechanicPrice: isFinite(prevNum) ? prevNum : null,
+      newMechanicPrice: newMechPrice
+    });
+
+    pendingWrites.push({
+      rowNumber: rowNum,
+      productId: String(matchedRow.Product_ID || pid),
+      productName: String(matchedRow.Product_Name || ''),
+      sku: String(matchedRow.SKU || sku),
+      previousMechanicPrice: isFinite(prevNum) ? prevNum : null,
+      newMechanicPrice: newMechPrice
+    });
+  }
+
+  // Save timestamped pre-update backup snapshot to Google Drive (non-blocking)
+  var backupFileUrl = '';
+  if (backups.length > 0 && body.createDriveBackup !== false) {
+    try {
+      var backupFolders = DriveApp.getFoldersByName('KMS_BACKUPS');
+      var backupFolder = backupFolders.hasNext() ? backupFolders.next() : DriveApp.createFolder('KMS_BACKUPS');
+      var stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      var backupPayload = JSON.stringify({
+        createdAt: new Date().toISOString(),
+        performedBy: user.username,
+        sheet: SHEETS.PRODUCTS,
+        column: 'Mechanic_Price',
+        count: backups.length,
+        rows: backups
+      }, null, 2);
+      var backupFile = backupFolder.createFile('mechanic-price-backup-' + stamp + '.json', backupPayload, MimeType.PLAIN_TEXT);
+      backupFileUrl = backupFile.getUrl();
+    } catch (_) {
+      // Drive backup is best-effort; full backup array is still returned to backend
+    }
+  }
+
+  // Update ONLY Mechanic_Price cells without touching any other columns
+  for (var w = 0; w < pendingWrites.length; w++) {
+    var writeItem = pendingWrites[w];
+    sheet.getRange(writeItem.rowNumber, mechCol).setValue(writeItem.newMechanicPrice);
+  }
+
+  var updatedCount = 0;
+  var failedCount = results.filter(function (r) { return !r.ok; }).length;
+
+  if (pendingWrites.length > 0) {
+    SpreadsheetApp.flush();
+    var lastRow = sheet.getLastRow();
+    var mechValues = lastRow >= 2 ? sheet.getRange(2, mechCol, lastRow - 1, 1).getValues() : [];
+
+    for (var v = 0; v < pendingWrites.length; v++) {
+      var item = pendingWrites[v];
+      var colIdx = item.rowNumber - 2;
+      var rawRead = colIdx >= 0 && colIdx < mechValues.length ? mechValues[colIdx][0] : '';
+      var verifiedVal = rawRead === '' || rawRead === null || rawRead === undefined ? NaN : Number(rawRead);
+
+      if (isFinite(verifiedVal) && Math.abs(verifiedVal - item.newMechanicPrice) < 0.001) {
+        updatedCount++;
+        results.push({
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          previousMechanicPrice: item.previousMechanicPrice,
+          mechanicPrice: verifiedVal,
+          ok: true
+        });
+      } else {
+        failedCount++;
+        results.push({
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          previousMechanicPrice: item.previousMechanicPrice,
+          mechanicPrice: item.newMechanicPrice,
+          ok: false,
+          error: 'Verification read-back mismatch after updating Mechanic_Price cell.'
+        });
+      }
+    }
+  }
+
+  return {
+    ok: true,
     updated: updatedCount,
+    failed: failedCount,
+    backupFileUrl: backupFileUrl,
+    backups: backups,
     results: results
   };
 }

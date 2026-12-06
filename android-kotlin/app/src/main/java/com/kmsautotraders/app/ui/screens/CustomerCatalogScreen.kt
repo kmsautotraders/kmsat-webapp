@@ -2,7 +2,7 @@ package com.kmsautotraders.app.ui.screens
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.kmsautotraders.app.data.ApiClient
 import com.kmsautotraders.app.data.CustomerProduct
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,7 +76,7 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
                 error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
                 products.isEmpty() -> Text("No matching spare parts found.")
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(products, key = { it.productId }) { item ->
+                    itemsIndexed(products, key = { index, item -> "${item.productId.ifBlank { item.sku }}_$index" }) { _, item ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -114,13 +115,13 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
-                                        "₹${String.format("%.2f", item.retailPrice)}",
+                                        "₹${String.format(Locale.US, "%.2f", item.retailPrice)}",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                     Text(
-                                        "MRP ₹${String.format("%.2f", item.mrp)}",
+                                        "MRP ₹${String.format(Locale.US, "%.2f", item.mrp)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

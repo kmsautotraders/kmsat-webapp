@@ -3,12 +3,18 @@ package com.kmsautotraders.app.ui.screens
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -16,10 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.kmsautotraders.app.data.*
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -211,13 +219,13 @@ private fun OverviewTab(summary: DashboardSummary, lowStock: List<OwnerProduct>)
         if (lowStock.isEmpty()) {
             item { Text("All active products are above minimum stock levels.") }
         } else {
-            items(lowStock, key = { it.Product_ID }) { item ->
+            itemsIndexed(lowStock, key = { index, item -> "${item.Product_ID.ifBlank { item.SKU }}_$index" }) { _, item ->
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(item.Product_Name, fontWeight = FontWeight.Bold)
                             Text("${item.SKU} · Min: ${item.Minimum_Stock}", style = MaterialTheme.typography.bodySmall)
                         }
@@ -244,6 +252,8 @@ private fun StatCard(label: String, value: String, modifier: Modifier = Modifier
     }
 }
 
+private fun formatInr(value: Double): String = String.format(Locale.US, "%.2f", value)
+
 @Composable
 private fun ProductsTab(
     products: List<OwnerProduct>,
@@ -251,6 +261,9 @@ private fun ProductsTab(
     onDelete: (String) -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var editingProduct by remember { mutableStateOf<OwnerProduct?>(null) }
+
     var name by remember { mutableStateOf("") }
     var sku by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Engine") }
@@ -262,7 +275,42 @@ private fun ProductsTab(
     var minStock by remember { mutableStateOf("5") }
     var imageUrl by remember { mutableStateOf("") }
 
+    val filteredProducts = remember(products, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            products
+        } else {
+            products.filter { p ->
+                p.Product_Name.lowercase().contains(q) ||
+                    p.SKU.lowercase().contains(q) ||
+                    p.Category.lowercase().contains(q) ||
+                    p.Product_ID.lowercase().contains(q)
+            }
+        }
+    }
+
+    if (editingProduct != null) {
+        OwnerProductEditDialog(
+            product = editingProduct!!,
+            onDismiss = { editingProduct = null },
+            onConfirmSave = { updated ->
+                onSave(updated)
+                editingProduct = null
+            }
+        )
+    }
+
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Search ${products.size} parts by name, SKU, or category") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                singleLine = true
+            )
+        }
         item {
             Button(onClick = { showForm = !showForm }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.Add, contentDescription = null)
@@ -277,20 +325,57 @@ private fun ProductsTab(
                         OutlinedTextField(name, { name = it }, label = { Text("Product Name") }, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(sku, { sku = it }, label = { Text("SKU") }, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(category, { category = it }, label = { Text("Category") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(mrp, { mrp = it }, label = { Text("MRP") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(retail, { retail = it }, label = { Text("Retail Price") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(mechanic, { mechanic = it }, label = { Text("Mechanic Price") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(purchase, { purchase = it }, label = { Text("Purchase Price") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(currentStock, { currentStock = it }, label = { Text("Current Stock") }, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(minStock, { minStock = it }, label = { Text("Minimum Stock") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(
+                            mrp,
+                            { mrp = it },
+                            label = { Text("MRP") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            retail,
+                            { retail = it },
+                            label = { Text("Retail Price") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            mechanic,
+                            { mechanic = it },
+                            label = { Text("Mechanic Price") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            purchase,
+                            { purchase = it },
+                            label = { Text("Purchase Price") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            currentStock,
+                            { currentStock = it },
+                            label = { Text("Current Stock") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            minStock,
+                            { minStock = it },
+                            label = { Text("Minimum Stock") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         OutlinedTextField(imageUrl, { imageUrl = it }, label = { Text("Product Image URL (optional)") }, modifier = Modifier.fillMaxWidth())
                         Button(
+                            enabled = name.isNotBlank() && sku.isNotBlank(),
                             onClick = {
                                 onSave(
                                     OwnerProduct(
-                                        Product_Name = name,
-                                        SKU = sku,
-                                        Category = category,
+                                        Product_Name = name.trim(),
+                                        SKU = sku.trim(),
+                                        Category = category.trim().ifBlank { "General" },
                                         MRP = mrp.toDoubleOrNull() ?: 0.0,
                                         Retail_Price = retail.toDoubleOrNull() ?: 0.0,
                                         Mechanic_Price = mechanic.toDoubleOrNull() ?: 0.0,
@@ -301,7 +386,7 @@ private fun ProductsTab(
                                     )
                                 )
                                 showForm = false
-                                name = ""; sku = ""; imageUrl = ""
+                                name = ""; sku = ""; mrp = ""; retail = ""; mechanic = ""; purchase = ""; imageUrl = ""
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Save Product") }
@@ -309,7 +394,7 @@ private fun ProductsTab(
                 }
             }
         }
-        items(products, key = { it.Product_ID }) { p ->
+        itemsIndexed(filteredProducts, key = { index, p -> "${p.Product_ID.ifBlank { p.SKU }}_$index" }) { _, p ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -328,12 +413,25 @@ private fun ProductsTab(
                     }
                     Column(Modifier.weight(1f)) {
                         Text(p.Product_Name, fontWeight = FontWeight.Bold)
-                        Text("${p.SKU} · Stock: ${p.Current_Stock} (Min ${p.Minimum_Stock})", style = MaterialTheme.typography.bodySmall)
                         Text(
-                            "Buy ₹${p.Purchase_Price} · Mech ₹${p.Mechanic_Price} · Retail ₹${p.Retail_Price}",
+                            "${p.SKU} · ${p.Category} · Stock: ${p.Current_Stock} (Min ${p.Minimum_Stock})",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "Purchase ₹${formatInr(p.Purchase_Price)} · Mechanic ₹${formatInr(p.Mechanic_Price)}",
                             style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        Text(
+                            "Retail ₹${formatInr(p.Retail_Price)} · MRP ₹${formatInr(p.MRP)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = { editingProduct = p }) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Product", tint = MaterialTheme.colorScheme.primary)
                     }
                     IconButton(onClick = { onDelete(p.Product_ID) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error)
@@ -342,6 +440,190 @@ private fun ProductsTab(
             }
         }
     }
+}
+
+@Composable
+private fun OwnerProductEditDialog(
+    product: OwnerProduct,
+    onDismiss: () -> Unit,
+    onConfirmSave: (OwnerProduct) -> Unit
+) {
+    var name by remember(product) { mutableStateOf(product.Product_Name) }
+    var sku by remember(product) { mutableStateOf(product.SKU) }
+    var category by remember(product) { mutableStateOf(product.Category) }
+    var purchasePriceText by remember(product) { mutableStateOf(if (product.Purchase_Price > 0) formatInr(product.Purchase_Price) else "") }
+    var mechanicPriceText by remember(product) { mutableStateOf(if (product.Mechanic_Price > 0) formatInr(product.Mechanic_Price) else "") }
+    var retailPriceText by remember(product) { mutableStateOf(if (product.Retail_Price > 0) formatInr(product.Retail_Price) else "") }
+    var mrpText by remember(product) { mutableStateOf(if (product.MRP > 0) formatInr(product.MRP) else "") }
+    var currentStockText by remember(product) { mutableStateOf(product.Current_Stock.toString()) }
+    var minStockText by remember(product) { mutableStateOf(product.Minimum_Stock.toString()) }
+    var imageUrl by remember(product) { mutableStateOf(product.Image_URL) }
+    var validationError by remember(product) { mutableStateOf<String?>(null) }
+
+    fun validatePositiveOrKeep(raw: String, existing: Double, fieldName: String): Double? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            if (existing > 0.0) {
+                validationError = "$fieldName cannot be blank when an existing price (₹${formatInr(existing)}) is set."
+                return null
+            }
+            return 0.0
+        }
+        val parsed = trimmed.toDoubleOrNull()
+        if (parsed == null || !parsed.isFinite() || parsed < 0.0) {
+            validationError = "Enter a valid number for $fieldName."
+            return null
+        }
+        if (parsed == 0.0 && existing > 0.0) {
+            validationError = "$fieldName cannot overwrite existing price ₹${formatInr(existing)} with 0."
+            return null
+        }
+        return parsed
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Edit Product & Prices", fontWeight = FontWeight.Bold)
+                Text(
+                    "ID: ${product.Product_ID}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Product Name") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = sku,
+                    onValueChange = { sku = it },
+                    label = { Text("SKU") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = purchasePriceText,
+                    onValueChange = { purchasePriceText = it; validationError = null },
+                    label = { Text("Purchase Price (₹)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = mechanicPriceText,
+                    onValueChange = { mechanicPriceText = it; validationError = null },
+                    label = { Text("Mechanic Price (₹)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = retailPriceText,
+                    onValueChange = { retailPriceText = it; validationError = null },
+                    label = { Text("Retail Price (₹)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = mrpText,
+                    onValueChange = { mrpText = it; validationError = null },
+                    label = { Text("MRP (₹)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = currentStockText,
+                    onValueChange = { currentStockText = it },
+                    label = { Text("Current Stock") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = minStockText,
+                    onValueChange = { minStockText = it },
+                    label = { Text("Minimum Stock") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = imageUrl,
+                    onValueChange = { imageUrl = it },
+                    label = { Text("Image URL") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                if (validationError != null) {
+                    Text(
+                        text = validationError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cleanName = name.trim()
+                    val cleanSku = sku.trim()
+                    if (cleanName.isEmpty() || cleanSku.isEmpty()) {
+                        validationError = "Product Name and SKU are required."
+                        return@Button
+                    }
+                    val nextPurchase = validatePositiveOrKeep(purchasePriceText, product.Purchase_Price, "Purchase Price") ?: return@Button
+                    val nextMechanic = validatePositiveOrKeep(mechanicPriceText, product.Mechanic_Price, "Mechanic Price") ?: return@Button
+                    val nextRetail = validatePositiveOrKeep(retailPriceText, product.Retail_Price, "Retail Price") ?: return@Button
+                    val nextMrp = validatePositiveOrKeep(mrpText, product.MRP, "MRP") ?: return@Button
+
+                    onConfirmSave(
+                        product.copy(
+                            Product_Name = cleanName,
+                            SKU = cleanSku,
+                            Category = category.trim().ifBlank { product.Category.ifBlank { "General" } },
+                            Purchase_Price = nextPurchase,
+                            Mechanic_Price = nextMechanic,
+                            Retail_Price = nextRetail,
+                            MRP = nextMrp,
+                            Current_Stock = currentStockText.trim().toIntOrNull()?.coerceAtLeast(0) ?: product.Current_Stock,
+                            Minimum_Stock = minStockText.trim().toIntOrNull()?.coerceAtLeast(0) ?: product.Minimum_Stock,
+                            Image_URL = imageUrl.trim()
+                        )
+                    )
+                }
+            ) {
+                Text("Save Prices")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

@@ -66,6 +66,7 @@ export function LoginView({
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify(body),
       });
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -76,14 +77,14 @@ export function LoginView({
       const data = JSON.parse(rawText) as {
         ok?: boolean;
         error?: string;
-        token?: string;
+        csrfToken?: string;
         user?: { userId: string; username: string; fullName: string; role: 'OWNER' | 'MECHANIC' | 'CUSTOMER' };
       };
-      if (!res.ok || !data.ok || !data.token || !data.user) {
+      if (!res.ok || !data.ok || !data.user) {
         throw new Error(data.error || 'Authentication failed');
       }
       onAuthenticated({
-        token: data.token,
+        csrfToken: data.csrfToken,
         userId: data.user.userId,
         username: data.user.username,
         fullName: data.user.fullName,

@@ -54,14 +54,18 @@ fun OwnerDashboardScreen(
         scope.launch {
             loading = true
             try {
-                val dash = ApiClient.getOwnerDashboard()
-                summary = dash.first
-                lowStock = dash.second
                 products = ApiClient.getOwnerProducts()
-                purchases = ApiClient.getPurchases()
-                sales = ApiClient.getSales()
-                movements = ApiClient.getStockMovements()
-                users = ApiClient.getUsers()
+                try {
+                    val dash = ApiClient.getOwnerDashboard()
+                    summary = dash.first
+                    lowStock = dash.second
+                } catch (_: Exception) {
+                    // Keep products loaded even if summary call fails
+                }
+                purchases = runCatching { ApiClient.getPurchases() }.getOrElse { purchases }
+                sales = runCatching { ApiClient.getSales() }.getOrElse { sales }
+                movements = runCatching { ApiClient.getStockMovements() }.getOrElse { movements }
+                users = runCatching { ApiClient.getUsers() }.getOrElse { users }
             } catch (e: Exception) {
                 message = e.message ?: "Error loading data"
             } finally {
@@ -125,8 +129,15 @@ fun OwnerDashboardScreen(
                     onSave = { prod ->
                         scope.launch {
                             try {
-                                ApiClient.saveProduct(prod)
-                                message = "Saved ${prod.Product_Name}"
+                                val saved = ApiClient.saveProduct(prod)
+                                products = products.map { existing ->
+                                    if (existing.Product_ID.isNotBlank() && existing.Product_ID == saved.Product_ID) {
+                                        saved
+                                    } else {
+                                        existing
+                                    }
+                                }
+                                message = "Saved ${saved.Product_Name}"
                                 refreshAll()
                             } catch (e: Exception) {
                                 message = e.message
@@ -209,7 +220,7 @@ private fun OverviewTab(summary: DashboardSummary, lowStock: List<OwnerProduct>)
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Today Sales", "₹${String.format("%.0f", summary.dailySales)}", Modifier.weight(1f))
+                StatCard("Today Sales", "₹${String.format(Locale.US, "%.0f", summary.dailySales)}", Modifier.weight(1f))
                 StatCard("Low Stock", "${summary.lowStockCount}", Modifier.weight(1f))
             }
         }
@@ -395,7 +406,10 @@ private fun ProductsTab(
             }
         }
         itemsIndexed(filteredProducts, key = { index, p -> "${p.Product_ID.ifBlank { p.SKU }}_$index" }) { _, p ->
-            Card(modifier = Modifier.fillMaxWidth()) {
+            Card(
+                onClick = { editingProduct = p },
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -417,15 +431,15 @@ private fun ProductsTab(
                             "${p.SKU} · ${p.Category} · Stock: ${p.Current_Stock} (Min ${p.Minimum_Stock})",
                             style = MaterialTheme.typography.bodySmall
                         )
-                        Spacer(Modifier.height(2.dp))
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "Purchase ₹${formatInr(p.Purchase_Price)} · Mechanic ₹${formatInr(p.Mechanic_Price)}",
+                            "Purchase: ₹${formatInr(p.purchasePrice)} · Mechanic: ₹${formatInr(p.mechanicPrice)}",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            "Retail ₹${formatInr(p.Retail_Price)} · MRP ₹${formatInr(p.MRP)}",
+                            "Retail: ₹${formatInr(p.retailPrice)} · MRP: ₹${formatInr(p.mrp)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -666,7 +680,7 @@ private fun PurchasesTab(
                 }
             }
         }
-        items(purchases, key = { it.Purchase_ID }) { pur ->
+        itemsIndexed(purchases, key = { index, pur -> "${pur.Purchase_ID}_$index" }) { _, pur ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
@@ -720,7 +734,7 @@ private fun SalesTab(
                 }
             }
         }
-        items(sales, key = { it.Sale_ID }) { sale ->
+        itemsIndexed(sales, key = { index, sale -> "${sale.Sale_ID}_$index" }) { _, sale ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
@@ -745,18 +759,18 @@ private fun ReportsTab(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Sales Summary", fontWeight = FontWeight.Bold)
-                    Text("Daily Sales: ₹${String.format("%.2f", summary.dailySales)}")
-                    Text("Monthly Sales: ₹${String.format("%.2f", summary.monthlySales)}")
-                    Text("Yearly Sales: ₹${String.format("%.2f", summary.yearlySales)}")
+                    Text("Daily Sales: ₹${String.format(Locale.US, "%.2f", summary.dailySales)}")
+                    Text("Monthly Sales: ₹${String.format(Locale.US, "%.2f", summary.monthlySales)}")
+                    Text("Yearly Sales: ₹${String.format(Locale.US, "%.2f", summary.yearlySales)}")
                     Spacer(Modifier.height(6.dp))
-                    Text("Stock Valuation (Purchase Cost): ₹${String.format("%.2f", summary.stockCostValue)}")
-                    Text("Stock Valuation (Retail): ₹${String.format("%.2f", summary.stockRetailValue)}")
+                    Text("Stock Valuation (Purchase Cost): ₹${String.format(Locale.US, "%.2f", summary.stockCostValue)}")
+                    Text("Stock Valuation (Retail): ₹${String.format(Locale.US, "%.2f", summary.stockRetailValue)}")
                     Text("Low Stock Items: ${lowStock.size}")
                 }
             }
         }
         item { Text("Recent Stock Movements", fontWeight = FontWeight.Bold) }
-        items(movements.take(25), key = { it.Movement_ID }) { m ->
+        itemsIndexed(movements.take(25), key = { index, m -> "${m.Movement_ID}_$index" }) { _, m ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(Modifier.weight(1f)) {
@@ -804,7 +818,7 @@ private fun UsersTab(
                 }
             }
         }
-        items(users, key = { it.User_ID }) { u ->
+        itemsIndexed(users, key = { index, u -> "${u.User_ID}_$index" }) { _, u ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {

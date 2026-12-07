@@ -9,9 +9,18 @@
  * - Plain GET /exec (without page=api) returns an HTML status page.
  * - All write operations (add/update products, Current_Stock updates, image upload,
  *   purchases, sales, category batch, mechanic price batch) execute via authenticated POST with HMAC session tokens.
+ * - Optimized for sub-second reads and batch writes (single getValues()/setValues(),
+ *   execution-scoped memoization, chunked ScriptCache for PRODUCTS, non-locking reads,
+ *   optional pagination, and execution-time monitoring).
  */
 
 var API_VERSION = '4.0';
+var SAFE_EXECUTION_BUDGET_MS = 35000;
+var PRODUCTS_CACHE_TTL_SEC = 120;
+var PRODUCTS_CACHE_MAX_CHUNK_BYTES = 80000;
+var PRODUCTS_CACHE_VERSION_KEY = 'KMS_PROD_CACHE_VER_V1';
+var PRODUCTS_CACHE_META_PREFIX = 'KMS_PROD_META_V1_';
+var PRODUCTS_CACHE_CHUNK_PREFIX = 'KMS_PROD_CHUNK_V1_';
 
 var SHEETS = {
   PRODUCTS: 'PRODUCTS',
@@ -59,6 +68,27 @@ var HEADERS = {
   SETTINGS: ['Key', 'Value']
 };
 
+var READ_ONLY_POST_ACTIONS = {
+  health: true,
+  ping: true,
+  testConnection: true,
+  authStatus: true,
+  login: true,
+  products: true,
+  search: true,
+  getCustomerProducts: true,
+  getMechanicProducts: true,
+  getOwnerDashboard: true,
+  getOwnerProducts: true,
+  getPurchases: true,
+  getSales: true,
+  getStockMovements: true,
+  getUsers: true,
+  getSettings: true,
+  getCustomerLedger: true,
+  getMechanicLedger: true
+};
+
 var CANONICAL_PRODUCT_HEADER_ALIASES = {
   productid: 'Product_ID',
   itemid: 'Product_ID',
@@ -74,15 +104,23 @@ var CANONICAL_PRODUCT_HEADER_ALIASES = {
   mrp: 'MRP',
   maxretailprice: 'MRP',
   maximumretailprice: 'MRP',
+  mrpinr: 'MRP',
+  mrprs: 'MRP',
   retailprice: 'Retail_Price',
+  retailpriceinr: 'Retail_Price',
+  retailpricers: 'Retail_Price',
   sellingprice: 'Retail_Price',
   saleprice: 'Retail_Price',
   mechanicprice: 'Mechanic_Price',
+  mechanicpriceinr: 'Mechanic_Price',
+  mechanicpricers: 'Mechanic_Price',
   mechprice: 'Mechanic_Price',
   mechanicrate: 'Mechanic_Price',
   workshopprice: 'Mechanic_Price',
   traderate: 'Mechanic_Price',
   purchaseprice: 'Purchase_Price',
+  purchasepriceinr: 'Purchase_Price',
+  purchasepricers: 'Purchase_Price',
   costprice: 'Purchase_Price',
   buyprice: 'Purchase_Price',
   buyingprice: 'Purchase_Price',
@@ -103,6 +141,295 @@ var CANONICAL_PRODUCT_HEADER_ALIASES = {
   stockavailability: 'Stock_Availability',
   lowstock: 'Low_Stock'
 };
+
+/* -------------------- EXECUTION CONTEXT, CACHE & MONITORING -------------------- */
+
+var __KMS_EXEC_CTX__ = null;
+
+function resetExecutionContext_(operationName, startedAtMs) {
+  __KMS_EXEC_CTX__ = {
+    operationName: String(operationName || 'request'),
+    startedAt: startedAtMs || Date.now(),
+    softLimitMs: SAFE_EXECUTION_BUDGET_MS,
+    spreadsheet: null,
+    sheets: {},
+    headers: {},
+    grids: {},
+    objects: {},
+    cacheHit: false,
+    sheetReads: 0,
+    sheetWrites: 0
+  };
+  return __KMS_EXEC_CTX__;
+}
+
+function getExecutionContext_(operationName) {
+  if (!__KMS_EXEC_CTX__) {
+    return resetExecutionContext_(operationName || 'direct', Date.now());
+  }
+  return __KMS_EXEC_CTX__;
+}
+
+function createExecMonitor_(operationName, softLimitMs) {
+  var ctx = getExecutionContext_(operationName);
+  var startMs = ctx.startedAt || Date.now();
+  var limitMs = softLimitMs || ctx.softLimitMs || SAFE_EXECUTION_BUDGET_MS;
+  return {
+    operationName: operationName || ctx.operationName || 'operation',
+    startedAt: startMs,
+    softLimitMs: limitMs,
+    elapsedMs: function () {
+      return Math.max(0, Date.now() - startMs);
+    },
+    remainingMs: function () {
+      return Math.max(0, limitMs - (Date.now() - startMs));
+    },
+    assertBudget: function (phase) {
+      var elapsed = Date.now() - startMs;
+      if (elapsed > limitMs) {
+        throw new Error(
+          'Execution time budget exceeded (' + elapsed + 'ms / ' + limitMs + 'ms) during ' +
+          (phase || operationName || 'operation') +
+          '. Retry with a smaller batch or pass page/limit pagination parameters.'
+        );
+      }
+      return elapsed;
+    },
+    meta: function () {
+      return {
+        executionMs: Math.max(0, Date.now() - startMs),
+        cacheHit: Boolean(ctx.cacheHit)
+      };
+    }
+  };
+}
+
+function attachTimingMeta_(payload, monitor, extra) {
+  if (!payload || typeof payload !== 'object') return payload;
+  var ctx = getExecutionContext_();
+  var elapsed = monitor ? monitor.elapsedMs() : Math.max(0, Date.now() - ctx.startedAt);
+  payload.executionMs = elapsed;
+  if (extra && typeof extra === 'object') {
+    var keys = Object.keys(extra);
+    for (var i = 0; i < keys.length; i++) {
+      payload[keys[i]] = extra[keys[i]];
+    }
+  }
+  if (elapsed > 10000 && typeof console !== 'undefined' && console.warn) {
+    console.warn('[KMS_GAS_SLOW]', ctx.operationName, elapsed + 'ms', 'reads=' + ctx.sheetReads, 'writes=' + ctx.sheetWrites);
+  }
+  return payload;
+}
+
+function getSpreadsheet_() {
+  var ctx = getExecutionContext_();
+  if (ctx.spreadsheet) {
+    return ctx.spreadsheet;
+  }
+  var ss = null;
+  try {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+  } catch (_) {
+    ss = null;
+  }
+  if (!ss && typeof PropertiesService !== 'undefined') {
+    try {
+      var propId = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+      if (propId && typeof SpreadsheetApp.openById === 'function') {
+        ss = SpreadsheetApp.openById(String(propId).trim());
+      }
+    } catch (_) {}
+  }
+  if (!ss) {
+    throw new Error('Active Google Spreadsheet is unavailable.');
+  }
+  ctx.spreadsheet = ss;
+  return ss;
+}
+
+function getScriptCacheSafe_() {
+  if (typeof CacheService === 'undefined' || !CacheService || typeof CacheService.getScriptCache !== 'function') {
+    return null;
+  }
+  try {
+    return CacheService.getScriptCache();
+  } catch (_) {
+    return null;
+  }
+}
+
+function getProductsCacheVersion_(cache) {
+  if (!cache) return '1';
+  try {
+    var v = cache.get(PRODUCTS_CACHE_VERSION_KEY);
+    return v ? String(v) : '1';
+  } catch (_) {
+    return '1';
+  }
+}
+
+function readProductsGridFromScriptCache_() {
+  var cache = getScriptCacheSafe_();
+  if (!cache) return null;
+  try {
+    var ver = getProductsCacheVersion_(cache);
+    var metaRaw = cache.get(PRODUCTS_CACHE_META_PREFIX + ver);
+    if (!metaRaw) return null;
+    var meta = JSON.parse(metaRaw);
+    if (!meta || !meta.chunks || meta.chunks <= 0) return null;
+
+    var chunkKeys = [];
+    for (var i = 0; i < meta.chunks; i++) {
+      chunkKeys.push(PRODUCTS_CACHE_CHUNK_PREFIX + ver + '_' + i);
+    }
+    var chunkMap = typeof cache.getAll === 'function' ? cache.getAll(chunkKeys) : null;
+    var parts = [];
+    for (var c = 0; c < chunkKeys.length; c++) {
+      var part = chunkMap ? chunkMap[chunkKeys[c]] : cache.get(chunkKeys[c]);
+      if (typeof part !== 'string') {
+        return null;
+      }
+      parts.push(part);
+    }
+    var values = JSON.parse(parts.join(''));
+    if (!Array.isArray(values) || values.length === 0) return null;
+    return values;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeProductsGridToScriptCache_(values) {
+  var cache = getScriptCacheSafe_();
+  if (!cache || !Array.isArray(values) || values.length === 0) return;
+  try {
+    var serialized = JSON.stringify(values);
+    if (!serialized) return;
+    var ver = String(Date.now());
+    var chunks = [];
+    for (var pos = 0; pos < serialized.length; pos += PRODUCTS_CACHE_MAX_CHUNK_BYTES) {
+      chunks.push(serialized.slice(pos, pos + PRODUCTS_CACHE_MAX_CHUNK_BYTES));
+    }
+    if (chunks.length > 25) return; // Guard total cache space
+
+    var toPut = {};
+    for (var i = 0; i < chunks.length; i++) {
+      toPut[PRODUCTS_CACHE_CHUNK_PREFIX + ver + '_' + i] = chunks[i];
+    }
+    toPut[PRODUCTS_CACHE_META_PREFIX + ver] = JSON.stringify({
+      chunks: chunks.length,
+      rows: values.length,
+      cachedAt: Date.now()
+    });
+    toPut[PRODUCTS_CACHE_VERSION_KEY] = ver;
+
+    if (typeof cache.putAll === 'function') {
+      cache.putAll(toPut, PRODUCTS_CACHE_TTL_SEC);
+    } else {
+      var keys = Object.keys(toPut);
+      for (var k = 0; k < keys.length; k++) {
+        cache.put(keys[k], toPut[keys[k]], PRODUCTS_CACHE_TTL_SEC);
+      }
+    }
+  } catch (_) {
+    // Non-fatal: Sheet read remains authoritative
+  }
+}
+
+function invalidateProductsScriptCache_() {
+  var cache = getScriptCacheSafe_();
+  if (!cache) return;
+  try {
+    var prevVer = getProductsCacheVersion_(cache);
+    if (prevVer) {
+      cache.remove(PRODUCTS_CACHE_META_PREFIX + prevVer);
+    }
+    // Bump version so any concurrent reader ignores stale chunks immediately
+    cache.put(PRODUCTS_CACHE_VERSION_KEY, String(Date.now() + Math.floor(Math.random() * 1000)), PRODUCTS_CACHE_TTL_SEC);
+  } catch (_) {}
+}
+
+function invalidateSheetCache_(sheetName) {
+  var ctx = __KMS_EXEC_CTX__;
+  if (ctx) {
+    if (sheetName) {
+      delete ctx.headers[sheetName];
+      delete ctx.grids[sheetName];
+      delete ctx.objects[sheetName];
+    } else {
+      ctx.headers = {};
+      ctx.grids = {};
+      ctx.objects = {};
+    }
+  }
+  if (!sheetName || sheetName === SHEETS.PRODUCTS) {
+    invalidateProductsScriptCache_();
+  }
+}
+
+/* -------------------- PAGINATION & HEADER UTILITIES -------------------- */
+
+function shouldPaginateRequest_(req) {
+  if (!req || typeof req !== 'object') return false;
+  return (
+    req.page !== undefined ||
+    req.pageNumber !== undefined ||
+    req.limit !== undefined ||
+    req.pageSize !== undefined ||
+    req.offset !== undefined
+  ) && String(req.page || '').toLowerCase() !== 'api';
+}
+
+function parsePaginationInput_(req) {
+  if (!req || typeof req !== 'object') return null;
+  var hasPageNum = req.pageNumber !== undefined || (req.page !== undefined && String(req.page).toLowerCase() !== 'api');
+  var hasLimit = req.limit !== undefined || req.pageSize !== undefined;
+  var hasOffset = req.offset !== undefined;
+  if (!hasPageNum && !hasLimit && !hasOffset) return null;
+
+  var rawLimit = Number(req.limit !== undefined ? req.limit : (req.pageSize !== undefined ? req.pageSize : 100));
+  var limit = isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 100;
+
+  var rawOffset = req.offset !== undefined ? Number(req.offset) : NaN;
+  var rawPage = req.pageNumber !== undefined ? Number(req.pageNumber) : (String(req.page || '').toLowerCase() !== 'api' ? Number(req.page) : NaN);
+
+  var offset;
+  var page;
+  if (isFinite(rawOffset) && rawOffset >= 0) {
+    offset = Math.floor(rawOffset);
+    page = Math.floor(offset / limit) + 1;
+  } else {
+    page = isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    offset = (page - 1) * limit;
+  }
+  return { page: page, limit: limit, offset: offset };
+}
+
+function paginateItems_(items, req) {
+  var pag = parsePaginationInput_(req);
+  if (!pag) {
+    return {
+      items: items,
+      total: items.length,
+      pagination: null
+    };
+  }
+  var total = items.length;
+  var sliced = items.slice(pag.offset, pag.offset + pag.limit);
+  return {
+    items: sliced,
+    total: total,
+    pagination: {
+      page: pag.page,
+      limit: pag.limit,
+      offset: pag.offset,
+      total: total,
+      returned: sliced.length,
+      totalPages: Math.max(1, Math.ceil(total / pag.limit)),
+      hasMore: pag.offset + sliced.length < total
+    }
+  };
+}
 
 function normalizeHeaderKey_(headerName) {
   return String(headerName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -234,18 +561,37 @@ function formatOwnerProductRecord_(p) {
 }
 
 function getSheetHeaders(sheet, sheetName) {
+  var ctx = getExecutionContext_();
+  if (sheetName && ctx.headers[sheetName]) {
+    return ctx.headers[sheetName].slice();
+  }
+  if (sheetName && ctx.grids[sheetName] && ctx.grids[sheetName][0]) {
+    var cachedHeaders = ctx.grids[sheetName][0].map(function (h) { return String(h || '').trim(); });
+    ctx.headers[sheetName] = cachedHeaders;
+    return cachedHeaders.slice();
+  }
   var lastCol = sheet.getLastColumn();
   if (lastCol <= 0) return HEADERS[sheetName].slice();
   var row = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
-  return row.map(function (h) { return String(h || '').trim(); });
+  var mapped = row.map(function (h) { return String(h || '').trim(); });
+  if (sheetName) {
+    ctx.headers[sheetName] = mapped;
+  }
+  return mapped.slice();
 }
 
 function ensureSheet(name) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = ss.getSheetByName(name);
+  var ctx = getExecutionContext_();
+  if (ctx.sheets[name] && ctx.headers[name]) {
+    return ctx.sheets[name];
+  }
+  var ss = getSpreadsheet_();
+  var sheet = ctx.sheets[name] || ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
   }
+  ctx.sheets[name] = sheet;
+
   var required = HEADERS[name];
   if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
     sheet.getRange(1, 1, 1, required.length).setValues([required]);
@@ -254,6 +600,7 @@ function ensureSheet(name) {
       .setFontColor('#FFFFFF')
       .setFontWeight('bold');
     sheet.setFrozenRows(1);
+    ctx.headers[name] = required.slice();
     return sheet;
   }
 
@@ -272,6 +619,11 @@ function ensureSheet(name) {
       .setBackground('#14532D')
       .setFontColor('#FFFFFF')
       .setFontWeight('bold');
+    ctx.headers[name] = existingHeaders.concat(missing);
+    delete ctx.grids[name];
+    delete ctx.objects[name];
+  } else {
+    ctx.headers[name] = existingHeaders;
   }
   return sheet;
 }
@@ -281,7 +633,8 @@ function ensureSheet(name) {
  * and authorize Google Sheets + Google Drive permissions.
  */
 function setupSheets() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  resetExecutionContext_('setupSheets', Date.now());
+  var ss = getSpreadsheet_();
   Object.keys(HEADERS).forEach(function (name) {
     ensureSheet(name);
   });
@@ -300,6 +653,7 @@ function setupSheets() {
       ['LOW_STOCK_ALERT', 'TRUE']
     ]);
   }
+  invalidateSheetCache_(null);
 }
 
 /* -------------------- HTTP ENTRYPOINTS -------------------- */
@@ -321,37 +675,39 @@ function doGet(e) {
       .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
   };
 
+  var params = (e && e.parameter) || {};
+  var page = String(params.page || '').trim().toLowerCase();
+  var action = String(params.action || '').trim();
+  var monitor = resetExecutionContext_('GET:' + (action || page || 'index'), Date.now());
+
   try {
-    var params = (e && e.parameter) || {};
-    var page = String(params.page || '').trim().toLowerCase();
-    var action = String(params.action || '').trim();
-    var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '3.3';
+    var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '4.0';
 
     // 1. Preserve API routing (?page=api&action=health and ?action=health, products, search, authStatus)
     if (action === 'health' || (page === 'api' && action === 'health')) {
-      return sendJson({
+      return sendJson(attachTimingMeta_({
         ok: true,
         success: true,
         message: 'KMS AUTO TRADERS API connected',
         version: apiVersion
-      });
+      }));
     }
     if (action === 'products' || (page === 'api' && action === 'products')) {
       var getToken = String(params.token || '').trim();
       if (getToken) {
         var authPayload = verifyToken(getToken, ['OWNER', 'MECHANIC']);
         if (String(authPayload.role).toUpperCase() === 'OWNER') {
-          return sendJson(handleOwnerProducts(getToken));
+          return sendJson(handleOwnerProducts(getToken, params));
         }
         return sendJson(handleMechanicProducts(getToken, params));
       }
       if (typeof handleApiProducts === 'function') {
-        return sendJson(handleApiProducts(''));
+        return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
       }
-      return sendJson({ ok: false, success: false, error: 'Products API handler not found.' });
+      return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Products API handler not found.' }));
     }
     if (action === 'getOwnerProducts') {
-      return sendJson(handleOwnerProducts(String(params.token || '').trim()));
+      return sendJson(handleOwnerProducts(String(params.token || '').trim(), params));
     }
     if (action === 'getMechanicProducts') {
       return sendJson(handleMechanicProducts(String(params.token || '').trim(), params));
@@ -361,22 +717,22 @@ function doGet(e) {
     }
     if (action === 'search' || (page === 'api' && action === 'search')) {
       if (typeof handleApiProducts === 'function') {
-        return sendJson(handleApiProducts(String(params.q || params.query || '')));
+        return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
       }
-      return sendJson({ ok: false, success: false, error: 'Search API handler not found.' });
+      return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Search API handler not found.' }));
     }
     if (action === 'authStatus' || (page === 'api' && action === 'authStatus')) {
       if (typeof handleAuthStatus === 'function') {
         return sendJson(handleAuthStatus());
       }
-      return sendJson({ ok: false, success: false, error: 'Auth status handler not found.' });
+      return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Auth status handler not found.' }));
     }
     if (page === 'api') {
-      return sendJson({
+      return sendJson(attachTimingMeta_({
         ok: false,
         success: false,
         error: 'Invalid API action: ' + action
-      });
+      }));
     }
 
     // 2. Page routing (?page=mechanic, ?page=mechanic-import, and /exec -> Index.html)
@@ -407,49 +763,63 @@ function doGet(e) {
       );
     }
   } catch (err) {
-    return sendJson({
+    return sendJson(attachTimingMeta_({
       ok: false,
       success: false,
       error: err && err.message ? err.message : String(err)
-    });
+    }));
   }
 }
 
 function doPost(e) {
-  var lock = LockService.getScriptLock();
+  var startedAt = Date.now();
+  var lock = null;
+  var lockAcquired = false;
+
   try {
-    lock.waitLock(15000);
     var rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     var body;
     try {
       body = JSON.parse(rawBody);
     } catch (parseErr) {
-      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' });
+      resetExecutionContext_('POST:invalid_json', startedAt);
+      return jsonResponse(attachTimingMeta_({ ok: false, error: 'Invalid JSON request body.' }));
     }
 
     var params = (e && e.parameter) || {};
-    var page = String(body.page || params.page || '').trim().toLowerCase();
-    var action = String(body.action || params.action || '').trim();
-    var token = String(body.token || params.token || '').trim();
+    var page = String((body && body.page) || params.page || '').trim().toLowerCase();
+    var action = String((body && body.action) || params.action || '').trim();
+    var token = String((body && body.token) || params.token || '').trim();
+
+    resetExecutionContext_('POST:' + (action || page || 'unknown'), startedAt);
 
     if (page === 'api' && action === 'health') {
-      return jsonResponse({
+      return jsonResponse(attachTimingMeta_({
         ok: true,
         message: 'KMS AUTO TRADERS API connected',
         version: API_VERSION
-      });
+      }));
+    }
+
+    // Read-only actions bypass ScriptLock so concurrent Android/Web reads never wait up to 15s
+    if (!READ_ONLY_POST_ACTIONS[action]) {
+      if (typeof LockService !== 'undefined' && LockService && typeof LockService.getScriptLock === 'function') {
+        lock = LockService.getScriptLock();
+        lock.waitLock(15000);
+        lockAcquired = true;
+      }
     }
 
     switch (action) {
       case 'health':
       case 'ping':
       case 'testConnection':
-        return jsonResponse({
+        return jsonResponse(attachTimingMeta_({
           ok: true,
           message: 'KMS AUTO TRADERS API connected',
           version: API_VERSION,
           ownerConfigured: handleAuthStatus().ownerConfigured
-        });
+        }));
       case 'authStatus':
         return jsonResponse(handleAuthStatus());
       case 'claimOwner':
@@ -457,9 +827,16 @@ function doPost(e) {
       case 'login':
         return jsonResponse(handleLogin(body));
       case 'products':
-        return jsonResponse(handleApiProducts(''));
+        if (token) {
+          var postAuthPayload = verifyToken(token, ['OWNER', 'MECHANIC']);
+          if (String(postAuthPayload.role).toUpperCase() === 'OWNER') {
+            return jsonResponse(handleOwnerProducts(token, body));
+          }
+          return jsonResponse(handleMechanicProducts(token, body));
+        }
+        return jsonResponse(handleApiProducts('', body));
       case 'search':
-        return jsonResponse(handleApiProducts(String(body.q || body.query || params.q || '')));
+        return jsonResponse(handleApiProducts(String((body && (body.q || body.query)) || params.q || ''), body));
       case 'getCustomerProducts':
         return jsonResponse(handleCustomerProducts(body));
       case 'getMechanicProducts':
@@ -467,8 +844,9 @@ function doPost(e) {
       case 'getOwnerDashboard':
         return jsonResponse(handleOwnerDashboard(token));
       case 'getOwnerProducts':
-        return jsonResponse(handleOwnerProducts(token));
+        return jsonResponse(handleOwnerProducts(token, body));
       case 'saveProduct':
+      case 'updateProduct':
         return jsonResponse(handleSaveProduct(token, body));
       case 'updateStock':
         return jsonResponse(handleUpdateStock(token, body));
@@ -507,12 +885,14 @@ function doPost(e) {
       case 'saveSettings':
         return jsonResponse(handleSaveSettings(token, body));
       default:
-        return jsonResponse({ ok: false, error: 'Invalid API action: ' + action });
+        return jsonResponse(attachTimingMeta_({ ok: false, error: 'Invalid API action: ' + action }));
     }
   } catch (err) {
-    return jsonResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+    return jsonResponse(attachTimingMeta_({ ok: false, error: err && err.message ? err.message : String(err) }));
   } finally {
-    try { lock.releaseLock(); } catch (_) {}
+    if (lock && lockAcquired) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
   }
 }
 
@@ -575,29 +955,31 @@ function verifyToken(token, allowedRoles) {
 }
 
 function handleAuthStatus() {
+  var mon = createExecMonitor_('authStatus');
   ensureSheet(SHEETS.USERS);
   var users = readSheetObjects(SHEETS.USERS);
   var ownerExists = users.some(function (u) {
     return String(u.Role).toUpperCase() === 'OWNER' && String(u.Active).toUpperCase() !== 'FALSE';
   });
-  return { ok: true, ownerConfigured: ownerExists };
+  return attachTimingMeta_({ ok: true, ownerConfigured: ownerExists }, mon);
 }
 
 function handleClaimOwner(body) {
+  var mon = createExecMonitor_('claimOwner');
   ensureSheet(SHEETS.USERS);
   var users = readSheetObjects(SHEETS.USERS);
   var ownerExists = users.some(function (u) {
     return String(u.Role).toUpperCase() === 'OWNER' && String(u.Active).toUpperCase() !== 'FALSE';
   });
   if (ownerExists) {
-    return { ok: false, error: 'Owner account already exists. Please sign in.' };
+    return attachTimingMeta_({ ok: false, error: 'Owner account already exists. Please sign in.' }, mon);
   }
   var username = String(body.username || '').trim().toLowerCase();
   var fullName = String(body.fullName || 'Owner').trim();
   var phone = String(body.phone || '').trim();
   var password = String(body.password || '');
   if (!username || password.length < 4) {
-    return { ok: false, error: 'Username and password (min 4 chars) are required.' };
+    return attachTimingMeta_({ ok: false, error: 'Username and password (min 4 chars) are required.' }, mon);
   }
   var salt = Utilities.getUuid();
   var hash = hashPassword(password, salt);
@@ -615,20 +997,21 @@ function handleClaimOwner(body) {
   };
   appendRowObject(SHEETS.USERS, newUser);
   var token = signToken(newUser);
-  return {
+  return attachTimingMeta_({
     ok: true,
     token: token,
     user: { userId: userId, username: username, fullName: fullName, role: 'OWNER' }
-  };
+  }, mon);
 }
 
 function handleLogin(body) {
+  var mon = createExecMonitor_('login');
   ensureSheet(SHEETS.USERS);
   var username = String(body.username || '').trim().toLowerCase();
   var password = String(body.password || '');
   var expectedRole = String(body.expectedRole || '').trim().toUpperCase();
   if (!username || !password) {
-    return { ok: false, error: 'Username and password are required.' };
+    return attachTimingMeta_({ ok: false, error: 'Username and password are required.' }, mon);
   }
   var users = readSheetObjects(SHEETS.USERS);
   var found = null;
@@ -639,18 +1022,18 @@ function handleLogin(body) {
     }
   }
   if (!found || String(found.Active).toUpperCase() === 'FALSE') {
-    return { ok: false, error: 'Invalid credentials or inactive account.' };
+    return attachTimingMeta_({ ok: false, error: 'Invalid credentials or inactive account.' }, mon);
   }
   var computed = hashPassword(password, String(found.Salt));
   if (computed !== String(found.Password_Hash)) {
-    return { ok: false, error: 'Invalid username or password.' };
+    return attachTimingMeta_({ ok: false, error: 'Invalid username or password.' }, mon);
   }
   var role = String(found.Role).toUpperCase();
   if (expectedRole && role !== expectedRole) {
-    return { ok: false, error: 'Please use the ' + role + ' login portal.' };
+    return attachTimingMeta_({ ok: false, error: 'Please use the ' + role + ' login portal.' }, mon);
   }
   var token = signToken(found);
-  return {
+  return attachTimingMeta_({
     ok: true,
     token: token,
     user: {
@@ -659,7 +1042,7 @@ function handleLogin(body) {
       fullName: found.Full_Name,
       role: role
     }
-  };
+  }, mon);
 }
 
 /* -------------------- ROLE-FILTERED & v3.x READ ENDPOINTS -------------------- */
@@ -673,13 +1056,24 @@ function computeAvailabilityStatus(currentStock, minStock, status) {
   return 'In Stock';
 }
 
+function shouldBypassProductCache_(req) {
+  if (!req || typeof req !== 'object') return false;
+  return req.noCache === true || req.noCache === 'true' ||
+    req.refresh === true || req.refresh === 'true' ||
+    req.bypassCache === true || req.bypassCache === 'true';
+}
+
 /**
  * Public Read API for ?page=api&action=products and ?page=api&action=search&q=...
  * Strictly excludes Mechanic_Price and Purchase_Price.
+ * Supports optional page/limit/offset pagination while preserving full output when omitted.
  */
-function handleApiProducts(searchQuery) {
+function handleApiProducts(searchQuery, req) {
+  var mon = createExecMonitor_('handleApiProducts');
   var q = String(searchQuery || '').trim().toLowerCase();
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
+  var rows = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(req) });
+  mon.assertBudget('reading products');
+
   var out = [];
   for (var i = 0; i < rows.length; i++) {
     var p = rows[i];
@@ -728,17 +1122,27 @@ function handleApiProducts(searchQuery) {
       imageUrl: imageUrl
     });
   }
-  return { ok: true, total: out.length, products: out };
+
+  var paged = paginateItems_(out, req);
+  var resp = { ok: true, total: paged.total, products: paged.items };
+  if (paged.pagination) {
+    resp.pagination = paged.pagination;
+  }
+  return attachTimingMeta_(resp, mon);
 }
 
 /**
  * CUSTOMER ENDPOINT:
  * Strictly excludes Mechanic_Price and Purchase_Price!
+ * Supports optional page/limit/offset pagination while preserving full output when omitted.
  */
 function handleCustomerProducts(body) {
-  var q = String((body && body.query) || '').trim().toLowerCase();
+  var mon = createExecMonitor_('handleCustomerProducts');
+  var q = String((body && (body.query || body.q)) || '').trim().toLowerCase();
   var category = String((body && body.category) || '').trim().toLowerCase();
-  var products = readSheetObjects(SHEETS.PRODUCTS);
+  var products = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(body) });
+  mon.assertBudget('reading customer products');
+
   var out = [];
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
@@ -767,19 +1171,29 @@ function handleCustomerProducts(body) {
       imageUrl: sanitizeImageUrl(p.Image_URL)
     });
   }
-  return { ok: true, products: out };
+
+  var paged = paginateItems_(out, body);
+  var resp = { ok: true, total: paged.total, products: paged.items };
+  if (paged.pagination) {
+    resp.pagination = paged.pagination;
+  }
+  return attachTimingMeta_(resp, mon);
 }
 
 /**
  * MECHANIC ENDPOINT:
  * Requires MECHANIC or OWNER token.
  * Strictly returns Mechanic_Price (with MRP & Retail_Price) and NEVER exposes Purchase_Price!
+ * Supports optional page/limit/offset pagination while preserving full output when omitted.
  */
 function handleMechanicProducts(token, body) {
+  var mon = createExecMonitor_('handleMechanicProducts');
   verifyToken(token, ['MECHANIC', 'OWNER']);
-  var q = String((body && body.query) || '').trim().toLowerCase();
+  var q = String((body && (body.query || body.q)) || '').trim().toLowerCase();
   var category = String((body && body.category) || '').trim().toLowerCase();
-  var products = readSheetObjects(SHEETS.PRODUCTS);
+  var products = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(body) });
+  mon.assertBudget('reading mechanic products');
+
   var out = [];
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
@@ -812,18 +1226,50 @@ function handleMechanicProducts(token, body) {
       imageUrl: sanitizeImageUrl(p.Image_URL)
     });
   }
-  return { ok: true, products: out };
+
+  var paged = paginateItems_(out, body);
+  var resp = { ok: true, total: paged.total, products: paged.items };
+  if (paged.pagination) {
+    resp.pagination = paged.pagination;
+  }
+  return attachTimingMeta_(resp, mon);
 }
 
 /* -------------------- OWNER CRUD & AUTHENTICATED WRITES -------------------- */
 
-function handleOwnerProducts(token) {
+function handleOwnerProducts(token, req) {
+  var mon = createExecMonitor_('handleOwnerProducts');
   verifyToken(token, ['OWNER']);
-  var rawProducts = readSheetObjects(SHEETS.PRODUCTS);
-  var formatted = rawProducts.map(function (p) {
+  var rawProducts = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(req) });
+  mon.assertBudget('reading owner products');
+
+  var q = String((req && (req.query || req.q)) || '').trim().toLowerCase();
+  var category = String((req && req.category) || '').trim().toLowerCase();
+  var filtered = rawProducts;
+  if (q || (category && category !== 'all')) {
+    filtered = [];
+    for (var i = 0; i < rawProducts.length; i++) {
+      var rp = rawProducts[i];
+      var rPid = String(rp.Product_ID || '').trim();
+      var rName = String(rp.Product_Name || rPid).trim();
+      var rSku = String(rp.SKU || '').trim();
+      var rCat = String(rp.Category || '').trim();
+      if (category && category !== 'all' && rCat.toLowerCase() !== category) continue;
+      if (q && (rPid + ' ' + rName + ' ' + rSku + ' ' + rCat).toLowerCase().indexOf(q) === -1) continue;
+      filtered.push(rp);
+    }
+  }
+
+  var formatted = filtered.map(function (p) {
     return formatOwnerProductRecord_(p);
   });
-  return { ok: true, total: formatted.length, products: formatted };
+
+  var paged = paginateItems_(formatted, req);
+  var resp = { ok: true, total: paged.total, products: paged.items };
+  if (paged.pagination) {
+    resp.pagination = paged.pagination;
+  }
+  return attachTimingMeta_(resp, mon);
 }
 
 function buildRowFromHeaders(headers, existingRowVals, obj) {
@@ -851,18 +1297,21 @@ function buildRowFromHeaders(headers, existingRowVals, obj) {
 }
 
 function handleSaveProduct(token, body) {
+  var mon = createExecMonitor_('handleSaveProduct');
   var user = verifyToken(token, ['OWNER']);
   var p = (body && body.product) ? body.product : (body || {});
-  var name = String(pickProductField_(p, ['Product_Name', 'productName', 'product_name']) || '').trim();
+  var productId = String(pickProductField_(p, ['Product_ID', 'productId', 'product_id']) || '').trim();
+  var name = String(pickProductField_(p, ['Product_Name', 'productName', 'product_name']) || productId || '').trim();
   var sku = String(pickProductField_(p, ['SKU', 'sku']) || '').trim();
   if (!name || !sku) {
-    return { ok: false, error: 'Product Name and SKU are required.' };
+    return attachTimingMeta_({ ok: false, error: 'Product Name and SKU are required.' }, mon);
   }
 
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
-  var productId = String(pickProductField_(p, ['Product_ID', 'productId', 'product_id']) || '').trim();
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var rows = bundle.objects;
 
   var existingIdx = -1;
   if (productId) {
@@ -923,9 +1372,11 @@ function handleSaveProduct(token, body) {
       Image_URL: nextImage,
       Zoho_Item_ID: String(pickProductField_(p, ['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id']) || existingRow.Zoho_Item_ID || '').trim()
     };
-    var existingVals = sheet.getRange(rowNum, 1, 1, headers.length).getValues()[0];
+    var existingVals = grid[rowNum - 1] || [];
     var rowValues = buildRowFromHeaders(headers, existingVals, updated);
     sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowValues]);
+    getExecutionContext_().sheetWrites++;
+    invalidateSheetCache_(SHEETS.PRODUCTS);
 
     if (currentStock !== beforeStock) {
       appendRowObject(SHEETS.STOCK_MOVEMENTS, {
@@ -943,7 +1394,7 @@ function handleSaveProduct(token, body) {
         Performed_By: user.username
       });
     }
-    return { ok: true, action: 'updated', product: formatOwnerProductRecord_(updated) };
+    return attachTimingMeta_({ ok: true, action: 'updated', product: formatOwnerProductRecord_(updated) }, mon);
   }
 
   // Create new product
@@ -969,6 +1420,8 @@ function handleSaveProduct(token, body) {
   };
   var newRowValues = buildRowFromHeaders(headers, null, created);
   sheet.appendRow(newRowValues);
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(SHEETS.PRODUCTS);
 
   if (initialStock > 0) {
     appendRowObject(SHEETS.STOCK_MOVEMENTS, {
@@ -986,7 +1439,7 @@ function handleSaveProduct(token, body) {
       Performed_By: user.username
     });
   }
-  return { ok: true, action: 'created', product: formatOwnerProductRecord_(created) };
+  return attachTimingMeta_({ ok: true, action: 'created', product: formatOwnerProductRecord_(created) }, mon);
 }
 
 /**
@@ -994,28 +1447,32 @@ function handleSaveProduct(token, body) {
  * { action: "updateStock", token: "...", sku: "SKB0366", productId?: "...", currentStock: 10, notes?: "..." }
  */
 function handleUpdateStock(token, body) {
+  var mon = createExecMonitor_('handleUpdateStock');
   var user = verifyToken(token, ['OWNER']);
   var targetSku = String(body.sku || body.SKU || '').trim().toUpperCase();
   var targetPid = String(body.productId || body.Product_ID || '').trim();
   if (!targetSku && !targetPid) {
-    return { ok: false, error: 'SKU or Product_ID is required to update stock.' };
+    return attachTimingMeta_({ ok: false, error: 'SKU or Product_ID is required to update stock.' }, mon);
   }
   if (body.currentStock === undefined && body.Current_Stock === undefined) {
-    return { ok: false, error: 'currentStock is required.' };
+    return attachTimingMeta_({ ok: false, error: 'currentStock is required.' }, mon);
   }
   var nextStock = Number(body.currentStock !== undefined ? body.currentStock : body.Current_Stock);
   if (!isFinite(nextStock) || nextStock < 0) {
-    return { ok: false, error: 'Current_Stock must be a valid non-negative number.' };
+    return attachTimingMeta_({ ok: false, error: 'Current_Stock must be a valid non-negative number.' }, mon);
   }
 
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var rows = bundle.objects;
+
   var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
   if (stockCol <= 0) {
-    return { ok: false, error: 'Current_Stock column missing in PRODUCTS sheet.' };
+    return attachTimingMeta_({ ok: false, error: 'Current_Stock column missing in PRODUCTS sheet.' }, mon);
   }
 
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
   var found = null;
   for (var i = 0; i < rows.length; i++) {
     var rowSku = String(rows[i].SKU || '').trim().toUpperCase();
@@ -1026,22 +1483,30 @@ function handleUpdateStock(token, body) {
     }
   }
   if (!found) {
-    return { ok: false, error: 'Product not found in PRODUCTS sheet.' };
+    return attachTimingMeta_({ ok: false, error: 'Product not found in PRODUCTS sheet.' }, mon);
   }
 
   var rowNum = found._rowNumber;
   var beforeStock = Number(found.Current_Stock || 0) || 0;
   var minStock = Number(found.Minimum_Stock || 0) || 0;
 
-  sheet.getRange(rowNum, stockCol).setValue(nextStock);
+  var rowCopy = (grid[rowNum - 1] || []).slice();
+  while (rowCopy.length < headers.length) rowCopy.push('');
+  rowCopy[stockCol - 1] = nextStock;
+
   var availCol = findHeaderColNumber_(headers, 'Stock_Availability');
   if (availCol > 0) {
-    sheet.getRange(rowNum, availCol).setValue(nextStock > 0 ? 'Available' : 'Out of Stock');
+    rowCopy[availCol - 1] = nextStock > 0 ? 'Available' : 'Out of Stock';
   }
   var lowCol = findHeaderColNumber_(headers, 'Low_Stock');
   if (lowCol > 0) {
-    sheet.getRange(rowNum, lowCol).setValue(nextStock <= minStock);
+    rowCopy[lowCol - 1] = nextStock <= minStock;
   }
+
+  // Single batch row write instead of multiple cell setValue() calls
+  sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowCopy]);
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(SHEETS.PRODUCTS);
 
   appendRowObject(SHEETS.STOCK_MOVEMENTS, {
     Movement_ID: 'MOV-' + Date.now(),
@@ -1058,43 +1523,51 @@ function handleUpdateStock(token, body) {
     Performed_By: user.username
   });
 
-  return {
+  return attachTimingMeta_({
     ok: true,
     sku: String(found.SKU || ''),
     productId: String(found.Product_ID || ''),
     stockBefore: beforeStock,
     currentStock: nextStock
-  };
+  }, mon);
 }
 
 function handleDeleteProduct(token, body) {
+  var mon = createExecMonitor_('handleDeleteProduct');
   verifyToken(token, ['OWNER']);
   var productId = String(body.productId || '').trim();
   var sku = String(body.sku || body.SKU || '').trim().toUpperCase();
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var rows = bundle.objects;
   for (var i = 0; i < rows.length; i++) {
     var rowPid = String(rows[i].Product_ID || '').trim();
     var rowSku = String(rows[i].SKU || '').trim().toUpperCase();
     if ((productId && rowPid === productId) || (sku && rowSku === sku)) {
       sheet.deleteRow(rows[i]._rowNumber);
-      return { ok: true };
+      getExecutionContext_().sheetWrites++;
+      invalidateSheetCache_(SHEETS.PRODUCTS);
+      return attachTimingMeta_({ ok: true }, mon);
     }
   }
-  return { ok: false, error: 'Product not found.' };
+  return attachTimingMeta_({ ok: false, error: 'Product not found.' }, mon);
 }
 
 function handleRecordPurchase(token, body) {
+  var mon = createExecMonitor_('handleRecordPurchase');
   var user = verifyToken(token, ['OWNER']);
   var productId = String(body.productId || '').trim();
   var qty = Number(body.quantity || 0);
   var purchasePrice = Number(body.purchasePrice || 0);
   if (!productId || qty <= 0) {
-    return { ok: false, error: 'Valid product and positive quantity required.' };
+    return attachTimingMeta_({ ok: false, error: 'Valid product and positive quantity required.' }, mon);
   }
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var rows = bundle.objects;
+
   var prod = null;
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i].Product_ID) === productId) {
@@ -1102,21 +1575,27 @@ function handleRecordPurchase(token, body) {
       break;
     }
   }
-  if (!prod) return { ok: false, error: 'Product not found.' };
+  if (!prod) return attachTimingMeta_({ ok: false, error: 'Product not found.' }, mon);
 
   var before = Number(prod.Current_Stock || 0);
   var after = before + qty;
   var purchaseId = 'PUR-' + Date.now();
   var nowIso = new Date().toISOString();
 
+  var rowCopy = (grid[prod._rowNumber - 1] || []).slice();
+  while (rowCopy.length < headers.length) rowCopy.push('');
+
   var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
   if (stockCol > 0) {
-    sheet.getRange(prod._rowNumber, stockCol).setValue(after);
+    rowCopy[stockCol - 1] = after;
   }
   var purPriceCol = findHeaderColNumber_(headers, 'Purchase_Price');
   if (purchasePrice > 0 && purPriceCol > 0) {
-    sheet.getRange(prod._rowNumber, purPriceCol).setValue(purchasePrice);
+    rowCopy[purPriceCol - 1] = purchasePrice;
   }
+  sheet.getRange(prod._rowNumber, 1, 1, headers.length).setValues([rowCopy]);
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(SHEETS.PRODUCTS);
 
   var effectivePrice = purchasePrice > 0 ? purchasePrice : (parseSheetNumericValue_(prod.Purchase_Price) || 0);
   var purchaseRecord = {
@@ -1150,24 +1629,32 @@ function handleRecordPurchase(token, body) {
     Performed_By: user.username
   });
 
-  return { ok: true, purchase: purchaseRecord, newStock: after };
+  return attachTimingMeta_({ ok: true, purchase: purchaseRecord, newStock: after }, mon);
 }
 
 function handleRecordSale(token, body) {
+  var mon = createExecMonitor_('handleRecordSale');
   var user = verifyToken(token, ['OWNER']);
   var items = body.items || [];
   if (!items.length) {
-    return { ok: false, error: 'At least one sale item is required.' };
+    return attachTimingMeta_({ ok: false, error: 'At least one sale item is required.' }, mon);
   }
   var buyerType = String(body.buyerType || 'CUSTOMER').toUpperCase();
   var buyerName = String(body.buyerName || (buyerType === 'MECHANIC' ? 'Mechanic' : 'Walk-in Customer')).trim();
   var buyerUserId = String(body.buyerUserId || '').trim();
   var paymentMode = String(body.paymentMode || 'CASH').trim();
 
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var rows = readSheetObjects(SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var rows = bundle.objects;
   var stockCol = findHeaderColNumber_(headers, 'Current_Stock');
+
+  var byPid = {};
+  for (var idx = 0; idx < rows.length; idx++) {
+    byPid[String(rows[idx].Product_ID)] = rows[idx];
+  }
 
   var prepared = [];
   var subtotal = 0;
@@ -1176,30 +1663,26 @@ function handleRecordSale(token, body) {
     var pid = String(req.productId || '');
     var qty = Number(req.quantity || 0);
     if (qty <= 0) {
-      return { ok: false, error: 'Quantity must be greater than zero.' };
+      return attachTimingMeta_({ ok: false, error: 'Quantity must be greater than zero.' }, mon);
     }
-    var prod = null;
-    for (var j = 0; j < rows.length; j++) {
-      if (String(rows[j].Product_ID) === pid) {
-        prod = rows[j];
-        break;
-      }
-    }
+    var prod = byPid[pid] || null;
     if (!prod) {
-      return { ok: false, error: 'Product not found: ' + pid };
+      return attachTimingMeta_({ ok: false, error: 'Product not found: ' + pid }, mon);
     }
     var available = Number(prod.Current_Stock || 0);
     if (available < qty) {
-      return {
+      return attachTimingMeta_({
         ok: false,
         error: 'Insufficient stock for ' + (prod.Product_Name || prod.Product_ID) + ' (Available: ' + available + ', Requested: ' + qty + ')'
-      };
+      }, mon);
     }
     var unitPrice = req.unitPrice !== undefined && Number(req.unitPrice) > 0
       ? Number(req.unitPrice)
       : (buyerType === 'MECHANIC' ? Number(prod.Mechanic_Price || 0) : Number(prod.Retail_Price || 0));
     var lineTotal = unitPrice * qty;
     subtotal += lineTotal;
+    // Reflect stock decrement in prod in case the same SKU/Product_ID appears twice in one invoice
+    prod.Current_Stock = available - qty;
     prepared.push({
       rowNumber: prod._rowNumber,
       prod: prod,
@@ -1230,12 +1713,18 @@ function handleRecordSale(token, body) {
   };
   appendRowObject(SHEETS.SALES, saleRecord);
 
+  var saleItemRecords = [];
+  var movementRecords = [];
+  var dirtyStockRowNums = [];
+
   for (var k = 0; k < prepared.length; k++) {
     var line = prepared[k];
     if (stockCol > 0) {
-      sheet.getRange(line.rowNumber, stockCol).setValue(line.after);
+      if (!grid[line.rowNumber - 1]) grid[line.rowNumber - 1] = [];
+      grid[line.rowNumber - 1][stockCol - 1] = line.after;
+      dirtyStockRowNums.push(line.rowNumber);
     }
-    appendRowObject(SHEETS.SALE_ITEMS, {
+    saleItemRecords.push({
       Item_ID: 'SIT-' + Date.now() + '-' + k,
       Sale_ID: saleId,
       Product_ID: line.prod.Product_ID,
@@ -1245,7 +1734,7 @@ function handleRecordSale(token, body) {
       Unit_Price: line.unitPrice,
       Line_Total: line.lineTotal
     });
-    appendRowObject(SHEETS.STOCK_MOVEMENTS, {
+    movementRecords.push({
       Movement_ID: 'MOV-' + Date.now() + '-' + k,
       Date: nowIso,
       Product_ID: line.prod.Product_ID,
@@ -1261,31 +1750,43 @@ function handleRecordSale(token, body) {
     });
   }
 
-  return { ok: true, sale: saleRecord };
+  if (stockCol > 0 && dirtyStockRowNums.length > 0) {
+    writeSingleColumnSpanFromGrid_(sheet, stockCol, grid, dirtyStockRowNums);
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+  }
+  appendRowsBulk_(SHEETS.SALE_ITEMS, saleItemRecords);
+  appendRowsBulk_(SHEETS.STOCK_MOVEMENTS, movementRecords);
+
+  return attachTimingMeta_({ ok: true, sale: saleRecord }, mon);
 }
 
 function handleGetPurchases(token) {
+  var mon = createExecMonitor_('handleGetPurchases');
   verifyToken(token, ['OWNER']);
-  return { ok: true, purchases: readSheetObjects(SHEETS.PURCHASES).reverse() };
+  return attachTimingMeta_({ ok: true, purchases: readSheetObjects(SHEETS.PURCHASES).reverse() }, mon);
 }
 
 function handleGetSales(token) {
+  var mon = createExecMonitor_('handleGetSales');
   verifyToken(token, ['OWNER']);
   var sales = readSheetObjects(SHEETS.SALES).reverse();
   var items = readSheetObjects(SHEETS.SALE_ITEMS);
-  return { ok: true, sales: sales, saleItems: items };
+  return attachTimingMeta_({ ok: true, sales: sales, saleItems: items }, mon);
 }
 
 function handleGetStockMovements(token) {
+  var mon = createExecMonitor_('handleGetStockMovements');
   verifyToken(token, ['OWNER']);
-  return { ok: true, movements: readSheetObjects(SHEETS.STOCK_MOVEMENTS).reverse() };
+  return attachTimingMeta_({ ok: true, movements: readSheetObjects(SHEETS.STOCK_MOVEMENTS).reverse() }, mon);
 }
 
 function handleOwnerDashboard(token) {
+  var mon = createExecMonitor_('handleOwnerDashboard');
   verifyToken(token, ['OWNER']);
   var products = readSheetObjects(SHEETS.PRODUCTS);
   var sales = readSheetObjects(SHEETS.SALES);
   var purchases = readSheetObjects(SHEETS.PURCHASES);
+  mon.assertBudget('reading dashboard sheets');
 
   var now = new Date();
   var todayKey = now.toISOString().slice(0, 10);
@@ -1316,7 +1817,7 @@ function handleOwnerDashboard(token) {
     }
   });
 
-  return {
+  return attachTimingMeta_({
     ok: true,
     summary: {
       totalProducts: products.length,
@@ -1331,10 +1832,11 @@ function handleOwnerDashboard(token) {
       totalSalesCount: sales.length
     },
     lowStockProducts: lowStock
-  };
+  }, mon);
 }
 
 function handleGetUsers(token) {
+  var mon = createExecMonitor_('handleGetUsers');
   verifyToken(token, ['OWNER']);
   var users = readSheetObjects(SHEETS.USERS).map(function (u) {
     return {
@@ -1347,10 +1849,11 @@ function handleGetUsers(token) {
       Created_At: u.Created_At
     };
   });
-  return { ok: true, users: users };
+  return attachTimingMeta_({ ok: true, users: users }, mon);
 }
 
 function handleSaveUser(token, body) {
+  var mon = createExecMonitor_('handleSaveUser');
   verifyToken(token, ['OWNER']);
   var username = String(body.username || '').trim().toLowerCase();
   var fullName = String(body.fullName || '').trim();
@@ -1358,12 +1861,12 @@ function handleSaveUser(token, body) {
   var password = String(body.password || '');
   var role = String(body.role || 'MECHANIC').toUpperCase();
   if (!username || !fullName || password.length < 4) {
-    return { ok: false, error: 'Username, Full Name, and Password (min 4 chars) required.' };
+    return attachTimingMeta_({ ok: false, error: 'Username, Full Name, and Password (min 4 chars) required.' }, mon);
   }
   var existing = readSheetObjects(SHEETS.USERS);
   for (var i = 0; i < existing.length; i++) {
     if (String(existing[i].Username).toLowerCase() === username) {
-      return { ok: false, error: 'Username already exists.' };
+      return attachTimingMeta_({ ok: false, error: 'Username already exists.' }, mon);
     }
   }
   var salt = Utilities.getUuid();
@@ -1380,15 +1883,17 @@ function handleSaveUser(token, body) {
     Created_At: new Date().toISOString()
   };
   appendRowObject(SHEETS.USERS, userObj);
-  return { ok: true };
+  return attachTimingMeta_({ ok: true }, mon);
 }
 
 function handleGetSettings(token) {
+  var mon = createExecMonitor_('handleGetSettings');
   verifyToken(token, ['OWNER']);
-  return { ok: true, settings: readSheetObjects(SHEETS.SETTINGS) };
+  return attachTimingMeta_({ ok: true, settings: readSheetObjects(SHEETS.SETTINGS) }, mon);
 }
 
 function handleSaveSettings(token, body) {
+  var mon = createExecMonitor_('handleSaveSettings');
   verifyToken(token, ['OWNER']);
   var entries = body.settings || [];
   var sheet = ensureSheet(SHEETS.SETTINGS);
@@ -1398,28 +1903,36 @@ function handleSaveSettings(token, body) {
     var rows = entries.map(function (item) { return [item.Key, item.Value]; });
     sheet.getRange(2, 1, rows.length, 2).setValues(rows);
   }
-  return { ok: true };
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(SHEETS.SETTINGS);
+  return attachTimingMeta_({ ok: true }, mon);
 }
 
-/* -------------------- SHEET HELPERS -------------------- */
+/* -------------------- BATCH SHEET READ/WRITE HELPERS -------------------- */
 
-function readSheetObjects(sheetName) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
-  if (!sheet || sheet.getLastRow() <= 1) return [];
-  var values = sheet.getDataRange().getValues();
+function parseGridToObjects_(sheetName, values) {
+  if (!values || values.length <= 1) return [];
   var headers = values[0].map(function (h) { return String(h || '').trim(); });
   var isProductsSheet = sheetName === SHEETS.PRODUCTS;
+  var canonicalByCol = null;
+  if (isProductsSheet) {
+    canonicalByCol = [];
+    for (var hc = 0; hc < headers.length; hc++) {
+      canonicalByCol.push(headers[hc] ? resolveCanonicalProductHeader_(headers[hc]) : '');
+    }
+  }
+
   var out = [];
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
-    if (row.join('') === '') continue;
+    if (!row || row.join('') === '') continue;
     var obj = { _rowNumber: r + 1 };
     for (var c = 0; c < headers.length; c++) {
       var rawHeader = headers[c];
       if (!rawHeader) continue;
       obj[rawHeader] = row[c];
       if (isProductsSheet) {
-        var canonical = resolveCanonicalProductHeader_(rawHeader);
+        var canonical = canonicalByCol[c];
         if (canonical) {
           if (rawHeader === canonical || obj[canonical] === undefined || obj[canonical] === '') {
             obj[canonical] = row[c];
@@ -1432,11 +1945,179 @@ function readSheetObjects(sheetName) {
   return out;
 }
 
+function readSheetDataBundle_(sheetName, opts) {
+  var ctx = getExecutionContext_();
+  var bypassCache = Boolean(opts && opts.bypassCache);
+  var ss = getSpreadsheet_();
+  var sheet = ctx.sheets[sheetName] || ss.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = ensureSheet(sheetName);
+  } else {
+    ctx.sheets[sheetName] = sheet;
+  }
+
+  if (!bypassCache && ctx.grids[sheetName] && ctx.objects[sheetName]) {
+    ctx.cacheHit = true;
+    return {
+      sheet: sheet,
+      headers: ctx.headers[sheetName] || ctx.grids[sheetName][0].map(function (h) { return String(h || '').trim(); }),
+      grid: ctx.grids[sheetName],
+      objects: ctx.objects[sheetName]
+    };
+  }
+
+  var values = null;
+  if (!bypassCache && sheetName === SHEETS.PRODUCTS) {
+    values = readProductsGridFromScriptCache_();
+    if (values) {
+      ctx.cacheHit = true;
+    }
+  }
+
+  if (!values) {
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    if (lastRow <= 0 || lastCol <= 0) {
+      values = [HEADERS[sheetName].slice()];
+    } else {
+      values = sheet.getDataRange().getValues();
+      ctx.sheetReads++;
+    }
+    if (!bypassCache && sheetName === SHEETS.PRODUCTS && values.length > 0) {
+      writeProductsGridToScriptCache_(values);
+    }
+  }
+
+  var headers = (values[0] || HEADERS[sheetName] || []).map(function (h) { return String(h || '').trim(); });
+  // Normalize grid row clones only when writing; store grid directly in ctx
+  var objects = parseGridToObjects_(sheetName, values);
+
+  ctx.headers[sheetName] = headers;
+  ctx.grids[sheetName] = values;
+  ctx.objects[sheetName] = objects;
+
+  return {
+    sheet: sheet,
+    headers: headers,
+    grid: values,
+    objects: objects
+  };
+}
+
+function readSheetObjects(sheetName, opts) {
+  var ctx = getExecutionContext_();
+  var bypassCache = Boolean(opts && opts.bypassCache);
+  if (!bypassCache && ctx.objects[sheetName]) {
+    ctx.cacheHit = true;
+    return ctx.objects[sheetName];
+  }
+
+  var ss = getSpreadsheet_();
+  var sheet = ctx.sheets[sheetName] || ss.getSheetByName(sheetName);
+  if (!sheet) return [];
+  ctx.sheets[sheetName] = sheet;
+
+  var values = null;
+  if (!bypassCache && sheetName === SHEETS.PRODUCTS) {
+    values = readProductsGridFromScriptCache_();
+    if (values) {
+      ctx.cacheHit = true;
+    }
+  }
+
+  if (!values) {
+    if (sheet.getLastRow() <= 1) return [];
+    values = sheet.getDataRange().getValues();
+    ctx.sheetReads++;
+    if (!bypassCache && sheetName === SHEETS.PRODUCTS && values.length > 0) {
+      writeProductsGridToScriptCache_(values);
+    }
+  }
+
+  if (!values || values.length <= 1) return [];
+  var headers = values[0].map(function (h) { return String(h || '').trim(); });
+  var objects = parseGridToObjects_(sheetName, values);
+  ctx.headers[sheetName] = headers;
+  ctx.grids[sheetName] = values;
+  ctx.objects[sheetName] = objects;
+  return objects;
+}
+
+function writeContiguousRowBlocks_(sheet, numCols, rowNumbers, grid) {
+  if (!rowNumbers || rowNumbers.length === 0) return;
+  var sorted = rowNumbers.slice().sort(function (a, b) { return a - b; });
+  var unique = [];
+  for (var u = 0; u < sorted.length; u++) {
+    if (u === 0 || sorted[u] !== sorted[u - 1]) unique.push(sorted[u]);
+  }
+  var ctx = getExecutionContext_();
+  var startIdx = 0;
+  while (startIdx < unique.length) {
+    var blockStartRow = unique[startIdx];
+    var blockEndRow = blockStartRow;
+    while (startIdx + 1 < unique.length && unique[startIdx + 1] === blockEndRow + 1) {
+      startIdx++;
+      blockEndRow = unique[startIdx];
+    }
+    var blockRows = [];
+    for (var r = blockStartRow; r <= blockEndRow; r++) {
+      var row = (grid[r - 1] || []).slice(0, numCols);
+      while (row.length < numCols) row.push('');
+      blockRows.push(row);
+    }
+    sheet.getRange(blockStartRow, 1, blockRows.length, numCols).setValues(blockRows);
+    ctx.sheetWrites++;
+    startIdx++;
+  }
+}
+
+function writeSingleColumnSpanFromGrid_(sheet, colNumber, grid, rowNumbers) {
+  if (!rowNumbers || rowNumbers.length === 0 || colNumber <= 0) return null;
+  var minRow = rowNumbers[0];
+  var maxRow = rowNumbers[0];
+  for (var i = 1; i < rowNumbers.length; i++) {
+    if (rowNumbers[i] < minRow) minRow = rowNumbers[i];
+    if (rowNumbers[i] > maxRow) maxRow = rowNumbers[i];
+  }
+  var spanLen = maxRow - minRow + 1;
+  var colMatrix = [];
+  for (var r = minRow; r <= maxRow; r++) {
+    var row = grid[r - 1] || [];
+    colMatrix.push([row[colNumber - 1] !== undefined ? row[colNumber - 1] : '']);
+  }
+  sheet.getRange(minRow, colNumber, spanLen, 1).setValues(colMatrix);
+  getExecutionContext_().sheetWrites++;
+  return { minRow: minRow, maxRow: maxRow, spanLen: spanLen };
+}
+
 function appendRowObject(sheetName, obj) {
   var sheet = ensureSheet(sheetName);
   var headers = getSheetHeaders(sheet, sheetName);
   var row = buildRowFromHeaders(headers, null, obj);
   sheet.appendRow(row);
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(sheetName);
+}
+
+function appendRowsBulk_(sheetName, objects) {
+  if (!objects || objects.length === 0) return 0;
+  var sheet = ensureSheet(sheetName);
+  var headers = getSheetHeaders(sheet, sheetName);
+  var rows = [];
+  for (var i = 0; i < objects.length; i++) {
+    rows.push(buildRowFromHeaders(headers, null, objects[i]));
+  }
+  if (rows.length === 1) {
+    sheet.appendRow(rows[0]);
+    getExecutionContext_().sheetWrites++;
+    invalidateSheetCache_(sheetName);
+    return sheet.getLastRow();
+  }
+  var startRow = Math.max(2, sheet.getLastRow() + 1);
+  sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
+  getExecutionContext_().sheetWrites++;
+  invalidateSheetCache_(sheetName);
+  return startRow;
 }
 
 function sanitizeImageUrl(rawUrl) {
@@ -1449,6 +2130,7 @@ function sanitizeImageUrl(rawUrl) {
 }
 
 function handleUploadProductImage(token, body) {
+  var mon = createExecMonitor_('handleUploadProductImage');
   verifyToken(token, ['OWNER']);
   var base64Data = String(body.imageBase64 || '').trim();
   var mimeType = String(body.mimeType || 'image/jpeg').trim().toLowerCase();
@@ -1456,10 +2138,10 @@ function handleUploadProductImage(token, body) {
 
   var allowed = ['image/jpeg', 'image/png', 'image/webp'];
   if (allowed.indexOf(mimeType) === -1) {
-    return { ok: false, error: 'Only JPEG, PNG, or WEBP images are allowed.' };
+    return attachTimingMeta_({ ok: false, error: 'Only JPEG, PNG, or WEBP images are allowed.' }, mon);
   }
   if (!base64Data) {
-    return { ok: false, error: 'Empty image payload.' };
+    return attachTimingMeta_({ ok: false, error: 'Empty image payload.' }, mon);
   }
 
   var bytes = Utilities.base64Decode(base64Data);
@@ -1474,8 +2156,10 @@ function handleUploadProductImage(token, body) {
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
 
   var imageUrl = 'https://drive.google.com/thumbnail?id=' + file.getId() + '&sz=w800';
-  return { ok: true, imageUrl: imageUrl, fileId: file.getId() };
+  return attachTimingMeta_({ ok: true, imageUrl: imageUrl, fileId: file.getId() }, mon);
 }
+
+/* -------------------- BATCH PAYLOAD VALIDATION & HANDLERS -------------------- */
 
 function describeBatchValueType_(val) {
   if (val === null) return 'null';
@@ -1617,12 +2301,17 @@ function normalizeAppsScriptBatchPayload_(body, primaryKey, byPid) {
 }
 
 function handleSyncProductsBatch(token, body) {
+  var mon = createExecMonitor_('handleSyncProductsBatch');
   verifyToken(token, ['OWNER']);
   var preserveExistingFields = !body || body.preserveExistingFields !== false;
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
-  var existingRows = readSheetObjects(SHEETS.PRODUCTS);
+
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var existingRows = bundle.objects;
   var imgCol = findHeaderColNumber_(headers, 'Image_URL');
+  mon.assertBudget('reading PRODUCTS sheet');
 
   var readField = function (obj, keys) {
     for (var k = 0; k < keys.length; k++) {
@@ -1651,7 +2340,7 @@ function handleSyncProductsBatch(token, body) {
 
   var batch = normalizeAppsScriptBatchPayload_(body, 'products', byPid);
   if (!batch.ok) {
-    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+    return attachTimingMeta_({ ok: false, error: batch.error, errorCode: batch.errorCode }, mon);
   }
   var incoming = batch.items;
 
@@ -1662,7 +2351,14 @@ function handleSyncProductsBatch(token, body) {
   var failedCount = 0;
   var errors = [];
 
+  var dirtyFullRowNumbers = [];
+  var dirtyImgRowNumbers = [];
+  var newProductObjects = [];
+
   for (var j = 0; j < incoming.length; j++) {
+    if (j > 0 && j % 100 === 0) {
+      mon.assertBudget('preparing sync batch (' + j + '/' + incoming.length + ')');
+    }
     var p = incoming[j] || {};
     var pid = readField(p, ['Product_ID', 'product_id', 'productId']);
     var sku = readField(p, ['SKU', 'sku', 'Sku']);
@@ -1704,14 +2400,22 @@ function handleSyncProductsBatch(token, body) {
 
       if (preserveExistingFields) {
         if (imgCol > 0 && incomingImg && incomingImg !== existingImg) {
-          sheet.getRange(rowNum, imgCol).setValue(incomingImg);
+          if (!grid[rowNum - 1]) grid[rowNum - 1] = [];
+          grid[rowNum - 1][imgCol - 1] = incomingImg;
           existingRow.Image_URL = incomingImg;
+          dirtyImgRowNumbers.push(rowNum);
           updatedCount++;
         } else {
           unchangedCount++;
         }
       } else {
-        var curVals = sheet.getRange(rowNum, 1, 1, headers.length).getValues()[0];
+        var curVals = (grid[rowNum - 1] || []).slice();
+        var rawIncStock = pickProductField_(p, ['Current_Stock', 'currentStock', 'current_stock']);
+        var parsedIncStock = parseSheetNumericValue_(rawIncStock);
+        var rawIncMinStock = pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']);
+        var parsedIncMinStock = parseSheetNumericValue_(rawIncMinStock);
+        var existingMinVal = parseSheetNumericValue_(existingRow.Minimum_Stock);
+
         var rowObj = {
           Product_ID: existingRow.Product_ID || pid,
           Product_Name: name,
@@ -1721,13 +2425,27 @@ function handleSyncProductsBatch(token, body) {
           Retail_Price: resolveUpdatedPrice_(p, ['Retail_Price', 'retailPrice', 'retail_price'], existingRow.Retail_Price),
           Mechanic_Price: resolveUpdatedPrice_(p, ['Mechanic_Price', 'mechanicPrice', 'mechanic_price'], existingRow.Mechanic_Price),
           Purchase_Price: resolveUpdatedPrice_(p, ['Purchase_Price', 'purchasePrice', 'purchase_price'], existingRow.Purchase_Price),
-          Current_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(pickProductField_(p, ['Current_Stock', 'currentStock'])) !== null ? parseSheetNumericValue_(pickProductField_(p, ['Current_Stock', 'currentStock'])) : (parseSheetNumericValue_(existingRow.Current_Stock) || 0))),
-          Minimum_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock'])) !== null ? parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock'])) : (parseSheetNumericValue_(existingRow.Minimum_Stock) || 5))),
+          Current_Stock: Math.max(0, Math.floor(parsedIncStock !== null ? parsedIncStock : (parseSheetNumericValue_(existingRow.Current_Stock) || 0))),
+          Minimum_Stock: Math.max(0, Math.floor(parsedIncMinStock !== null ? parsedIncMinStock : (existingMinVal !== null ? existingMinVal : 5))),
           Status: String(pickProductField_(p, ['Status', 'status']) || existingRow.Status || 'ACTIVE').toUpperCase(),
           Image_URL: incomingImg || existingImg
         };
         var rowVals = buildRowFromHeaders(headers, curVals, rowObj);
-        sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowVals]);
+        grid[rowNum - 1] = rowVals;
+        dirtyFullRowNumbers.push(rowNum);
+
+        // Keep in-memory existingRow object up-to-date for verifiedProducts return
+        existingRow.Product_Name = rowObj.Product_Name;
+        existingRow.SKU = rowObj.SKU;
+        existingRow.Category = rowObj.Category;
+        existingRow.MRP = rowObj.MRP;
+        existingRow.Retail_Price = rowObj.Retail_Price;
+        existingRow.Mechanic_Price = rowObj.Mechanic_Price;
+        existingRow.Purchase_Price = rowObj.Purchase_Price;
+        existingRow.Current_Stock = rowObj.Current_Stock;
+        existingRow.Minimum_Stock = rowObj.Minimum_Stock;
+        existingRow.Status = rowObj.Status;
+        existingRow.Image_URL = rowObj.Image_URL;
         updatedCount++;
       }
     } else {
@@ -1736,27 +2454,51 @@ function handleSyncProductsBatch(token, body) {
         Product_Name: name,
         SKU: sku,
         Category: String(p.Category || p.category || 'General').trim(),
-        MRP: Number(p.MRP !== undefined ? p.MRP : (p.mrp !== undefined ? p.mrp : 0)),
-        Retail_Price: Number(p.Retail_Price !== undefined ? p.Retail_Price : (p.retailPrice !== undefined ? p.retailPrice : 0)),
-        Mechanic_Price: Number(p.Mechanic_Price !== undefined ? p.Mechanic_Price : (p.mechanicPrice !== undefined ? p.mechanicPrice : 0)),
-        Purchase_Price: Number(p.Purchase_Price !== undefined ? p.Purchase_Price : (p.purchasePrice !== undefined ? p.purchasePrice : 0)),
-        Current_Stock: Math.max(0, Number(p.Current_Stock !== undefined ? p.Current_Stock : (p.currentStock !== undefined ? p.currentStock : 0))),
-        Minimum_Stock: Math.max(0, Number(p.Minimum_Stock !== undefined ? p.Minimum_Stock : (p.minimumStock !== undefined ? p.minimumStock : 5))),
+        MRP: Math.max(0, parseSheetNumericValue_(p.MRP !== undefined ? p.MRP : p.mrp) || 0),
+        Retail_Price: Math.max(0, parseSheetNumericValue_(p.Retail_Price !== undefined ? p.Retail_Price : p.retailPrice) || 0),
+        Mechanic_Price: Math.max(0, parseSheetNumericValue_(p.Mechanic_Price !== undefined ? p.Mechanic_Price : p.mechanicPrice) || 0),
+        Purchase_Price: Math.max(0, parseSheetNumericValue_(p.Purchase_Price !== undefined ? p.Purchase_Price : p.purchasePrice) || 0),
+        Current_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock !== undefined ? p.Current_Stock : p.currentStock) || 0)),
+        Minimum_Stock: Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock !== undefined ? p.Minimum_Stock : p.minimumStock) !== null ? parseSheetNumericValue_(p.Minimum_Stock !== undefined ? p.Minimum_Stock : p.minimumStock) : 5)),
         Status: String(p.Status || p.status || 'ACTIVE').toUpperCase(),
         Image_URL: incomingImg
       };
-      var newVals = buildRowFromHeaders(headers, null, newRowObj);
-      sheet.appendRow(newVals);
-      newRowObj._rowNumber = sheet.getLastRow();
       byPid[pid] = newRowObj;
+      newProductObjects.push(newRowObj);
       addedCount++;
     }
   }
 
-  SpreadsheetApp.flush();
-  var verifiedProducts = readSheetObjects(SHEETS.PRODUCTS);
+  mon.assertBudget('writing batch changes');
 
-  return {
+  var didMutate = false;
+  if (dirtyImgRowNumbers.length > 0 && imgCol > 0) {
+    writeSingleColumnSpanFromGrid_(sheet, imgCol, grid, dirtyImgRowNumbers);
+    didMutate = true;
+  }
+  if (dirtyFullRowNumbers.length > 0) {
+    writeContiguousRowBlocks_(sheet, headers.length, dirtyFullRowNumbers, grid);
+    didMutate = true;
+  }
+  if (newProductObjects.length > 0) {
+    var appendStartRow = appendRowsBulk_(SHEETS.PRODUCTS, newProductObjects);
+    for (var nIdx = 0; nIdx < newProductObjects.length; nIdx++) {
+      newProductObjects[nIdx]._rowNumber = newProductObjects.length === 1
+        ? appendStartRow
+        : (appendStartRow + nIdx);
+      existingRows.push(newProductObjects[nIdx]);
+    }
+    didMutate = true;
+  }
+
+  if (didMutate) {
+    SpreadsheetApp.flush();
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+  }
+
+  var returnProducts = (body && body.omitProducts === true) ? [] : existingRows;
+
+  return attachTimingMeta_({
     ok: true,
     added: addedCount,
     inserted: addedCount,
@@ -1765,33 +2507,37 @@ function handleSyncProductsBatch(token, body) {
     skipped: skippedCount,
     failed: failedCount,
     errors: errors,
-    totalVerified: verifiedProducts.length,
-    products: verifiedProducts
-  };
+    totalVerified: existingRows.length,
+    products: returnProducts
+  }, mon);
 }
 
 function handleUpdateProductsCategoryBatch(token, body) {
+  var mon = createExecMonitor_('handleUpdateProductsCategoryBatch');
   verifyToken(token, ['OWNER']);
   if (!isBatchPlainObject_(body)) {
-    return {
+    return attachTimingMeta_({
       ok: false,
       errorCode: 'INVALID_REQUEST_BODY',
       error: 'Invalid request body: expected a JSON object, received ' + describeBatchValueType_(body) + '.'
-    };
+    }, mon);
   }
   var targetCategory = String(body.targetCategory || body.category || '').trim();
   if (!targetCategory) {
-    return { ok: false, errorCode: 'MISSING_TARGET_CATEGORY', error: 'Target category is required.' };
+    return attachTimingMeta_({ ok: false, errorCode: 'MISSING_TARGET_CATEGORY', error: 'Target category is required.' }, mon);
   }
 
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var existingRows = bundle.objects;
+
   var catCol = findHeaderColNumber_(headers, 'Category');
   if (catCol <= 0) {
-    return { ok: false, error: 'Category column missing in PRODUCTS sheet.' };
+    return attachTimingMeta_({ ok: false, error: 'Category column missing in PRODUCTS sheet.' }, mon);
   }
 
-  var existingRows = readSheetObjects(SHEETS.PRODUCTS);
   var byPid = {};
   var skuCounts = {};
   var bySku = {};
@@ -1808,11 +2554,12 @@ function handleUpdateProductsCategoryBatch(token, body) {
 
   var batch = normalizeAppsScriptBatchPayload_(body, 'items', byPid);
   if (!batch.ok) {
-    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+    return attachTimingMeta_({ ok: false, error: batch.error, errorCode: batch.errorCode }, mon);
   }
   var items = batch.items;
 
   var pendingWrites = [];
+  var dirtyCatRows = [];
   var results = [];
   for (var j = 0; j < items.length; j++) {
     var reqItem = items[j] || {};
@@ -1844,7 +2591,10 @@ function handleUpdateProductsCategoryBatch(token, body) {
     }
 
     var rowNum = matchedRow._rowNumber;
-    sheet.getRange(rowNum, catCol).setValue(targetCategory);
+    if (!grid[rowNum - 1]) grid[rowNum - 1] = [];
+    grid[rowNum - 1][catCol - 1] = targetCategory;
+    dirtyCatRows.push(rowNum);
+
     pendingWrites.push({
       rowNumber: rowNum,
       productId: String(matchedRow.Product_ID || pid),
@@ -1853,14 +2603,17 @@ function handleUpdateProductsCategoryBatch(token, body) {
   }
 
   if (pendingWrites.length > 0) {
+    mon.assertBudget('writing category batch');
+    var span = writeSingleColumnSpanFromGrid_(sheet, catCol, grid, dirtyCatRows);
     SpreadsheetApp.flush();
-    var lastRow = sheet.getLastRow();
-    var colVals = lastRow >= 2 ? sheet.getRange(2, catCol, lastRow - 1, 1).getValues() : [];
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+
+    var spanVals = span ? sheet.getRange(span.minRow, catCol, span.spanLen, 1).getValues() : [];
     var updatedCount = 0;
     for (var w = 0; w < pendingWrites.length; w++) {
       var item = pendingWrites[w];
-      var idxInCol = item.rowNumber - 2;
-      var verifiedCat = idxInCol >= 0 && idxInCol < colVals.length ? String(colVals[idxInCol][0] || '').trim() : '';
+      var idxInSpan = item.rowNumber - span.minRow;
+      var verifiedCat = idxInSpan >= 0 && idxInSpan < spanVals.length ? String(spanVals[idxInSpan][0] || '').trim() : '';
       if (verifiedCat === targetCategory) {
         updatedCount++;
         results.push({
@@ -1879,38 +2632,42 @@ function handleUpdateProductsCategoryBatch(token, body) {
         });
       }
     }
-    return {
+    return attachTimingMeta_({
       ok: true,
       targetCategory: targetCategory,
       updated: updatedCount,
       results: results
-    };
+    }, mon);
   }
 
-  return {
+  return attachTimingMeta_({
     ok: true,
     targetCategory: targetCategory,
     updated: 0,
     results: results
-  };
+  }, mon);
 }
 
 function handleUpdateMechanicPricesBatch(token, body) {
+  var mon = createExecMonitor_('handleUpdateMechanicPricesBatch');
   var user = verifyToken(token, ['OWNER']);
   var batch = normalizeAppsScriptBatchPayload_(body, 'items', null);
   if (!batch.ok) {
-    return { ok: false, error: batch.error, errorCode: batch.errorCode };
+    return attachTimingMeta_({ ok: false, error: batch.error, errorCode: batch.errorCode }, mon);
   }
   var items = batch.items;
 
-  var sheet = ensureSheet(SHEETS.PRODUCTS);
-  var headers = getSheetHeaders(sheet, SHEETS.PRODUCTS);
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var existingRows = bundle.objects;
+
   var mechCol = findHeaderColNumber_(headers, 'Mechanic_Price');
   if (mechCol <= 0) {
-    return { ok: false, error: 'Mechanic_Price column missing in PRODUCTS sheet.' };
+    return attachTimingMeta_({ ok: false, error: 'Mechanic_Price column missing in PRODUCTS sheet.' }, mon);
   }
 
-  var existingRows = readSheetObjects(SHEETS.PRODUCTS);
   var byPid = {};
   var skuCounts = {};
   var bySku = {};
@@ -1927,6 +2684,7 @@ function handleUpdateMechanicPricesBatch(token, body) {
 
   var backups = [];
   var pendingWrites = [];
+  var dirtyMechRowNumbers = [];
   var results = [];
   var seenRowNumbers = {};
 
@@ -2008,6 +2766,10 @@ function handleUpdateMechanicPricesBatch(token, body) {
       newMechanicPrice: newMechPrice
     });
 
+    if (!grid[rowNum - 1]) grid[rowNum - 1] = [];
+    grid[rowNum - 1][mechCol - 1] = newMechPrice;
+    dirtyMechRowNumbers.push(rowNum);
+
     pendingWrites.push({
       rowNumber: rowNum,
       productId: String(matchedRow.Product_ID || pid),
@@ -2018,45 +2780,22 @@ function handleUpdateMechanicPricesBatch(token, body) {
     });
   }
 
-  // Save timestamped pre-update backup snapshot to Google Drive (non-blocking)
-  var backupFileUrl = '';
-  if (backups.length > 0 && body.createDriveBackup !== false) {
-    try {
-      var backupFolders = DriveApp.getFoldersByName('KMS_BACKUPS');
-      var backupFolder = backupFolders.hasNext() ? backupFolders.next() : DriveApp.createFolder('KMS_BACKUPS');
-      var stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      var backupPayload = JSON.stringify({
-        createdAt: new Date().toISOString(),
-        performedBy: user.username,
-        sheet: SHEETS.PRODUCTS,
-        column: 'Mechanic_Price',
-        count: backups.length,
-        rows: backups
-      }, null, 2);
-      var backupFile = backupFolder.createFile('mechanic-price-backup-' + stamp + '.json', backupPayload, MimeType.PLAIN_TEXT);
-      backupFileUrl = backupFile.getUrl();
-    } catch (_) {
-      // Drive backup is best-effort; full backup array is still returned to backend
-    }
-  }
+  mon.assertBudget('writing mechanic prices');
 
-  // Update ONLY Mechanic_Price cells without touching any other columns
-  for (var w = 0; w < pendingWrites.length; w++) {
-    var writeItem = pendingWrites[w];
-    sheet.getRange(writeItem.rowNumber, mechCol).setValue(writeItem.newMechanicPrice);
-  }
-
+  // Batch-update ONLY Mechanic_Price column span in ONE setValues() call without touching other columns
   var updatedCount = 0;
   var failedCount = results.filter(function (r) { return !r.ok; }).length;
 
   if (pendingWrites.length > 0) {
+    var span = writeSingleColumnSpanFromGrid_(sheet, mechCol, grid, dirtyMechRowNumbers);
     SpreadsheetApp.flush();
-    var lastRow = sheet.getLastRow();
-    var mechValues = lastRow >= 2 ? sheet.getRange(2, mechCol, lastRow - 1, 1).getValues() : [];
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+
+    var mechValues = span ? sheet.getRange(span.minRow, mechCol, span.spanLen, 1).getValues() : [];
 
     for (var v = 0; v < pendingWrites.length; v++) {
       var item = pendingWrites[v];
-      var colIdx = item.rowNumber - 2;
+      var colIdx = item.rowNumber - span.minRow;
       var rawRead = colIdx >= 0 && colIdx < mechValues.length ? mechValues[colIdx][0] : '';
       var verifiedVal = rawRead === '' || rawRead === null || rawRead === undefined ? NaN : Number(rawRead);
 
@@ -2085,14 +2824,36 @@ function handleUpdateMechanicPricesBatch(token, body) {
     }
   }
 
-  return {
+  // Optional Drive backup only when requested and plenty of time budget remains (non-blocking)
+  var backupFileUrl = '';
+  if (backups.length > 0 && body.createDriveBackup !== false && mon.remainingMs() > 15000 && typeof DriveApp !== 'undefined') {
+    try {
+      var backupFolders = DriveApp.getFoldersByName('KMS_BACKUPS');
+      var backupFolder = backupFolders.hasNext() ? backupFolders.next() : DriveApp.createFolder('KMS_BACKUPS');
+      var stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      var backupPayload = JSON.stringify({
+        createdAt: new Date().toISOString(),
+        performedBy: user.username,
+        sheet: SHEETS.PRODUCTS,
+        column: 'Mechanic_Price',
+        count: backups.length,
+        rows: backups
+      }, null, 2);
+      var backupFile = backupFolder.createFile('mechanic-price-backup-' + stamp + '.json', backupPayload, MimeType.PLAIN_TEXT);
+      backupFileUrl = backupFile.getUrl();
+    } catch (_) {
+      // Drive backup is best-effort; full backup array is still returned to backend
+    }
+  }
+
+  return attachTimingMeta_({
     ok: true,
     updated: updatedCount,
     failed: failedCount,
     backupFileUrl: backupFileUrl,
     backups: backups,
     results: results
-  };
+  }, mon);
 }
 
 function normalizePhoneDigits(raw) {
@@ -2107,6 +2868,7 @@ function phonesMatch(a, b) {
 }
 
 function handleCustomerLedger(body) {
+  var mon = createExecMonitor_('handleCustomerLedger');
   var buyerUserId = String(body.buyerUserId || '').trim();
   var customerCode = String(body.customerCode || '').trim().toUpperCase();
   var customerName = String(body.customerName || '').trim().toLowerCase();
@@ -2114,10 +2876,10 @@ function handleCustomerLedger(body) {
   var phoneDigits = normalizePhoneDigits(contactPhone);
 
   if (!buyerUserId && (phoneDigits.length < 7 || (!customerCode && customerName.length < 2))) {
-    return {
+    return attachTimingMeta_({
       ok: false,
       error: 'Customer verification requires Customer ID or matching Name and Mobile Number.'
-    };
+    }, mon);
   }
 
   var users = readSheetObjects(SHEETS.USERS);
@@ -2196,10 +2958,11 @@ function handleCustomerLedger(body) {
     return new Date(b.date).getTime() - new Date(a.date).getTime();
   });
 
-  return { ok: true, transactions: transactions };
+  return attachTimingMeta_({ ok: true, transactions: transactions }, mon);
 }
 
 function handleMechanicLedger(body) {
+  var mon = createExecMonitor_('handleMechanicLedger');
   var buyerUserId = String(body.buyerUserId || '').trim();
   var mechanicUsername = String(body.mechanicUsername || '').trim().toLowerCase();
   var mechanicName = String(body.mechanicName || '').trim().toLowerCase();
@@ -2207,10 +2970,10 @@ function handleMechanicLedger(body) {
   var phoneDigits = normalizePhoneDigits(mechanicPhone);
 
   if (!buyerUserId && !mechanicUsername && (phoneDigits.length < 7 || mechanicName.length < 2)) {
-    return {
+    return attachTimingMeta_({
       ok: false,
       error: 'Mechanic authentication or identification is required to view trade ledger.'
-    };
+    }, mon);
   }
 
   var users = readSheetObjects(SHEETS.USERS);
@@ -2294,23 +3057,30 @@ function handleMechanicLedger(body) {
     return new Date(b.date).getTime() - new Date(a.date).getTime();
   });
 
-  return { ok: true, transactions: transactions };
+  return attachTimingMeta_({ ok: true, transactions: transactions }, mon);
 }
 
 function handleSyncSalesBatch(token, body) {
+  var mon = createExecMonitor_('handleSyncSalesBatch');
   verifyToken(token, ['OWNER']);
   var incomingSales = body.sales || [];
   var incomingItems = body.saleItems || [];
 
-  var salesSheet = ensureSheet(SHEETS.SALES);
-  var salesHeaders = getSheetHeaders(salesSheet, SHEETS.SALES);
-  var existingSales = readSheetObjects(SHEETS.SALES);
+  var salesBundle = readSheetDataBundle_(SHEETS.SALES, { bypassCache: true });
+  var salesSheet = salesBundle.sheet;
+  var salesHeaders = salesBundle.headers;
+  var salesGrid = salesBundle.grid;
+  var existingSales = salesBundle.objects;
+
   var saleById = {};
   for (var i = 0; i < existingSales.length; i++) {
     saleById[String(existingSales[i].Sale_ID || '')] = existingSales[i];
   }
 
   var syncedSales = 0;
+  var dirtySaleRows = [];
+  var newSaleObjects = [];
+
   for (var j = 0; j < incomingSales.length; j++) {
     var s = incomingSales[j];
     var saleId = String(s.Sale_ID || '').trim();
@@ -2328,35 +3098,45 @@ function handleSyncSalesBatch(token, body) {
       Payment_Mode: String(s.Payment_Mode || 'CASH'),
       Entered_By: String(s.Entered_By || 'owner')
     };
-    var vals = salesHeaders.map(function (h) { return rowObj[h] !== undefined ? rowObj[h] : ''; });
+    var vals = buildRowFromHeaders(salesHeaders, null, rowObj);
     if (saleById[saleId]) {
-      salesSheet.getRange(saleById[saleId]._rowNumber, 1, 1, salesHeaders.length).setValues([vals]);
+      var rNum = saleById[saleId]._rowNumber;
+      salesGrid[rNum - 1] = vals;
+      dirtySaleRows.push(rNum);
     } else {
-      salesSheet.appendRow(vals);
-      saleById[saleId] = { _rowNumber: salesSheet.getLastRow() };
+      newSaleObjects.push(rowObj);
+      saleById[saleId] = rowObj;
     }
     syncedSales++;
   }
 
-  var itemsSheet = ensureSheet(SHEETS.SALE_ITEMS);
-  var itemHeaders = getSheetHeaders(itemsSheet, SHEETS.SALE_ITEMS);
-  var existingItems = readSheetObjects(SHEETS.SALE_ITEMS);
+  if (dirtySaleRows.length > 0) {
+    writeContiguousRowBlocks_(salesSheet, salesHeaders.length, dirtySaleRows, salesGrid);
+    invalidateSheetCache_(SHEETS.SALES);
+  }
+  if (newSaleObjects.length > 0) {
+    appendRowsBulk_(SHEETS.SALES, newSaleObjects);
+  }
+
+  var itemsBundle = readSheetDataBundle_(SHEETS.SALE_ITEMS, { bypassCache: true });
+  var existingItems = itemsBundle.objects;
   var itemExists = {};
   for (var m = 0; m < existingItems.length; m++) {
     itemExists[String(existingItems[m].Item_ID || '')] = true;
   }
+  var newItemObjects = [];
   for (var n = 0; n < incomingItems.length; n++) {
     var it = incomingItems[n];
     var itemId = String(it.Item_ID || '').trim();
     if (!itemId || itemExists[itemId]) continue;
-    var itemRow = itemHeaders.map(function (h) {
-      return it[h] !== undefined ? it[h] : '';
-    });
-    itemsSheet.appendRow(itemRow);
+    newItemObjects.push(it);
     itemExists[itemId] = true;
   }
+  if (newItemObjects.length > 0) {
+    appendRowsBulk_(SHEETS.SALE_ITEMS, newItemObjects);
+  }
 
-  return { ok: true, syncedSales: syncedSales };
+  return attachTimingMeta_({ ok: true, syncedSales: syncedSales }, mon);
 }
 
 function jsonResponse(data) {
@@ -2366,6 +3146,9 @@ function jsonResponse(data) {
   }
   if (payload.success === undefined && payload.ok !== undefined) {
     payload.success = Boolean(payload.ok);
+  }
+  if (payload.executionMs === undefined && __KMS_EXEC_CTX__) {
+    payload.executionMs = Math.max(0, Date.now() - __KMS_EXEC_CTX__.startedAt);
   }
   return ContentService
     .createTextOutput(JSON.stringify(payload))

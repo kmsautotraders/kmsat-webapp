@@ -3,6 +3,7 @@ package com.kmsautotraders.app.data
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonDeserializer
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.reflect.TypeToken
 import com.kmsautotraders.app.BuildConfig
@@ -56,11 +57,132 @@ object ApiClient {
         }
     }
 
+    private fun parseJsonDouble(el: JsonElement?): Double? {
+        if (el == null || el.isJsonNull || !el.isJsonPrimitive) return null
+        val prim = el.asJsonPrimitive
+        return when {
+            prim.isNumber -> prim.asDouble.takeIf { it.isFinite() }
+            prim.isString -> {
+                val cleaned = prim.asString
+                    .replace("₹", "")
+                    .replace("INR", "", ignoreCase = true)
+                    .replace("Rs.", "", ignoreCase = true)
+                    .replace(",", "")
+                    .trim()
+                if (cleaned.isEmpty()) null else cleaned.toDoubleOrNull()?.takeIf { it.isFinite() }
+            }
+            else -> null
+        }
+    }
+
+    private fun extractString(obj: JsonObject, keys: List<String>, fallback: String = ""): String {
+        for (key in keys) {
+            val el = obj.get(key)
+            if (el != null && !el.isJsonNull && el.isJsonPrimitive) {
+                val str = el.asString.trim()
+                if (str.isNotEmpty()) return str
+            }
+        }
+        return fallback
+    }
+
+    private fun extractPrice(obj: JsonObject, keys: List<String>, fallback: Double = 0.0): Double {
+        var zeroSeen = false
+        for (key in keys) {
+            if (!obj.has(key)) continue
+            val parsed = parseJsonDouble(obj.get(key)) ?: continue
+            if (parsed > 0.0) return parsed
+            if (parsed == 0.0) zeroSeen = true
+        }
+        return if (zeroSeen) 0.0 else fallback
+    }
+
+    private fun extractStock(obj: JsonObject, keys: List<String>, fallback: Int = 0): Int {
+        var found: Int? = null
+        for (key in keys) {
+            if (!obj.has(key)) continue
+            val parsed = parseJsonDouble(obj.get(key)) ?: continue
+            val intVal = parsed.toInt().coerceAtLeast(0)
+            if (intVal > 0) return intVal
+            if (found == null) found = intVal
+        }
+        return found ?: fallback
+    }
+
+    private val ownerProductDeserializer = JsonDeserializer { json, _, _ ->
+        val obj = json?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
+        val pid = extractString(obj, listOf("Product_ID", "productId", "product_id", "Product ID"))
+        val sku = extractString(obj, listOf("SKU", "sku", "Sku"))
+        val name = extractString(obj, listOf("Product_Name", "productName", "product_name", "Product Name"), pid.ifBlank { sku })
+        OwnerProduct(
+            Product_ID = pid,
+            Product_Name = name,
+            SKU = sku,
+            Category = extractString(obj, listOf("Category", "category"), "General"),
+            Brand = extractString(obj, listOf("Brand", "brand")),
+            MRP = extractPrice(obj, listOf("MRP", "mrp", "Max_Retail_Price", "max_retail_price", "Max Retail Price")),
+            Retail_Price = extractPrice(obj, listOf("Retail_Price", "retailPrice", "retail_price", "Retail Price")),
+            Mechanic_Price = extractPrice(obj, listOf("Mechanic_Price", "mechanicPrice", "mechanic_price", "Mechanic Price", "workshop_price", "workshopPrice")),
+            Purchase_Price = extractPrice(obj, listOf("Purchase_Price", "purchasePrice", "purchase_price", "Purchase Price", "cost_price", "costPrice")),
+            Current_Stock = extractStock(obj, listOf("Current_Stock", "currentStock", "current_stock", "Current Stock")),
+            Minimum_Stock = extractStock(obj, listOf("Minimum_Stock", "minimumStock", "minimum_stock", "Minimum Stock"), 5),
+            Status = extractString(obj, listOf("Status", "status"), "ACTIVE").uppercase().let { if (it == "INACTIVE") "INACTIVE" else "ACTIVE" },
+            Image_URL = extractString(obj, listOf("Image_URL", "imageUrl", "image_url", "Image URL"))
+        )
+    }
+
+    private val mechanicProductDeserializer = JsonDeserializer { json, _, _ ->
+        val obj = json?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
+        val pid = extractString(obj, listOf("productId", "Product_ID", "product_id", "Product ID"))
+        val sku = extractString(obj, listOf("sku", "SKU"))
+        val name = extractString(obj, listOf("productName", "Product_Name", "product_name", "Product Name"), pid.ifBlank { sku })
+        val mechPrice = extractPrice(obj, listOf("mechanicPrice", "mechanic_price", "Mechanic_Price", "Mechanic Price", "workshop_price", "workshopPrice"))
+        val stock = extractStock(obj, listOf("currentStock", "current_stock", "Current_Stock", "Current Stock"))
+        val missingFlag = obj.get("mechanicPriceMissing")?.takeIf { it.isJsonPrimitive }?.asBoolean
+            ?: obj.get("mechanic_price_missing")?.takeIf { it.isJsonPrimitive }?.asBoolean
+            ?: (mechPrice <= 0.0)
+        MechanicProduct(
+            productId = pid,
+            productName = name,
+            sku = sku,
+            category = extractString(obj, listOf("category", "Category"), "General"),
+            mrp = extractPrice(obj, listOf("mrp", "MRP", "Max_Retail_Price", "max_retail_price")),
+            retailPrice = extractPrice(obj, listOf("retailPrice", "retail_price", "Retail_Price", "Retail Price")),
+            mechanicPrice = mechPrice,
+            mechanicPriceMissing = missingFlag,
+            currentStock = stock,
+            availabilityStatus = extractString(obj, listOf("availabilityStatus", "Stock_Availability", "availability_status"), if (stock > 0) "In Stock" else "Out of Stock"),
+            imageUrl = extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL"))
+        )
+    }
+
+    private val customerProductDeserializer = JsonDeserializer { json, _, _ ->
+        val obj = json?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
+        val pid = extractString(obj, listOf("productId", "Product_ID", "product_id", "Product ID"))
+        val sku = extractString(obj, listOf("sku", "SKU"))
+        val name = extractString(obj, listOf("productName", "Product_Name", "product_name", "Product Name"), pid.ifBlank { sku })
+        val qty = extractStock(obj, listOf("availableQty", "Current_Stock", "currentStock", "current_stock", "available_qty"))
+        CustomerProduct(
+            productId = pid,
+            productName = name,
+            sku = sku,
+            category = extractString(obj, listOf("category", "Category"), "General"),
+            mrp = extractPrice(obj, listOf("mrp", "MRP", "Max_Retail_Price", "max_retail_price")),
+            retailPrice = extractPrice(obj, listOf("retailPrice", "retail_price", "Retail_Price", "Retail Price")),
+            availableQty = qty,
+            availabilityStatus = extractString(obj, listOf("availabilityStatus", "Stock_Availability", "availability_status"), if (qty > 0) "In Stock" else "Out of Stock"),
+            imageUrl = extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL"))
+        )
+    }
+
     private val gson: Gson = GsonBuilder()
         .registerTypeAdapter(Double::class.java, lenientDoubleDeserializer)
         .registerTypeAdapter(java.lang.Double::class.java, lenientDoubleDeserializer)
         .registerTypeAdapter(Int::class.java, lenientIntDeserializer)
         .registerTypeAdapter(Integer::class.java, lenientIntDeserializer)
+        .registerTypeAdapter(OwnerProduct::class.java, ownerProductDeserializer)
+        .registerTypeAdapter(MechanicProduct::class.java, mechanicProductDeserializer)
+        .registerTypeAdapter(CustomerProduct::class.java, customerProductDeserializer)
         .create()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -95,13 +217,19 @@ object ApiClient {
 
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
-            val json = gson.fromJson(raw, JsonObject::class.java)
+            val json = try {
+                gson.fromJson(raw, JsonObject::class.java)
+            } catch (_: Exception) {
+                throw IllegalStateException("Unexpected non-JSON response (${resp.code}) from Apps Script API.")
+            }
+            val okEl = json?.get("ok")?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive
+            val successEl = json?.get("success")?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive
             val isOk = json != null && (
-                (json.has("ok") && json.get("ok").asBoolean) ||
-                    (json.has("success") && json.get("success").asBoolean)
+                (okEl != null && (if (okEl.isBoolean) okEl.asBoolean else okEl.asString.equals("true", ignoreCase = true))) ||
+                    (successEl != null && (if (successEl.isBoolean) successEl.asBoolean else successEl.asString.equals("true", ignoreCase = true)))
                 )
             if (!isOk) {
-                val msg = json?.get("error")?.takeIf { !it.isJsonNull }?.asString
+                val msg = json?.get("error")?.takeIf { it.isJsonPrimitive }?.asString
                     ?: "Server error (${resp.code})"
                 throw IllegalStateException(msg)
             }
@@ -169,8 +297,14 @@ object ApiClient {
 
     suspend fun getOwnerDashboard(): Pair<DashboardSummary, List<OwnerProduct>> {
         val json = postAction(mapOf("action" to "getOwnerDashboard"))
-        val summary = gson.fromJson(json.getAsJsonObject("summary"), DashboardSummary::class.java) ?: DashboardSummary()
-        val arr = json.getAsJsonArray("lowStockProducts")
+        val summaryObj = json.get("summary")?.takeIf { it.isJsonObject }?.asJsonObject
+        val summary = if (summaryObj != null) {
+            gson.fromJson(summaryObj, DashboardSummary::class.java) ?: DashboardSummary()
+        } else {
+            DashboardSummary()
+        }
+        val arr = json.get("lowStockProducts")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: json.get("low_stock_products")?.takeIf { it.isJsonArray }?.asJsonArray
         val type = object : TypeToken<List<OwnerProduct>>() {}.type
         val lowStock: List<OwnerProduct> = if (arr != null) gson.fromJson(arr, type) ?: emptyList() else emptyList()
         return summary to lowStock
@@ -178,13 +312,52 @@ object ApiClient {
 
     suspend fun getOwnerProducts(): List<OwnerProduct> {
         val json = postAction(mapOf("action" to "getOwnerProducts"))
-        val arr = json.getAsJsonArray("products") ?: return emptyList()
+        val arr = json.get("products")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: json.get("items")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: json.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return emptyList()
         val type = object : TypeToken<List<OwnerProduct>>() {}.type
         return gson.fromJson(arr, type) ?: emptyList()
     }
 
     suspend fun saveProduct(product: OwnerProduct): OwnerProduct {
-        val json = postAction(mapOf("action" to "saveProduct", "product" to product))
+        val productPayload = mapOf(
+            "Product_ID" to product.Product_ID,
+            "productId" to product.Product_ID,
+            "product_id" to product.Product_ID,
+            "Product_Name" to product.Product_Name,
+            "productName" to product.Product_Name,
+            "product_name" to product.Product_Name,
+            "SKU" to product.SKU,
+            "sku" to product.SKU,
+            "Category" to product.Category,
+            "category" to product.Category,
+            "Brand" to product.Brand,
+            "brand" to product.Brand,
+            "MRP" to product.MRP,
+            "mrp" to product.MRP,
+            "Retail_Price" to product.Retail_Price,
+            "retailPrice" to product.Retail_Price,
+            "retail_price" to product.Retail_Price,
+            "Mechanic_Price" to product.Mechanic_Price,
+            "mechanicPrice" to product.Mechanic_Price,
+            "mechanic_price" to product.Mechanic_Price,
+            "Purchase_Price" to product.Purchase_Price,
+            "purchasePrice" to product.Purchase_Price,
+            "purchase_price" to product.Purchase_Price,
+            "Current_Stock" to product.Current_Stock,
+            "currentStock" to product.Current_Stock,
+            "current_stock" to product.Current_Stock,
+            "Minimum_Stock" to product.Minimum_Stock,
+            "minimumStock" to product.Minimum_Stock,
+            "minimum_stock" to product.Minimum_Stock,
+            "Status" to product.Status,
+            "status" to product.Status,
+            "Image_URL" to product.Image_URL,
+            "imageUrl" to product.Image_URL,
+            "image_url" to product.Image_URL
+        )
+        val json = postAction(mapOf("action" to "saveProduct", "product" to productPayload))
         val savedObj = json.getAsJsonObject("product")
         return if (savedObj != null) {
             gson.fromJson(savedObj, OwnerProduct::class.java) ?: product
@@ -192,6 +365,8 @@ object ApiClient {
             product
         }
     }
+
+    suspend fun updateProduct(product: OwnerProduct): OwnerProduct = saveProduct(product)
 
     suspend fun uploadProductImage(fileName: String, mimeType: String, imageBase64: String): String {
         val json = postAction(

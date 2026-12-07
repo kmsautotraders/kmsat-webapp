@@ -85,7 +85,19 @@ data class OwnerProduct(
     val Status: String = "ACTIVE",
     @SerializedName("Image_URL", alternate = ["imageUrl", "image_url", "Image URL"])
     val Image_URL: String = ""
-)
+) {
+    val productId: String get() = Product_ID
+    val productName: String get() = Product_Name
+    val sku: String get() = SKU
+    val category: String get() = Category
+    val mrp: Double get() = MRP
+    val retailPrice: Double get() = Retail_Price
+    val mechanicPrice: Double get() = Mechanic_Price
+    val purchasePrice: Double get() = Purchase_Price
+    val currentStock: Int get() = Current_Stock
+    val minimumStock: Int get() = Minimum_Stock
+    val imageUrl: String get() = Image_URL
+}
 
 data class DashboardSummary(
     val totalProducts: Int = 0,

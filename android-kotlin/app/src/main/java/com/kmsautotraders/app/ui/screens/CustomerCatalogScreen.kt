@@ -1,24 +1,69 @@
 package com.kmsautotraders.app.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.kmsautotraders.app.data.ApiClient
 import com.kmsautotraders.app.data.CustomerProduct
 import java.util.Locale
+
+@Composable
+internal fun ProductThumbImage(
+    imageUrl: String,
+    contentDescription: String,
+    size: Dp = 56.dp,
+    cornerRadius: Dp = 12.dp,
+    contentScale: ContentScale = ContentScale.Crop
+) {
+    val candidates = remember(imageUrl) { ApiClient.getProductImageCandidates(imageUrl) }
+    var candidateIndex by remember(imageUrl) { mutableIntStateOf(0) }
+    val activeUrl = candidates.getOrNull(candidateIndex).orEmpty()
+
+    if (activeUrl.isNotBlank()) {
+        AsyncImage(
+            model = activeUrl,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            onError = { candidateIndex += 1 },
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(Color.White)
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Default.Inventory2,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -27,12 +72,16 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
     var products by remember { mutableStateOf<List<CustomerProduct>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(query) {
+    LaunchedEffect(query, refreshNonce) {
         loading = true
         error = null
         try {
-            products = ApiClient.getCustomerProducts(query = query)
+            products = ApiClient.getCustomerProducts(
+                query = query,
+                bypassCache = refreshNonce > 0
+            )
         } catch (e: Exception) {
             error = e.message ?: "Failed to load catalog"
         } finally {
@@ -47,6 +96,11 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { refreshNonce += 1 }, enabled = !loading) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Catalog")
                     }
                 }
             )
@@ -73,7 +127,14 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
                 loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
+                error != null -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(error!!, color = MaterialTheme.colorScheme.error)
+                    OutlinedButton(onClick = { refreshNonce += 1 }) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry")
+                    }
+                }
                 products.isEmpty() -> Text("No matching spare parts found.")
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(products, key = { index, item -> "${item.productId.ifBlank { item.sku }}_$index" }) { _, item ->
@@ -88,16 +149,12 @@ fun CustomerCatalogScreen(onBack: () -> Unit) {
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (item.imageUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = item.imageUrl,
-                                        contentDescription = item.productName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                    )
-                                }
+                                ProductThumbImage(
+                                    imageUrl = item.imageUrl,
+                                    contentDescription = item.productName,
+                                    size = 56.dp,
+                                    cornerRadius = 12.dp
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.productName, fontWeight = FontWeight.Bold)
                                     Text(

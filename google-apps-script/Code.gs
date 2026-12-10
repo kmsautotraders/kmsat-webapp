@@ -1,6 +1,6 @@
 /**
  * KMS AUTO TRADERS — Two Wheeler Spare Parts Stock Management System
- * Google Apps Script Secure Backend (Code.gs v4.0)
+ * Google Apps Script Secure Backend (Code.gs v4.1)
  *
  * Architecture:
  * - Google Sheets acts as the private database (never shared publicly).
@@ -14,7 +14,7 @@
  *   optional pagination, and execution-time monitoring).
  */
 
-var API_VERSION = '4.0';
+var API_VERSION = '4.1';
 var SAFE_EXECUTION_BUDGET_MS = 35000;
 var PRODUCTS_CACHE_TTL_SEC = 120;
 var PRODUCTS_CACHE_MAX_CHUNK_BYTES = 80000;
@@ -508,7 +508,8 @@ function resolveUpdatedPrice_(obj, keys, existingVal) {
   return parsed;
 }
 
-function formatOwnerProductRecord_(p) {
+function formatOwnerProductRecord_(p, opts) {
+  var omitImages = Boolean(opts && opts.omitImages);
   var pid = String(pickProductField_(p, ['Product_ID', 'productId', 'product_id']) || '').trim();
   var name = String(pickProductField_(p, ['Product_Name', 'productName', 'product_name']) || pid).trim();
   var sku = String(pickProductField_(p, ['SKU', 'sku']) || '').trim();
@@ -522,7 +523,7 @@ function formatOwnerProductRecord_(p) {
   var minimumStockRaw = parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']));
   var minimumStock = minimumStockRaw !== null ? Math.max(0, Math.floor(minimumStockRaw)) : 5;
   var status = String(pickProductField_(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
-  var imageUrl = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
+  var imageUrl = omitImages ? '' : sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
   var zohoItemId = String(pickProductField_(p, ['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id']) || '').trim();
 
   var out = {
@@ -552,7 +553,16 @@ function formatOwnerProductRecord_(p) {
     currentStock: currentStock,
     minimumStock: minimumStock,
     status: status,
-    imageUrl: imageUrl
+    imageUrl: imageUrl,
+    product_id: pid,
+    product_name: name,
+    retail_price: retailPrice,
+    mechanic_price: mechanicPrice,
+    purchase_price: purchasePrice,
+    current_stock: currentStock,
+    minimum_stock: minimumStock,
+    image_url: imageUrl,
+    zoho_item_id: zohoItemId
   };
   if (p && p._rowNumber !== undefined) {
     out._rowNumber = p._rowNumber;
@@ -681,7 +691,7 @@ function doGet(e) {
   var monitor = resetExecutionContext_('GET:' + (action || page || 'index'), Date.now());
 
   try {
-    var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '4.0';
+    var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '4.1';
 
     // 1. Preserve API routing (?page=api&action=health and ?action=health, products, search, authStatus)
     if (action === 'health' || (page === 'api' && action === 'health')) {
@@ -705,6 +715,9 @@ function doGet(e) {
         return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
       }
       return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Products API handler not found.' }));
+    }
+    if (action === 'getOwnerDashboard') {
+      return sendJson(handleOwnerDashboard(String(params.token || '').trim(), params));
     }
     if (action === 'getOwnerProducts') {
       return sendJson(handleOwnerProducts(String(params.token || '').trim(), params));
@@ -842,7 +855,7 @@ function doPost(e) {
       case 'getMechanicProducts':
         return jsonResponse(handleMechanicProducts(token, body));
       case 'getOwnerDashboard':
-        return jsonResponse(handleOwnerDashboard(token));
+        return jsonResponse(handleOwnerDashboard(token, body));
       case 'getOwnerProducts':
         return jsonResponse(handleOwnerProducts(token, body));
       case 'saveProduct':
@@ -961,7 +974,12 @@ function handleAuthStatus() {
   var ownerExists = users.some(function (u) {
     return String(u.Role).toUpperCase() === 'OWNER' && String(u.Active).toUpperCase() !== 'FALSE';
   });
-  return attachTimingMeta_({ ok: true, ownerConfigured: ownerExists }, mon);
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    ownerConfigured: ownerExists,
+    ownerExists: ownerExists
+  }, mon);
 }
 
 function handleClaimOwner(body) {
@@ -1006,14 +1024,13 @@ function handleClaimOwner(body) {
 
 function handleLogin(body) {
   var mon = createExecMonitor_('login');
-  ensureSheet(SHEETS.USERS);
   var username = String(body.username || '').trim().toLowerCase();
   var password = String(body.password || '');
   var expectedRole = String(body.expectedRole || '').trim().toUpperCase();
   if (!username || !password) {
     return attachTimingMeta_({ ok: false, error: 'Username and password are required.' }, mon);
   }
-  var users = readSheetObjects(SHEETS.USERS);
+  var users = readSheetDataBundle_(SHEETS.USERS).objects;
   var found = null;
   for (var i = 0; i < users.length; i++) {
     if (String(users[i].Username).trim().toLowerCase() === username) {
@@ -1119,12 +1136,18 @@ function handleApiProducts(searchQuery, req) {
       currentStock: stock,
       minimumStock: minStock,
       status: status,
-      imageUrl: imageUrl
+      imageUrl: imageUrl,
+      product_id: pid || name,
+      product_name: name,
+      retail_price: retailNum,
+      current_stock: stock,
+      minimum_stock: minStock,
+      image_url: imageUrl
     });
   }
 
   var paged = paginateItems_(out, req);
-  var resp = { ok: true, total: paged.total, products: paged.items };
+  var resp = { ok: true, version: API_VERSION, total: paged.total, products: paged.items };
   if (paged.pagination) {
     resp.pagination = paged.pagination;
   }
@@ -1147,6 +1170,7 @@ function handleCustomerProducts(body) {
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
     if (String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var pid = String(p.Product_ID || '').trim();
     var name = String(p.Product_Name || p.Product_ID || '').trim();
     var sku = String(p.SKU || '').trim();
     var cat = String(p.Category || '').trim();
@@ -1159,21 +1183,39 @@ function handleCustomerProducts(body) {
     }
     var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
     var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
+    var mrp = Math.max(0, parseSheetNumericValue_(p.MRP) || 0);
+    var retailPrice = Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
+    var avail = computeAvailabilityStatus(stock, minStock, p.Status);
+    var img = sanitizeImageUrl(p.Image_URL);
     out.push({
-      productId: String(p.Product_ID || ''),
+      productId: pid,
       productName: name,
       sku: sku,
       category: cat,
-      mrp: Math.max(0, parseSheetNumericValue_(p.MRP) || 0),
-      retailPrice: Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0),
+      mrp: mrp,
+      retailPrice: retailPrice,
       availableQty: stock,
-      availabilityStatus: computeAvailabilityStatus(stock, minStock, p.Status),
-      imageUrl: sanitizeImageUrl(p.Image_URL)
+      availabilityStatus: avail,
+      imageUrl: img,
+      Product_ID: pid,
+      Product_Name: name,
+      SKU: sku,
+      Category: cat,
+      MRP: mrp,
+      Retail_Price: retailPrice,
+      Current_Stock: stock,
+      Image_URL: img,
+      product_id: pid,
+      product_name: name,
+      retail_price: retailPrice,
+      available_qty: stock,
+      availability_status: avail,
+      image_url: img
     });
   }
 
   var paged = paginateItems_(out, body);
-  var resp = { ok: true, total: paged.total, products: paged.items };
+  var resp = { ok: true, version: API_VERSION, total: paged.total, products: paged.items };
   if (paged.pagination) {
     resp.pagination = paged.pagination;
   }
@@ -1198,6 +1240,7 @@ function handleMechanicProducts(token, body) {
   for (var i = 0; i < products.length; i++) {
     var p = products[i];
     if (String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var pid = String(p.Product_ID || '').trim();
     var name = String(p.Product_Name || p.Product_ID || '').trim();
     var sku = String(p.SKU || '').trim();
     var cat = String(p.Category || '').trim();
@@ -1210,25 +1253,47 @@ function handleMechanicProducts(token, body) {
     }
     var parsedMech = parseSheetNumericValue_(p.Mechanic_Price);
     var hasMech = parsedMech !== null && parsedMech > 0;
+    var mechPrice = parsedMech !== null ? Math.max(0, parsedMech) : 0;
+    var mrp = Math.max(0, parseSheetNumericValue_(p.MRP) || 0);
+    var retailPrice = Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
     var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
     var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
+    var avail = computeAvailabilityStatus(stock, minStock, p.Status);
+    var img = sanitizeImageUrl(p.Image_URL);
     out.push({
-      productId: String(p.Product_ID || ''),
+      productId: pid,
       productName: name,
       sku: sku,
       category: cat,
-      mrp: Math.max(0, parseSheetNumericValue_(p.MRP) || 0),
-      retailPrice: Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0),
-      mechanicPrice: parsedMech !== null ? Math.max(0, parsedMech) : 0,
+      mrp: mrp,
+      retailPrice: retailPrice,
+      mechanicPrice: mechPrice,
       mechanicPriceMissing: !hasMech,
       currentStock: stock,
-      availabilityStatus: computeAvailabilityStatus(stock, minStock, p.Status),
-      imageUrl: sanitizeImageUrl(p.Image_URL)
+      availabilityStatus: avail,
+      imageUrl: img,
+      Product_ID: pid,
+      Product_Name: name,
+      SKU: sku,
+      Category: cat,
+      MRP: mrp,
+      Retail_Price: retailPrice,
+      Mechanic_Price: mechPrice,
+      Current_Stock: stock,
+      Image_URL: img,
+      product_id: pid,
+      product_name: name,
+      retail_price: retailPrice,
+      mechanic_price: mechPrice,
+      mechanic_price_missing: !hasMech,
+      current_stock: stock,
+      availability_status: avail,
+      image_url: img
     });
   }
 
   var paged = paginateItems_(out, body);
-  var resp = { ok: true, total: paged.total, products: paged.items };
+  var resp = { ok: true, version: API_VERSION, total: paged.total, products: paged.items };
   if (paged.pagination) {
     resp.pagination = paged.pagination;
   }
@@ -1245,6 +1310,7 @@ function handleOwnerProducts(token, req) {
 
   var q = String((req && (req.query || req.q)) || '').trim().toLowerCase();
   var category = String((req && req.category) || '').trim().toLowerCase();
+  var omitImages = Boolean(req && (req.omitImages === true || req.omitImages === 'true'));
   var filtered = rawProducts;
   if (q || (category && category !== 'all')) {
     filtered = [];
@@ -1260,12 +1326,12 @@ function handleOwnerProducts(token, req) {
     }
   }
 
-  var formatted = filtered.map(function (p) {
-    return formatOwnerProductRecord_(p);
+  var paged = paginateItems_(filtered, req);
+  var formatted = paged.items.map(function (p) {
+    return formatOwnerProductRecord_(p, { omitImages: omitImages });
   });
 
-  var paged = paginateItems_(formatted, req);
-  var resp = { ok: true, total: paged.total, products: paged.items };
+  var resp = { ok: true, version: API_VERSION, total: paged.total, products: formatted };
   if (paged.pagination) {
     resp.pagination = paged.pagination;
   }
@@ -1780,10 +1846,16 @@ function handleGetStockMovements(token) {
   return attachTimingMeta_({ ok: true, movements: readSheetObjects(SHEETS.STOCK_MOVEMENTS).reverse() }, mon);
 }
 
-function handleOwnerDashboard(token) {
+function handleOwnerDashboard(token, req) {
   var mon = createExecMonitor_('handleOwnerDashboard');
   verifyToken(token, ['OWNER']);
-  var products = readSheetObjects(SHEETS.PRODUCTS);
+  var bypassCache = shouldBypassProductCache_(req);
+  var summaryOnly = Boolean(req && (req.summaryOnly === true || req.summaryOnly === 'true'));
+  var omitImages = Boolean(req && (req.omitImages === true || req.omitImages === 'true'));
+  var rawLowStockLimit = req && req.lowStockLimit !== undefined ? Number(req.lowStockLimit) : NaN;
+  var lowStockLimit = isFinite(rawLowStockLimit) && rawLowStockLimit >= 0 ? Math.floor(rawLowStockLimit) : 0;
+
+  var products = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: bypassCache });
   var sales = readSheetObjects(SHEETS.SALES);
   var purchases = readSheetObjects(SHEETS.PURCHASES);
   mon.assertBudget('reading dashboard sheets');
@@ -1803,26 +1875,31 @@ function handleOwnerDashboard(token) {
   });
 
   var lowStock = [];
+  var lowStockCount = 0;
   var totalUnits = 0;
   var stockCostValue = 0;
   var stockRetailValue = 0;
-  products.forEach(function (p) {
+  for (var i = 0; i < products.length; i++) {
+    var p = products[i];
     var cur = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
     var min = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
     totalUnits += cur;
     stockCostValue += cur * Math.max(0, parseSheetNumericValue_(p.Purchase_Price) || 0);
     stockRetailValue += cur * Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
     if (cur <= min && String(p.Status || 'ACTIVE').toUpperCase() !== 'INACTIVE') {
-      lowStock.push(formatOwnerProductRecord_(p));
+      lowStockCount++;
+      if (!summaryOnly && (lowStockLimit === 0 || lowStock.length < lowStockLimit)) {
+        lowStock.push(formatOwnerProductRecord_(p, { omitImages: omitImages }));
+      }
     }
-  });
+  }
 
   return attachTimingMeta_({
     ok: true,
     summary: {
       totalProducts: products.length,
       totalUnits: totalUnits,
-      lowStockCount: lowStock.length,
+      lowStockCount: lowStockCount,
       stockCostValue: stockCostValue,
       stockRetailValue: stockRetailValue,
       dailySales: dailySales,
@@ -2123,7 +2200,20 @@ function appendRowsBulk_(sheetName, objects) {
 function sanitizeImageUrl(rawUrl) {
   var u = String(rawUrl || '').trim();
   if (!u) return '';
+  if (u.indexOf('https://drive.google.com/') === 0 || u.indexOf('http://drive.google.com/') === 0) {
+    var fileMatch = u.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (fileMatch && fileMatch[1]) {
+      return 'https://drive.google.com/thumbnail?id=' + fileMatch[1] + '&sz=w800';
+    }
+    var idMatch = u.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    if (idMatch && idMatch[1] && u.indexOf('/thumbnail') === -1) {
+      return 'https://drive.google.com/thumbnail?id=' + idMatch[1] + '&sz=w800';
+    }
+  }
   if (u.indexOf('https://') === 0 || u.indexOf('http://') === 0) {
+    return u;
+  }
+  if (u.indexOf('/uploads/') === 0 || u.indexOf('/src/assets/images/') === 0 || u.indexOf('/api/products/zoho-image/') === 0) {
     return u;
   }
   return '';
@@ -2132,31 +2222,114 @@ function sanitizeImageUrl(rawUrl) {
 function handleUploadProductImage(token, body) {
   var mon = createExecMonitor_('handleUploadProductImage');
   verifyToken(token, ['OWNER']);
-  var base64Data = String(body.imageBase64 || '').trim();
-  var mimeType = String(body.mimeType || 'image/jpeg').trim().toLowerCase();
-  var fileName = String(body.fileName || ('part-' + Date.now() + '.jpg')).replace(/[^a-zA-Z0-9._-]/g, '_');
 
+  var rawBase64 = String((body && body.imageBase64) || '').trim();
+  if (rawBase64.indexOf('data:') === 0 && rawBase64.indexOf(';base64,') !== -1) {
+    rawBase64 = rawBase64.slice(rawBase64.indexOf(';base64,') + 8).trim();
+  }
+  var base64Data = rawBase64.replace(/\s+/g, '');
+
+  var rawMime = String((body && body.mimeType) || 'image/jpeg').trim().toLowerCase();
+  var mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   var allowed = ['image/jpeg', 'image/png', 'image/webp'];
   if (allowed.indexOf(mimeType) === -1) {
-    return attachTimingMeta_({ ok: false, error: 'Only JPEG, PNG, or WEBP images are allowed.' }, mon);
+    return attachTimingMeta_({ ok: false, error: 'Only JPG, JPEG, PNG, or WEBP images are allowed.' }, mon);
   }
   if (!base64Data) {
     return attachTimingMeta_({ ok: false, error: 'Empty image payload.' }, mon);
   }
 
   var bytes = Utilities.base64Decode(base64Data);
+  if (!bytes || bytes.length === 0) {
+    return attachTimingMeta_({ ok: false, error: 'Uploaded image file is empty.' }, mon);
+  }
+  if (bytes.length > 5 * 1024 * 1024) {
+    return attachTimingMeta_({ ok: false, error: 'Image must be smaller than 5 MB.' }, mon);
+  }
+
+  var ext = mimeType === 'image/png' ? 'png' : (mimeType === 'image/webp' ? 'webp' : 'jpg');
+  var productId = String((body && (body.productId || body.Product_ID)) || '').trim();
+  var updateSheet = !(body && (body.updateSheet === false || body.updateSheet === 'false'));
+
+  var sheet = null;
+  var imageCol = 0;
+  var targetRow = null;
+  if (updateSheet && productId) {
+    var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+    sheet = bundle.sheet;
+    imageCol = findHeaderColNumber_(bundle.headers, 'Image_URL');
+    if (imageCol <= 0) {
+      return attachTimingMeta_({ ok: false, error: 'Image_URL column missing in PRODUCTS sheet.' }, mon);
+    }
+    var targetUpper = productId.toUpperCase();
+    var fallbackMatch = null;
+    for (var i = 0; i < bundle.objects.length; i++) {
+      var rowPid = String(bundle.objects[i].Product_ID || '').trim();
+      if (!rowPid) continue;
+      if (rowPid === productId) {
+        targetRow = bundle.objects[i];
+        break;
+      }
+      if (!fallbackMatch && rowPid.toUpperCase() === targetUpper) {
+        fallbackMatch = bundle.objects[i];
+      }
+    }
+    if (!targetRow) targetRow = fallbackMatch;
+    if (!targetRow) {
+      return attachTimingMeta_({ ok: false, error: 'Matching product not found for Product_ID: ' + productId }, mon);
+    }
+    productId = String(targetRow.Product_ID || productId).trim();
+  }
+
+  var safePid = productId ? productId.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+  var requestedName = String((body && body.fileName) || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+  var fileName = safePid
+    ? (safePid + '.' + ext)
+    : (requestedName || ('part-' + Date.now() + '.' + ext));
+
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
   var folders = DriveApp.getFoldersByName('KMS_PRODUCT_IMAGES');
   var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder('KMS_PRODUCT_IMAGES');
-  var existingFiles = folder.getFilesByName(fileName);
-  while (existingFiles.hasNext()) {
-    existingFiles.next().setTrashed(true);
+
+  if (safePid) {
+    var extsToClear = ['jpg', 'jpeg', 'png', 'webp'];
+    for (var eIdx = 0; eIdx < extsToClear.length; eIdx++) {
+      var oldIter = folder.getFilesByName(safePid + '.' + extsToClear[eIdx]);
+      while (oldIter.hasNext()) {
+        oldIter.next().setTrashed(true);
+      }
+    }
+  } else {
+    var existingFiles = folder.getFilesByName(fileName);
+    while (existingFiles.hasNext()) {
+      existingFiles.next().setTrashed(true);
+    }
   }
+
   var file = folder.createFile(blob);
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
 
-  var imageUrl = 'https://drive.google.com/thumbnail?id=' + file.getId() + '&sz=w800';
-  return attachTimingMeta_({ ok: true, imageUrl: imageUrl, fileId: file.getId() }, mon);
+  var fileId = file.getId();
+  var imageUrl = 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w800';
+  var sheetUpdated = false;
+
+  if (targetRow && sheet && imageCol > 0) {
+    sheet.getRange(targetRow._rowNumber, imageCol).setValue(imageUrl);
+    getExecutionContext_().sheetWrites++;
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+    sheetUpdated = true;
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    imageUrl: imageUrl,
+    fileId: fileId,
+    folderId: folder.getId(),
+    folderName: 'KMS_PRODUCT_IMAGES',
+    fileName: fileName,
+    productId: productId,
+    sheetUpdated: sheetUpdated
+  }, mon);
 }
 
 /* -------------------- BATCH PAYLOAD VALIDATION & HANDLERS -------------------- */

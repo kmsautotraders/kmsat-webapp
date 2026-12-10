@@ -21,13 +21,19 @@ android {
         applicationId = "com.kmsautotraders.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "4.1.0"
 
-        // Set APPS_SCRIPT_URL in local.properties (never commit private URLs or sheet credentials)
-        val scriptUrl = localProps.getProperty("APPS_SCRIPT_URL")
-            ?: "https://script.google.com/macros/s/REPLACE_WITH_YOUR_DEPLOYMENT_ID/exec"
+        // Set APPS_SCRIPT_URL in local.properties (or CI env); defaults to verified KMS AUTO TRADERS v4.1 deployment
+        val scriptUrl = (localProps.getProperty("APPS_SCRIPT_URL")
+            ?: System.getenv("APPS_SCRIPT_URL")
+            ?: "https://script.google.com/macros/s/AKfycbxQIHTnsirUysuKt4wSwwqYMA8_gPaLDxFbKvkgmtocW3t-qTe-8UgJAHcKNcsr3Vnl/exec").trim()
+        val webAppBaseUrl = (localProps.getProperty("WEB_APP_BASE_URL")
+            ?: System.getenv("WEB_APP_BASE_URL")
+            ?: "").trim().trimEnd('/')
         buildConfigField("String", "APPS_SCRIPT_URL", "\"$scriptUrl\"")
+        buildConfigField("String", "WEB_APP_BASE_URL", "\"$webAppBaseUrl\"")
+        buildConfigField("String", "API_VERSION", "\"4.1\"")
     }
 
     buildTypes {

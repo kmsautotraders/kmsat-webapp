@@ -26,6 +26,8 @@ object ApiClient {
                 prim.isString -> {
                     val cleaned = prim.asString
                         .replace("₹", "")
+                        .replace("INR", "", ignoreCase = true)
+                        .replace("Rs.", "", ignoreCase = true)
                         .replace(",", "")
                         .trim()
                     cleaned.toDoubleOrNull()?.let { if (it.isFinite()) it else 0.0 } ?: 0.0
@@ -86,6 +88,64 @@ object ApiClient {
         return fallback
     }
 
+    private val driveFileIdRegex = Regex("""/file/d/([a-zA-Z0-9_-]+)""")
+    private val driveQueryIdRegex = Regex("""[?&]id=([a-zA-Z0-9_-]+)""")
+    private val lh3FileIdRegex = Regex("""^https?://lh3\.googleusercontent\.com/d/([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE)
+
+    fun normalizeProductImageUrl(raw: String): String {
+        val u = raw.trim()
+        if (u.isEmpty()) return ""
+        if (u.startsWith("https://drive.google.com/", ignoreCase = true) ||
+            u.startsWith("http://drive.google.com/", ignoreCase = true)
+        ) {
+            val fileId = driveFileIdRegex.find(u)?.groupValues?.getOrNull(1)
+                ?: driveQueryIdRegex.find(u)?.takeIf { !u.contains("/thumbnail", ignoreCase = true) }?.groupValues?.getOrNull(1)
+            if (!fileId.isNullOrBlank()) {
+                return "https://drive.google.com/thumbnail?id=$fileId&sz=w800"
+            }
+        }
+        if (u.startsWith("https://", ignoreCase = true) || u.startsWith("http://", ignoreCase = true)) {
+            return u
+        }
+        if (u.startsWith("/")) {
+            val base = BuildConfig.WEB_APP_BASE_URL.trim().trimEnd('/')
+            return if (base.startsWith("https://", ignoreCase = true) || base.startsWith("http://", ignoreCase = true)) {
+                "$base$u"
+            } else {
+                ""
+            }
+        }
+        return ""
+    }
+
+    fun getProductImageCandidates(raw: String): List<String> {
+        val u = raw.trim()
+        if (u.isEmpty()) return emptyList()
+        if (u.startsWith("https://drive.google.com/", ignoreCase = true) ||
+            u.startsWith("http://drive.google.com/", ignoreCase = true)
+        ) {
+            val fileId = driveFileIdRegex.find(u)?.groupValues?.getOrNull(1)
+                ?: driveQueryIdRegex.find(u)?.groupValues?.getOrNull(1)
+            if (!fileId.isNullOrBlank()) {
+                return listOf(
+                    "https://drive.google.com/thumbnail?id=$fileId&sz=w800",
+                    "https://lh3.googleusercontent.com/d/$fileId=w800",
+                    "https://drive.google.com/uc?export=view&id=$fileId"
+                ).distinct()
+            }
+        }
+        val lh3Id = lh3FileIdRegex.find(u)?.groupValues?.getOrNull(1)
+        if (!lh3Id.isNullOrBlank()) {
+            return listOf(
+                u,
+                "https://drive.google.com/thumbnail?id=$lh3Id&sz=w800",
+                "https://drive.google.com/uc?export=view&id=$lh3Id"
+            ).distinct()
+        }
+        val normalized = normalizeProductImageUrl(u)
+        return if (normalized.isNotBlank()) listOf(normalized) else emptyList()
+    }
+
     private fun extractPrice(obj: JsonObject, keys: List<String>, fallback: Double = 0.0): Double {
         var zeroSeen = false
         for (key in keys) {
@@ -127,7 +187,7 @@ object ApiClient {
             Current_Stock = extractStock(obj, listOf("Current_Stock", "currentStock", "current_stock", "Current Stock")),
             Minimum_Stock = extractStock(obj, listOf("Minimum_Stock", "minimumStock", "minimum_stock", "Minimum Stock"), 5),
             Status = extractString(obj, listOf("Status", "status"), "ACTIVE").uppercase().let { if (it == "INACTIVE") "INACTIVE" else "ACTIVE" },
-            Image_URL = extractString(obj, listOf("Image_URL", "imageUrl", "image_url", "Image URL"))
+            Image_URL = normalizeProductImageUrl(extractString(obj, listOf("Image_URL", "imageUrl", "image_url", "Image URL")))
         )
     }
 
@@ -152,7 +212,7 @@ object ApiClient {
             mechanicPriceMissing = missingFlag,
             currentStock = stock,
             availabilityStatus = extractString(obj, listOf("availabilityStatus", "Stock_Availability", "availability_status"), if (stock > 0) "In Stock" else "Out of Stock"),
-            imageUrl = extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL"))
+            imageUrl = normalizeProductImageUrl(extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL")))
         )
     }
 
@@ -171,7 +231,7 @@ object ApiClient {
             retailPrice = extractPrice(obj, listOf("retailPrice", "retail_price", "Retail_Price", "Retail Price")),
             availableQty = qty,
             availabilityStatus = extractString(obj, listOf("availabilityStatus", "Stock_Availability", "availability_status"), if (qty > 0) "In Stock" else "Out of Stock"),
-            imageUrl = extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL"))
+            imageUrl = normalizeProductImageUrl(extractString(obj, listOf("imageUrl", "Image_URL", "image_url", "Image URL")))
         )
     }
 
@@ -187,8 +247,8 @@ object ApiClient {
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -203,11 +263,16 @@ object ApiClient {
     }
 
     private suspend fun postAction(payload: Map<String, Any?>): JsonObject = withContext(Dispatchers.IO) {
-        val url = BuildConfig.APPS_SCRIPT_URL
-        require(url.startsWith("https://script.google.com/")) {
-            "Configure APPS_SCRIPT_URL in local.properties before running."
+        val url = BuildConfig.APPS_SCRIPT_URL.trim()
+        require(
+            url.startsWith("https://script.google.com/") &&
+                url.endsWith("/exec") &&
+                !url.contains("REPLACE_WITH_YOUR_DEPLOYMENT_ID")
+        ) {
+            "Configure valid Apps Script /exec APPS_SCRIPT_URL in local.properties before running."
         }
         val bodyMap = payload.toMutableMap()
+        bodyMap.putIfAbsent("apiVersion", BuildConfig.API_VERSION)
         currentSession?.token?.let { bodyMap.putIfAbsent("token", it) }
 
         val req = Request.Builder()
@@ -239,7 +304,7 @@ object ApiClient {
 
     suspend fun isOwnerConfigured(): Boolean {
         val json = postAction(mapOf("action" to "authStatus"))
-        return json.get("ownerConfigured")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+        return json.get("ownerConfigured")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asBoolean ?: false
     }
 
     suspend fun claimOwner(username: String, fullName: String, phone: String, password: String): UserSession {
@@ -281,22 +346,52 @@ object ApiClient {
         return session
     }
 
-    suspend fun getCustomerProducts(query: String = "", category: String = "all"): List<CustomerProduct> {
-        val json = postAction(mapOf("action" to "getCustomerProducts", "query" to query, "category" to category))
+    suspend fun getCustomerProducts(
+        query: String = "",
+        category: String = "all",
+        bypassCache: Boolean = false
+    ): List<CustomerProduct> {
+        val payload = mutableMapOf<String, Any?>(
+            "action" to "getCustomerProducts",
+            "query" to query,
+            "category" to category
+        )
+        if (bypassCache) payload["bypassCache"] = true
+        val json = postAction(payload)
         val arr = json.getAsJsonArray("products") ?: return emptyList()
         val type = object : TypeToken<List<CustomerProduct>>() {}.type
         return gson.fromJson(arr, type) ?: emptyList()
     }
 
-    suspend fun getMechanicProducts(query: String = "", category: String = "all"): List<MechanicProduct> {
-        val json = postAction(mapOf("action" to "getMechanicProducts", "query" to query, "category" to category))
+    suspend fun getMechanicProducts(
+        query: String = "",
+        category: String = "all",
+        bypassCache: Boolean = false
+    ): List<MechanicProduct> {
+        val payload = mutableMapOf<String, Any?>(
+            "action" to "getMechanicProducts",
+            "query" to query,
+            "category" to category
+        )
+        if (bypassCache) payload["bypassCache"] = true
+        val json = postAction(payload)
         val arr = json.getAsJsonArray("products") ?: return emptyList()
         val type = object : TypeToken<List<MechanicProduct>>() {}.type
         return gson.fromJson(arr, type) ?: emptyList()
     }
 
-    suspend fun getOwnerDashboard(): Pair<DashboardSummary, List<OwnerProduct>> {
-        val json = postAction(mapOf("action" to "getOwnerDashboard"))
+    suspend fun getOwnerDashboard(
+        summaryOnly: Boolean = false,
+        omitImages: Boolean = false,
+        bypassCache: Boolean = false
+    ): Pair<DashboardSummary, List<OwnerProduct>> {
+        val payload = mutableMapOf<String, Any?>(
+            "action" to "getOwnerDashboard",
+            "summaryOnly" to summaryOnly,
+            "omitImages" to omitImages
+        )
+        if (bypassCache) payload["bypassCache"] = true
+        val json = postAction(payload)
         val summaryObj = json.get("summary")?.takeIf { it.isJsonObject }?.asJsonObject
         val summary = if (summaryObj != null) {
             gson.fromJson(summaryObj, DashboardSummary::class.java) ?: DashboardSummary()
@@ -310,8 +405,18 @@ object ApiClient {
         return summary to lowStock
     }
 
-    suspend fun getOwnerProducts(): List<OwnerProduct> {
-        val json = postAction(mapOf("action" to "getOwnerProducts"))
+    suspend fun getOwnerProducts(
+        page: Int? = null,
+        limit: Int? = null,
+        omitImages: Boolean = false,
+        bypassCache: Boolean = false
+    ): List<OwnerProduct> {
+        val payload = mutableMapOf<String, Any?>("action" to "getOwnerProducts")
+        if (page != null && page >= 1) payload["page"] = page
+        if (limit != null && limit > 0) payload["limit"] = limit
+        if (omitImages) payload["omitImages"] = true
+        if (bypassCache) payload["bypassCache"] = true
+        val json = postAction(payload)
         val arr = json.get("products")?.takeIf { it.isJsonArray }?.asJsonArray
             ?: json.get("items")?.takeIf { it.isJsonArray }?.asJsonArray
             ?: json.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -368,16 +473,43 @@ object ApiClient {
 
     suspend fun updateProduct(product: OwnerProduct): OwnerProduct = saveProduct(product)
 
-    suspend fun uploadProductImage(fileName: String, mimeType: String, imageBase64: String): String {
-        val json = postAction(
-            mapOf(
-                "action" to "uploadProductImage",
-                "fileName" to fileName,
-                "mimeType" to mimeType,
-                "imageBase64" to imageBase64
-            )
+    suspend fun uploadProductImage(
+        productId: String,
+        sku: String = "",
+        fileName: String,
+        mimeType: String,
+        imageBase64: String,
+        updateSheet: Boolean = true
+    ): UploadProductImageResult {
+        val payload = mutableMapOf<String, Any?>(
+            "action" to "uploadProductImage",
+            "productId" to productId,
+            "sku" to sku,
+            "fileName" to fileName,
+            "mimeType" to mimeType,
+            "imageBase64" to imageBase64,
+            "updateSheet" to updateSheet
         )
-        return json.get("imageUrl").asString
+        val json = postAction(payload)
+        val rawUrl = json.get("imageUrl")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        return UploadProductImageResult(
+            imageUrl = normalizeProductImageUrl(rawUrl),
+            fileName = json.get("fileName")?.takeIf { it.isJsonPrimitive }?.asString ?: fileName,
+            driveFileId = (json.get("driveFileId") ?: json.get("fileId"))?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+            folderName = json.get("folderName")?.takeIf { it.isJsonPrimitive }?.asString ?: "KMS_PRODUCT_IMAGES",
+            sheetUpdated = json.get("sheetUpdated")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+        )
+    }
+
+    suspend fun uploadProductImage(fileName: String, mimeType: String, imageBase64: String): String {
+        return uploadProductImage(
+            productId = "",
+            sku = "",
+            fileName = fileName,
+            mimeType = mimeType,
+            imageBase64 = imageBase64,
+            updateSheet = false
+        ).imageUrl
     }
 
     suspend fun deleteProduct(productId: String) {

@@ -32,12 +32,19 @@
     "businessName": "KMS AUTO TRADERS",
     "subtitle": "TWO WHEELER SPARE PARTS STOCK MANAGEMENT SYSTEM",
     "currency": "INR",
-    "appsScriptUrl": "https://script.google.com/macros/s/AKfycbwUZLK80Y-X19iU11tb4--lhj6NIJ5qtn9-Noq0XaErJs97MQXvrUyWNUxg30GOz0VLTA/exec",
+    "appsScriptUrl": "https://script.google.com/macros/s/AKfycbxQIHTnsirUysuKt4wSwwqYMA8_gPaLDxFbKvkgmtocW3t-qTe-8UgJAHcKNcsr3Vnl/exec",
     "customerPointsPer100": 1,
     "mechanicPointsPer100": 2,
-    "pointValueInr": 1
+    "pointValueInr": 1,
+    "updatedAt": "2026-12-07T08:28:55.469Z",
+    "settingsVersion": 1
   },
   "ORDERS": [],
   "CUSTOMER_SEARCHES": [],
-  "REVOKED_TOKENS": []
+  "REVOKED_TOKENS": [
+    {
+      "jti": "5c866161-05c8-4f02-9c60-13186021db5a",
+      "exp": 1797174764414
+    }
+  ]
 }

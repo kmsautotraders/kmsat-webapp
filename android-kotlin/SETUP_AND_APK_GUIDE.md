@@ -9,30 +9,29 @@
 
 ---
 
-## 2. Step-by-Step Google Sheets & Apps Script Setup
-1. Open [Google Sheets](https://sheets.google.com) signed in as your business Google account (`kmsautotraders@gmail.com`) and create a blank spreadsheet named **KMS AUTO TRADERS DB**.
-2. Keep the spreadsheet **Private** (do NOT set Share to "Anyone with the link can edit").
-3. Click **Extensions -> Apps Script**.
-4. Delete any starter code in `Code.gs` and paste the complete `/google-apps-script/Code.gs` file from this repository.
-5. Click **Save** (`Ctrl+S`), then select `setupSheets` from the function dropdown at the top and click **Run**.
-   - Approve the one-time authorization prompt ("Advanced -> Go to KMS Auto Traders -> Allow").
-   - Verify your spreadsheet now has all 7 formatted tabs: `PRODUCTS`, `USERS`, `PURCHASES`, `SALES`, `SALE_ITEMS`, `STOCK_MOVEMENTS`, `SETTINGS`.
-6. Click **Deploy -> New deployment**:
-   - Type: **Web app**
-   - Execute as: **Me** (`kmsautotraders@gmail.com`)
-   - Who has access: **Anyone**
-   - Click **Deploy** and copy the **Web app URL** (`https://script.google.com/macros/s/.../exec`).
+## 2. Safe Google Apps Script Upgrade (v4.1) — Existing Sheet (445 Products)
+> **CRITICAL:** If your spreadsheet already contains your 445 products, **DO NOT** run `setupSheets` or clear/reset the sheet! Upgrading `Code.gs` only replaces script logic and preserves every existing row, price, stock quantity, and image URL.
+
+1. Open your existing **KMS AUTO TRADERS DB** Google Sheet (`kmsautotraders@gmail.com`).
+2. Click **Extensions -> Apps Script**.
+3. Replace the contents of `Code.gs` with the complete `/google-apps-script/Code.gs` (**v4.1**) file and click **Save** (`Ctrl+S`).
+4. Click **Deploy -> Manage deployments -> Edit (pencil icon) -> Version: New version -> Deploy**.
+   - Keeping **Manage deployments -> Edit** preserves your existing `/exec` deployment URL:
+     `https://script.google.com/macros/s/AKfycbxQIHTnsirUysuKt4wSwwqYMA8_gPaLDxFbKvkgmtocW3t-qTe-8UgJAHcKNcsr3Vnl/exec`
+5. Verify `?page=api&action=health` returns `"version":"4.1"`.
+
+*(Only for a brand-new empty spreadsheet: run `setupSheets` once after pasting `Code.gs`, then Deploy -> New deployment -> Web app -> Execute as Me -> Access: Anyone.)*
 
 ---
 
-## 3. Connect the Android Kotlin App
+## 3. Connect the Android Kotlin App (v4.1.0)
 1. Install **Android Studio** (Ladybug or newer) on Windows/Mac/Linux.
 2. Open the `/android-kotlin` folder as an existing project in Android Studio.
-3. In `/android-kotlin/local.properties`, add your deployed Web App URL:
+3. Optional: In `/android-kotlin/local.properties`, you may explicitly override `APPS_SCRIPT_URL` and optional `WEB_APP_BASE_URL` (for resolving relative `/uploads/...` images from your web server):
    ```properties
-   APPS_SCRIPT_URL=https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec
+   APPS_SCRIPT_URL=https://script.google.com/macros/s/AKfycbxQIHTnsirUysuKt4wSwwqYMA8_gPaLDxFbKvkgmtocW3t-qTe-8UgJAHcKNcsr3Vnl/exec
    ```
-   *(Never store Google Sheet IDs, API keys, or passwords inside the Android code.)*
+   *(If omitted, `app/build.gradle.kts` defaults to the verified live v4.1 `/exec` deployment URL above.)*
 4. Let Gradle sync finish.
 
 ---

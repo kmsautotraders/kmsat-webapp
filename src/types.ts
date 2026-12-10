@@ -35,6 +35,7 @@ export interface MechanicProduct {
   sku: string;
   category: string;
   mrp: number;
+  retailPrice?: number;
   mechanicPrice: number;
   mechanicPriceMissing?: boolean;
   currentStock: number;
@@ -517,17 +518,37 @@ export interface ZohoPushIssue {
   zohoCode?: number;
 }
 
+export interface ZohoPushSyncedEntry {
+  productId: string;
+  sku: string;
+  productName: string;
+  zohoItemId: string;
+  action: 'CREATED' | 'UPDATED';
+  matchedBy: 'Zoho_Item_ID' | 'SKU' | 'NEW';
+}
+
 export interface ZohoPushResult {
   ok: boolean;
   organizationId?: string;
+  source?: string;
+  ownerAuthLoaded?: boolean;
   pagesFetched?: number;
+  totalProducts?: number;
+  batchStart?: number;
+  batchCount?: number;
+  nextOffset?: number | null;
+  hasMore?: boolean;
   created: number;
   updated: number;
   skipped: number;
   failed: number;
   skippedItems?: ZohoPushIssue[];
   failedItems?: ZohoPushIssue[];
+  syncedItems?: ZohoPushSyncedEntry[];
   notice?: string;
+  errorCode?: string;
+  httpStatus?: number;
+  zohoCode?: number;
   error?: string;
 }
 

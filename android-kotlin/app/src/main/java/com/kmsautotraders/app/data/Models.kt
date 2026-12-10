@@ -198,3 +198,12 @@ data class AppUser(
     val Active: String = "TRUE"
 )
 
+data class UploadProductImageResult(
+    val imageUrl: String = "",
+    val fileName: String = "",
+    val driveFileId: String = "",
+    val folderName: String = "KMS_PRODUCT_IMAGES",
+    val sheetUpdated: Boolean = false
+)
+
+

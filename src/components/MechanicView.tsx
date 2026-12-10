@@ -20,7 +20,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { MechanicLedgerOrder, MechanicLedgerResponse, MechanicProduct, UserSession } from '../types';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
@@ -61,7 +61,13 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [ledgerData, setLedgerData] = useState<MechanicLedgerResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [sheetsAuthRequired, setSheetsAuthRequired] = useState(false);
+  const [sheetAuthUsername, setSheetAuthUsername] = useState(session.username || '');
+  const [sheetAuthPassword, setSheetAuthPassword] = useState('');
+  const [sheetAuthBusy, setSheetAuthBusy] = useState(false);
+  const [sheetAuthError, setSheetAuthError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
+  const forceRefreshRef = useRef(false);
 
   const mechanicAuthHeaders = useCallback(
     (includeJsonContentType = false): Record<string, string> => {
@@ -82,6 +88,10 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     const params = new URLSearchParams();
     if (query.trim()) params.set('q', query.trim());
     if (category !== 'all') params.set('category', category);
+    if (forceRefreshRef.current) {
+      params.set('refresh', '1');
+      forceRefreshRef.current = false;
+    }
 
     fetch(`/api/mechanic/products?${params.toString()}`, {
       headers: mechanicAuthHeaders(),
@@ -99,7 +109,13 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         }
         const data = await res.json();
         if (!res.ok || !data.ok) {
+          if (active) {
+            setSheetsAuthRequired(Boolean(res.status === 428 || data.sheetsAuthRequired));
+          }
           throw new Error(data.error || 'Failed to load mechanic catalog from Google Sheets.');
+        }
+        if (active) {
+          setSheetsAuthRequired(false);
         }
         return data;
       })
@@ -250,6 +266,47 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       });
     } finally {
       setSubmittingOrder(false);
+    }
+  }
+
+  async function handleMechanicSheetsAuth(e: FormEvent) {
+    e.preventDefault();
+    const trimmedUser = sheetAuthUsername.trim();
+    if (!trimmedUser || !sheetAuthPassword) {
+      setSheetAuthError('Enter your Google Sheet username and password.');
+      return;
+    }
+    setSheetAuthBusy(true);
+    setSheetAuthError(null);
+    try {
+      const res = await fetch('/api/mechanic/sheets-auth', {
+        method: 'POST',
+        headers: mechanicAuthHeaders(true),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          username: trimmedUser,
+          password: sheetAuthPassword,
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Mechanic session expired. Please sign in again.');
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Google Sheet authentication failed.');
+      }
+      setSheetAuthPassword('');
+      setSheetsAuthRequired(false);
+      setError(null);
+      setRetryTick((t) => t + 1);
+    } catch (err) {
+      setSheetAuthError(
+        err instanceof Error ? err.message : 'Unable to authenticate with Google Sheets.'
+      );
+    } finally {
+      setSheetAuthBusy(false);
     }
   }
 
@@ -1010,25 +1067,39 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         </section>
 
         <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search spare parts by name, part code (SKU), or category..."
-              className="w-full min-h-[46px] pl-10 pr-10 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery('')}
-                aria-label="Clear search"
-                className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search spare parts by name, part code (SKU), or category..."
+                className="w-full min-h-[46px] pl-10 pr-10 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear search"
+                  className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => {
+                forceRefreshRef.current = true;
+                setRetryTick((t) => t + 1);
+              }}
+              className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh Photos &amp; Rates
+            </button>
           </div>
 
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1070,16 +1141,72 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             ))}
           </div>
         ) : error ? (
-          <div className="p-6 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 space-y-3">
+          <div className="p-6 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 space-y-4">
             <div className="flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-red-800 dark:text-red-200">
-                  Unable to Load Trade Catalog from Google Sheets
+                  {sheetsAuthRequired
+                    ? 'Google Sheets Mechanic Authentication Required'
+                    : 'Unable to Load Trade Catalog from Google Sheets'}
                 </h3>
                 <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
               </div>
             </div>
+
+            {sheetsAuthRequired && (
+              <form
+                onSubmit={handleMechanicSheetsAuth}
+                className="p-4 rounded-xl border border-red-200 dark:border-red-900/70 bg-white dark:bg-zinc-900 space-y-3"
+              >
+                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                  Verify Google Sheet Credentials to Load Mechanic Rates
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-4 space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-zinc-400">
+                      Google Sheet Username
+                    </label>
+                    <input
+                      type="text"
+                      value={sheetAuthUsername}
+                      onChange={(e) => setSheetAuthUsername(e.target.value)}
+                      placeholder="Username in USERS sheet"
+                      required
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                  <div className="sm:col-span-4 space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-zinc-400">
+                      Google Sheet Password
+                    </label>
+                    <input
+                      type="password"
+                      value={sheetAuthPassword}
+                      onChange={(e) => setSheetAuthPassword(e.target.value)}
+                      placeholder="Password in USERS sheet"
+                      required
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                  <div className="sm:col-span-4">
+                    <button
+                      type="submit"
+                      disabled={sheetAuthBusy || !sheetAuthUsername.trim() || !sheetAuthPassword}
+                      className="w-full min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                    >
+                      {sheetAuthBusy ? 'Verifying...' : 'Authenticate & Load Rates'}
+                    </button>
+                  </div>
+                </div>
+                {sheetAuthError && (
+                  <p className="text-xs font-semibold text-red-700 dark:text-red-400">
+                    {sheetAuthError}
+                  </p>
+                )}
+              </form>
+            )}
+
             <div>
               <button
                 type="button"
@@ -1189,6 +1316,11 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                             Special Mechanic Rate
                           </div>
                         </>
+                      )}
+                      {typeof item.retailPrice === 'number' && item.retailPrice > 0 && (
+                        <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+                          Retail ₹{item.retailPrice.toFixed(2)}
+                        </div>
                       )}
                       <div className="text-xs font-mono tabular-nums text-slate-400 dark:text-zinc-500">
                         MRP ₹{item.mrp.toFixed(2)}

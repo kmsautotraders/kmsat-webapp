@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CustomerView } from './components/CustomerView';
 import { HomeView } from './components/HomeView';
 import { LoginView } from './components/LoginView';
@@ -155,41 +155,63 @@ export default function App() {
     }
   }, []);
 
+  const lastVerifiedOwnerKeyRef = useRef<string | null>(null);
+  const inflightVerifyOwnerRef = useRef<{ key: string; promise: Promise<boolean> } | null>(null);
+
   const verifyOwnerWithBackend = useCallback(async (csrfToken?: string, bearerToken?: string): Promise<boolean> => {
-    try {
-      const headers: Record<string, string> = {};
-      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
-      if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
-      const res = await fetch('/api/auth/verify-owner', {
-        headers,
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      if (res.status === 401 || res.status === 403) return false;
-      if (res.status === 404) {
-        const fallbackRes = await fetch('/api/owner/dashboard', {
+    const authKey = `${csrfToken || ''}|${bearerToken || ''}`;
+    if (inflightVerifyOwnerRef.current && inflightVerifyOwnerRef.current.key === authKey) {
+      return inflightVerifyOwnerRef.current.promise;
+    }
+
+    const promise = (async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+        if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+        const res = await fetch('/api/auth/verify-owner', {
           headers,
           credentials: 'same-origin',
           cache: 'no-store',
         });
-        if (!fallbackRes.ok) return false;
-        const fallbackCt = (fallbackRes.headers.get('content-type') || '').toLowerCase();
-        if (!fallbackCt.includes('application/json')) return false;
-        const fallbackData = (await fallbackRes.json()) as { ok?: boolean };
-        return Boolean(fallbackData.ok);
+        if (res.status === 401 || res.status === 403) return false;
+        if (res.status === 404) {
+          const fallbackRes = await fetch('/api/owner/dashboard?summaryOnly=1', {
+            headers,
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          if (!fallbackRes.ok) return false;
+          const fallbackCt = (fallbackRes.headers.get('content-type') || '').toLowerCase();
+          if (!fallbackCt.includes('application/json')) return false;
+          const fallbackData = (await fallbackRes.json()) as { ok?: boolean };
+          const ok = Boolean(fallbackData.ok);
+          if (ok) lastVerifiedOwnerKeyRef.current = authKey;
+          return ok;
+        }
+        if (!res.ok) return false;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) return false;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          authorized?: boolean;
+          user?: { role?: string };
+        };
+        const ok = Boolean(data.ok && data.authorized && data.user?.role === 'OWNER');
+        if (ok) lastVerifiedOwnerKeyRef.current = authKey;
+        return ok;
+      } catch {
+        return false;
       }
-      if (!res.ok) return false;
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) return false;
-      const data = (await res.json()) as {
-        ok?: boolean;
-        authorized?: boolean;
-        user?: { role?: string };
-      };
-      return Boolean(data.ok && data.authorized && data.user?.role === 'OWNER');
-    } catch {
-      return false;
-    }
+    })();
+
+    inflightVerifyOwnerRef.current = { key: authKey, promise };
+    void promise.finally(() => {
+      if (inflightVerifyOwnerRef.current?.promise === promise) {
+        inflightVerifyOwnerRef.current = null;
+      }
+    });
+    return promise;
   }, []);
 
   // Validate HttpOnly cookie session on initial page load / PWA launch / browser refresh
@@ -328,12 +350,13 @@ export default function App() {
     }).catch(() => {
       // Best-effort token revocation on backend
     });
+    lastVerifiedOwnerKeyRef.current = null;
     setSession(null);
     setOwnerVerified(false);
     goHome();
   }, [session?.csrfToken, session?.token, goHome]);
 
-  // Verify Owner authorization with backend whenever Owner Dashboard is active
+  // Verify Owner authorization with backend whenever Owner Dashboard is active (without duplicating fresh login/restore checks)
   useEffect(() => {
     if (sessionChecking) return;
     let active = true;
@@ -351,9 +374,15 @@ export default function App() {
       return;
     }
 
+    const authKey = `${session.csrfToken || ''}|${session.token || ''}`;
+    if (lastVerifiedOwnerKeyRef.current === authKey) {
+      return;
+    }
+
     verifyOwnerWithBackend(session.csrfToken, session.token).then((valid) => {
       if (!active) return;
       if (!valid) {
+        lastVerifiedOwnerKeyRef.current = null;
         handleLogout();
       }
     });

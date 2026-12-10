@@ -33,7 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import type {
   AccountingSummaryResponse,
@@ -127,6 +127,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [orderQuery, setOrderQuery] = useState('');
   const [activeBillingOrderId, setActiveBillingOrderId] = useState<string | null>(null);
   const [appsScriptUrl, setAppsScriptUrl] = useState('');
+  const [savedAppsScriptUrl, setSavedAppsScriptUrl] = useState('');
+  const [savingAppsScriptUrl, setSavingAppsScriptUrl] = useState(false);
   const [pointsSummary, setPointsSummary] = useState<PointsSummary | null>(null);
   const [pointsRules, setPointsRules] = useState<PointsRules>({
     customerPointsPer100: 1,
@@ -138,9 +140,32 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [pointValInput, setPointValInput] = useState('1');
 
   const [loading, setLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [productsLoading, setProductsLoading] = useState(false);
+  const [secondaryLoading, setSecondaryLoading] = useState(false);
+  const [csvDownloading, setCsvDownloading] = useState(false);
+  const [productsPage, setProductsPage] = useState(1);
+  const [productsPageSize, setProductsPageSize] = useState<25 | 50 | 100>(50);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [productsError, setProductsError] = useState<string | null>(null);
   const [pricingNotice, setPricingNotice] = useState<string | null>(null);
+  const [sheetsAuthRequired, setSheetsAuthRequired] = useState(false);
+  const [sheetsAuthStatus, setSheetsAuthStatus] = useState<{
+    connected: boolean;
+    username: string;
+    expiresAt: number;
+  } | null>(null);
+  const [sheetsAuthLoading, setSheetsAuthLoading] = useState(false);
+
+  const dashboardInflightRef = useRef<Promise<void> | null>(null);
+  const productsInflightRef = useRef<Promise<OwnerProduct[]> | null>(null);
+  const zohoInflightRef = useRef<Promise<void> | null>(null);
+  const hasLoadedProductsRef = useRef(false);
+  const loadedSecondaryTabsRef = useRef<Set<string>>(new Set());
+  const activeTabRef = useRef<OwnerTab>('overview');
+  activeTabRef.current = tab;
+  const productsRef = useRef<OwnerProduct[]>([]);
+  productsRef.current = products;
 
   const [zohoStatus, setZohoStatus] = useState<{
     configured: boolean;
@@ -189,6 +214,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         }>;
         at: string;
       } | null;
+      oauthDiagnostics?: {
+        credentialSource: string;
+        tokenEndpoint: string;
+        clientIdPresent: boolean;
+        clientIdFormatOk: boolean;
+        clientSecretPresent: boolean;
+        clientSecretFormatOk: boolean;
+        refreshTokenPresent: boolean;
+        refreshTokenFormatOk: boolean;
+        hasWhitespaceOrQuotes: boolean;
+        hasMalformedEnvKey: boolean;
+        orgIdPresent: boolean;
+        orgIdNumeric: boolean;
+        orgIdMatchesEnforced: boolean;
+      };
     };
   } | null>(null);
   const [zohoRegion, setZohoRegion] = useState<'in' | 'com' | 'eu' | 'com.au' | 'jp'>('in');
@@ -197,6 +237,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [zohoAuthUrl, setZohoAuthUrl] = useState<string | null>(null);
   const [zohoVerification, setZohoVerification] = useState<ZohoLiveVerificationView | null>(null);
   const [lastPushResult, setLastPushResult] = useState<ZohoPushResult | null>(null);
+  const [zohoPushProgress, setZohoPushProgress] = useState<{ processed: number; total: number } | null>(null);
+  const zohoPushStopRef = useRef(false);
   const [pullModalOpen, setPullModalOpen] = useState(false);
   const [pullPreviewLoading, setPullPreviewLoading] = useState(false);
   const [pullApplying, setPullApplying] = useState(false);
@@ -292,114 +334,251 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setProductsError(null);
-    try {
-      const fetchJson = async (url: string) => {
-        const res = await fetch(url, {
+  const fetchJson = useCallback(
+    async (url: string) => {
+      const res = await fetch(url, {
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        await new Promise((r) => setTimeout(r, 400));
+        const retry = await fetch(url, {
           headers: authHeaders(),
           credentials: 'same-origin',
           cache: 'no-store',
         });
-        if (res.status === 401 || res.status === 403) {
+        if (retry.status === 401 || retry.status === 403) {
           onLogout();
           throw new Error('Unauthorized Owner session');
         }
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('text/html')) {
-          await new Promise((r) => setTimeout(r, 400));
-          const retry = await fetch(url, {
-            headers: authHeaders(),
-            credentials: 'same-origin',
-            cache: 'no-store',
-          });
-          if (retry.status === 401 || retry.status === 403) {
-            onLogout();
-            throw new Error('Unauthorized Owner session');
-          }
-          return safeJson(retry);
-        }
-        return safeJson(res);
-      };
-      const [dashRes, prodRes, purRes, salRes, movRes, usrRes, setRes, zohoRes, ordRes] = await Promise.all([
-        fetchJson('/api/owner/dashboard'),
-        fetchJson('/api/owner/products'),
-        fetchJson('/api/owner/purchases'),
-        fetchJson('/api/owner/sales'),
-        fetchJson('/api/owner/movements'),
-        fetchJson('/api/owner/users'),
-        fetchJson('/api/owner/settings'),
-        fetchJson(`/api/owner/zoho/status?origin=${encodeURIComponent(window.location.origin)}`),
-        fetchJson('/api/owner/orders'),
-      ]);
-      if (dashRes.ok) {
-        setSummary(dashRes.summary);
-        setLowStock(dashRes.lowStockProducts || []);
-        setPointsSummary(dashRes.pointsSummary || null);
-        if (dashRes.zohoError) {
-          setProductsError(String(dashRes.zohoError));
-        }
+        return safeJson(retry);
       }
-      if (prodRes.ok) {
-        setProducts(Array.isArray(prodRes.products) ? prodRes.products : []);
-        setProductsError(null);
-        setPricingNotice(prodRes.pricingNotice ? String(prodRes.pricingNotice) : null);
-      } else {
-        setProducts([]);
-        setLowStock([]);
-        setPricingNotice(null);
-        setProductsError(prodRes.error || 'Unable to load products from Google Sheets.');
-      }
-      if (purRes.ok) setPurchases(purRes.purchases || []);
-      if (salRes.ok) setSales(salRes.sales || []);
-      if (movRes.ok) setMovements(movRes.movements || []);
-      if (usrRes.ok) {
-        setUsers(usrRes.users || []);
-        if (usrRes.nextCustomerCode) {
-          setNextCustomerCode(String(usrRes.nextCustomerCode));
-        }
-      }
-      if (setRes.ok) {
-        setAppsScriptUrl(setRes.settings?.appsScriptUrl || '');
-        const cRate = Number(setRes.settings?.customerPointsPer100 ?? 1);
-        const mRate = Number(setRes.settings?.mechanicPointsPer100 ?? 2);
-        const pVal = Number(setRes.settings?.pointValueInr ?? 1);
-        setPointsRules({
-          customerPointsPer100: cRate,
-          mechanicPointsPer100: mRate,
-          pointValueInr: pVal,
-        });
-        setCustPtsRateInput(String(cRate));
-        setMechPtsRateInput(String(mRate));
-        setPointValInput(String(pVal));
-      }
-      if (zohoRes.ok) {
-        setZohoStatus(zohoRes);
-        if (zohoRes.connected && zohoRes.region) {
-          setZohoRegion(zohoRes.region);
-        }
-      }
-      if (ordRes.ok) {
-        setOrders(ordRes.orders || []);
-        setCustomerSearches(ordRes.customerSearches || []);
-      }
+      return safeJson(res);
+    },
+    [authHeaders, onLogout]
+  );
 
-      const acctHttp = await fetch('/api/owner/accounting', { headers: authHeaders(), cache: 'no-store' });
-      if (acctHttp.status === 401 || acctHttp.status === 403) {
-        onLogout();
-        return;
+  // Phase 1: Lightweight initial Owner Dashboard summary (zero product catalog, zero product images, zero Zoho blocking)
+  const loadDashboardSummary = useCallback(async () => {
+    if (dashboardInflightRef.current) {
+      return dashboardInflightRef.current;
+    }
+    const promise = (async () => {
+      setLoading(true);
+      setDashboardError(null);
+      try {
+        const [dashRes, setRes, ordRes] = await Promise.all([
+          fetchJson('/api/owner/dashboard?omitImages=1'),
+          fetchJson('/api/owner/settings'),
+          fetchJson('/api/owner/orders'),
+        ]);
+        if (dashRes.ok) {
+          setSummary(dashRes.summary);
+          setLowStock(dashRes.lowStockProducts || []);
+          setPointsSummary(dashRes.pointsSummary || null);
+        } else {
+          setDashboardError(dashRes.error || 'Unable to load dashboard summary.');
+        }
+        if (setRes.ok) {
+          const authoritativeUrl = String(setRes.settings?.appsScriptUrl || '').trim();
+          setSavedAppsScriptUrl(authoritativeUrl);
+          setAppsScriptUrl(authoritativeUrl);
+          const cRate = Number(setRes.settings?.customerPointsPer100 ?? 1);
+          const mRate = Number(setRes.settings?.mechanicPointsPer100 ?? 2);
+          const pVal = Number(setRes.settings?.pointValueInr ?? 1);
+          setPointsRules({
+            customerPointsPer100: cRate,
+            mechanicPointsPer100: mRate,
+            pointValueInr: pVal,
+          });
+          setCustPtsRateInput(String(cRate));
+          setMechPtsRateInput(String(mRate));
+          setPointValInput(String(pVal));
+        }
+        if (ordRes.ok) {
+          setOrders(ordRes.orders || []);
+          setCustomerSearches(ordRes.customerSearches || []);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load owner dashboard.';
+        setDashboardError(msg);
+        setBanner({ type: 'err', text: msg });
+      } finally {
+        setLoading(false);
+        dashboardInflightRef.current = null;
       }
-      if (acctHttp.ok) {
-        const acctJson = await safeJson<AccountingSummaryResponse>(acctHttp);
-        if (acctJson.ok) setAccountingData(acctJson);
+    })();
+    dashboardInflightRef.current = promise;
+    return promise;
+  }, [fetchJson]);
+
+  const loadSheetsAuthStatus = useCallback(async () => {
+    try {
+      const stRes = await fetchJson('/api/owner/sheets-auth/status');
+      if (stRes.ok) {
+        setSheetsAuthStatus({
+          connected: Boolean(stRes.connected),
+          username: String(stRes.username || ''),
+          expiresAt: Number(stRes.expiresAt || 0),
+        });
       }
     } catch {
-      setBanner({ type: 'err', text: 'Failed to sync owner data.' });
-    } finally {
-      setLoading(false);
+      // Non-blocking status check
     }
-  }, [authHeaders, onLogout]);
+  }, [fetchJson]);
+
+  // Phase 2: On-demand products loading (deduplicated single-flight, never blocks initial login or overview)
+  const loadProducts = useCallback(
+    async (opts?: { refresh?: boolean }): Promise<OwnerProduct[]> => {
+      const refresh = Boolean(opts?.refresh);
+      if (productsInflightRef.current && !refresh) {
+        return productsInflightRef.current;
+      }
+      const promise = (async () => {
+        setProductsLoading(true);
+        if (refresh) setProductsError(null);
+        try {
+          const prodRes = await fetchJson(`/api/owner/products${refresh ? '?refresh=1' : ''}`);
+          if (prodRes.ok) {
+            const list = Array.isArray(prodRes.products) ? (prodRes.products as OwnerProduct[]) : [];
+            setProducts(list);
+            hasLoadedProductsRef.current = true;
+            setSheetsAuthRequired(false);
+            setPricingNotice(prodRes.pricingNotice ? String(prodRes.pricingNotice) : null);
+            setProductsError(prodRes.sheetsWarning ? String(prodRes.sheetsWarning) : null);
+            return list;
+          }
+          setPricingNotice(null);
+          setSheetsAuthRequired(Boolean(prodRes.sheetsAuthRequired));
+          setProductsError(prodRes.error || 'Unable to load products from Google Sheets.');
+          return productsRef.current;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to load products.';
+          setProductsError(msg);
+          return productsRef.current;
+        } finally {
+          setProductsLoading(false);
+        }
+      })();
+      productsInflightRef.current = promise;
+      void promise.finally(() => {
+        if (productsInflightRef.current === promise) {
+          productsInflightRef.current = null;
+        }
+      });
+      return promise;
+    },
+    [fetchJson]
+  );
+
+  const loadZohoStatus = useCallback(async () => {
+    if (zohoInflightRef.current) {
+      return zohoInflightRef.current;
+    }
+    const promise = (async () => {
+      try {
+        const zohoRes = await fetchJson(
+          `/api/owner/zoho/status?passive=1&origin=${encodeURIComponent(window.location.origin)}`
+        );
+        if (zohoRes.ok) {
+          setZohoStatus(zohoRes);
+          if (zohoRes.connected && zohoRes.region) {
+            setZohoRegion(zohoRes.region);
+          }
+        }
+      } catch {
+        // Non-blocking passive Zoho status check
+      } finally {
+        zohoInflightRef.current = null;
+      }
+    })();
+    zohoInflightRef.current = promise;
+    return promise;
+  }, [fetchJson]);
+
+  const loadTabSecondaryData = useCallback(
+    async (targetTab: OwnerTab, force = false) => {
+      if (!force && loadedSecondaryTabsRef.current.has(targetTab)) {
+        return;
+      }
+      setSecondaryLoading(true);
+      try {
+        if (targetTab === 'products') {
+          await Promise.all([loadProducts({ refresh: force }), loadSheetsAuthStatus()]);
+          loadedSecondaryTabsRef.current.add('products');
+        } else if (targetTab === 'purchases') {
+          const [, purRes] = await Promise.all([
+            hasLoadedProductsRef.current && !force ? Promise.resolve(productsRef.current) : loadProducts({ refresh: force }),
+            fetchJson('/api/owner/purchases'),
+          ]);
+          if (purRes.ok) setPurchases(purRes.purchases || []);
+          loadedSecondaryTabsRef.current.add('purchases');
+        } else if (targetTab === 'sales') {
+          const [, salRes, usrRes] = await Promise.all([
+            hasLoadedProductsRef.current && !force ? Promise.resolve(productsRef.current) : loadProducts({ refresh: force }),
+            fetchJson('/api/owner/sales'),
+            fetchJson('/api/owner/users'),
+          ]);
+          if (salRes.ok) setSales(salRes.sales || []);
+          if (usrRes.ok) {
+            setUsers(usrRes.users || []);
+            if (usrRes.nextCustomerCode) setNextCustomerCode(String(usrRes.nextCustomerCode));
+          }
+          loadedSecondaryTabsRef.current.add('sales');
+        } else if (targetTab === 'accounting') {
+          const acctJson = (await fetchJson('/api/owner/accounting')) as AccountingSummaryResponse;
+          if (acctJson.ok) setAccountingData(acctJson);
+          loadedSecondaryTabsRef.current.add('accounting');
+        } else if (targetTab === 'reports') {
+          const [salRes, movRes, usrRes] = await Promise.all([
+            fetchJson('/api/owner/sales'),
+            fetchJson('/api/owner/movements'),
+            fetchJson('/api/owner/users'),
+          ]);
+          if (salRes.ok) setSales(salRes.sales || []);
+          if (movRes.ok) setMovements(movRes.movements || []);
+          if (usrRes.ok) {
+            setUsers(usrRes.users || []);
+            if (usrRes.nextCustomerCode) setNextCustomerCode(String(usrRes.nextCustomerCode));
+          }
+          loadedSecondaryTabsRef.current.add('reports');
+        } else if (targetTab === 'users') {
+          const [usrRes] = await Promise.all([
+            fetchJson('/api/owner/users'),
+            loadZohoStatus(),
+            loadSheetsAuthStatus(),
+          ]);
+          if (usrRes.ok) {
+            setUsers(usrRes.users || []);
+            if (usrRes.nextCustomerCode) setNextCustomerCode(String(usrRes.nextCustomerCode));
+          }
+          loadedSecondaryTabsRef.current.add('users');
+        }
+      } catch {
+        // Section-level errors handled individually
+      } finally {
+        setSecondaryLoading(false);
+      }
+    },
+    [fetchJson, loadProducts, loadSheetsAuthStatus, loadZohoStatus]
+  );
+
+  const loadAll = useCallback(async () => {
+    loadedSecondaryTabsRef.current.clear();
+    const currentTab = activeTabRef.current;
+    await loadDashboardSummary();
+    if (currentTab !== 'overview' && currentTab !== 'orders') {
+      await loadTabSecondaryData(currentTab, true);
+    } else if (hasLoadedProductsRef.current) {
+      void loadProducts({ refresh: true });
+    }
+  }, [loadDashboardSummary, loadTabSecondaryData, loadProducts]);
 
   const refreshOrdersOnly = useCallback(async () => {
     try {
@@ -419,8 +598,14 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }, [authHeaders, onLogout]);
 
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    void loadDashboardSummary();
+  }, [loadDashboardSummary]);
+
+  useEffect(() => {
+    if (tab !== 'overview' && tab !== 'orders') {
+      void loadTabSecondaryData(tab);
+    }
+  }, [tab, loadTabSecondaryData]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -438,11 +623,39 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     };
   }, [refreshOrdersOnly]);
 
+  const refreshSettingsFromServer = useCallback(async () => {
+    try {
+      const setRes = await fetchJson('/api/owner/settings');
+      if (setRes.ok && setRes.settings) {
+        const authoritativeUrl = String(setRes.settings.appsScriptUrl || '').trim();
+        setSavedAppsScriptUrl(authoritativeUrl);
+        setAppsScriptUrl(authoritativeUrl);
+        const cRate = Number(setRes.settings.customerPointsPer100 ?? 1);
+        const mRate = Number(setRes.settings.mechanicPointsPer100 ?? 2);
+        const pVal = Number(setRes.settings.pointValueInr ?? 1);
+        setPointsRules({
+          customerPointsPer100: cRate,
+          mechanicPointsPer100: mRate,
+          pointValueInr: pVal,
+        });
+        setCustPtsRateInput(String(cRate));
+        setMechPtsRateInput(String(mRate));
+        setPointValInput(String(pVal));
+        return authoritativeUrl;
+      }
+    } catch {
+      // Errors handled via fetchJson / logout if unauthorized
+    }
+    return null;
+  }, [fetchJson]);
+
   useEffect(() => {
     if (tab === 'orders') {
       refreshOrdersOnly();
+    } else if (tab === 'users') {
+      void refreshSettingsFromServer();
     }
-  }, [tab, refreshOrdersOnly]);
+  }, [tab, refreshOrdersOnly, refreshSettingsFromServer]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -491,6 +704,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   /* ---- PRODUCT FORM STATE ---- */
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftProductId, setDraftProductId] = useState<string>(() => `PRD-${Date.now()}`);
   const [pName, setPName] = useState('');
   const [pSku, setPSku] = useState('');
   const [pCat, setPCat] = useState('Brakes');
@@ -504,6 +718,32 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [pImageUrl, setPImageUrl] = useState('');
   const [uploadingImage, setUploadingImage] = useState(false);
   const [uploadingRowProductId, setUploadingRowProductId] = useState<string | null>(null);
+  const [photoModalTarget, setPhotoModalTarget] = useState<{
+    productId: string;
+    productName: string;
+    sku: string;
+    currentImageUrl: string;
+    updateSheet: boolean;
+  } | null>(null);
+  const [photoPreviewData, setPhotoPreviewData] = useState<{
+    dataUrl: string;
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    ext: 'jpg' | 'png' | 'webp';
+    originalBytes: number;
+    compressedBytes: number;
+    width: number;
+    height: number;
+    sourceName: string;
+  } | null>(null);
+  const [photoUploadProgress, setPhotoUploadProgress] = useState(0);
+  const [photoUploadStage, setPhotoUploadStage] = useState<
+    'idle' | 'compressing' | 'uploading' | 'saving' | 'success' | 'error'
+  >('idle');
+  const [photoUploadFeedback, setPhotoUploadFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+    sheetsAuthRequired?: boolean;
+  } | null>(null);
   const [savingProduct, setSavingProduct] = useState(false);
   const [productFormFeedback, setProductFormFeedback] = useState<{
     type: 'ok' | 'err';
@@ -566,6 +806,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   function resetProductForm() {
     setEditingId(null);
+    setDraftProductId(`PRD-${Date.now()}`);
     setPName('');
     setPSku('');
     setPCat('Brakes');
@@ -581,152 +822,404 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setShowProductForm(false);
   }
 
-  async function compressImageDataUrl(file: File): Promise<string> {
-    const extMatch = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(file.name || '');
-    if (file.type && !file.type.startsWith('image/') && !extMatch) {
-      throw new Error('Please select an image file (JPEG, PNG, or WEBP).');
+  function estimateDataUrlBytes(dataUrl: string): number {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return 0;
+    const base64 = dataUrl.slice(commaIdx + 1);
+    return Math.floor((base64.length * 3) / 4);
+  }
+
+  async function compressImageFileForPreview(file: File): Promise<{
+    dataUrl: string;
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    ext: 'jpg' | 'png' | 'webp';
+    originalBytes: number;
+    compressedBytes: number;
+    width: number;
+    height: number;
+    sourceName: string;
+  }> {
+    const fileNameLower = String(file.name || '').toLowerCase();
+    const mimeLower = String(file.type || '').toLowerCase();
+    const isJpeg = mimeLower === 'image/jpeg' || mimeLower === 'image/jpg' || /\.jpe?g$/i.test(fileNameLower);
+    const isPng = mimeLower === 'image/png' || /\.png$/i.test(fileNameLower);
+    const isWebp = mimeLower === 'image/webp' || /\.webp$/i.test(fileNameLower);
+
+    if (!isJpeg && !isPng && !isWebp) {
+      throw new Error(
+        `Unsupported image format (${file.type || file.name}). Please select a JPG, JPEG, PNG, or WEBP photo.`
+      );
     }
 
     const rawDataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read image file.'));
+      reader.onerror = () => reject(new Error('Failed to read selected image file.'));
       reader.readAsDataURL(file);
     });
 
-    const normalizedType = file.type.toLowerCase();
-    const isStandardDirectMime =
-      normalizedType === 'image/jpeg' ||
-      normalizedType === 'image/jpg' ||
-      normalizedType === 'image/png' ||
-      normalizedType === 'image/webp';
-    if (isStandardDirectMime && file.size <= 1.5 * 1024 * 1024) {
-      return rawDataUrl;
-    }
+    const preferredMime: 'image/jpeg' | 'image/png' | 'image/webp' = isPng
+      ? 'image/png'
+      : isWebp
+        ? 'image/webp'
+        : 'image/jpeg';
 
-    return new Promise<string>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        const maxDim = 1200;
-        let { width, height } = img;
+        const origW = Math.max(1, img.naturalWidth || img.width || 800);
+        const origH = Math.max(1, img.naturalHeight || img.height || 800);
+        const maxDim = 1080;
+        let width = origW;
+        let height = origH;
         if (width > maxDim || height > maxDim) {
           if (width >= height) {
-            height = Math.round((height * maxDim) / width);
+            height = Math.max(1, Math.round((height * maxDim) / width));
             width = maxDim;
           } else {
-            width = Math.round((width * maxDim) / height);
+            width = Math.max(1, Math.round((width * maxDim) / height));
             height = maxDim;
           }
         }
+
+        // If already small & within target dimensions and matching MIME, keep directly
+        if (
+          width === origW &&
+          height === origH &&
+          file.size <= 900 * 1024 &&
+          rawDataUrl.startsWith(`data:${preferredMime};base64,`)
+        ) {
+          const ext = preferredMime === 'image/png' ? 'png' : preferredMime === 'image/webp' ? 'webp' : 'jpg';
+          resolve({
+            dataUrl: rawDataUrl,
+            mimeType: preferredMime,
+            ext,
+            originalBytes: file.size,
+            compressedBytes: estimateDataUrlBytes(rawDataUrl),
+            width,
+            height,
+            sourceName: file.name || `photo.${ext}`,
+          });
+          return;
+        }
+
         const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, width);
-        canvas.height = Math.max(1, height);
+        canvas.width = width;
+        canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          if (isStandardDirectMime && file.size <= 4.5 * 1024 * 1024) {
-            resolve(rawDataUrl);
-          } else {
-            reject(new Error('Browser image compression unavailable. Please choose a smaller JPEG or PNG photo.'));
+          if (file.size <= 4 * 1024 * 1024) {
+            const ext = preferredMime === 'image/png' ? 'png' : preferredMime === 'image/webp' ? 'webp' : 'jpg';
+            resolve({
+              dataUrl: rawDataUrl,
+              mimeType: preferredMime,
+              ext,
+              originalBytes: file.size,
+              compressedBytes: estimateDataUrlBytes(rawDataUrl),
+              width,
+              height,
+              sourceName: file.name || `photo.${ext}`,
+            });
+            return;
           }
+          reject(new Error('Image compression unavailable in this browser. Please select an image under 4 MB.'));
           return;
         }
-        // Fill white backdrop so transparent PNG/WEBP images do not convert with black backgrounds
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        if (preferredMime === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-        let compressed = canvas.toDataURL('image/jpeg', 0.85);
-        if (compressed.length > 3.5 * 1024 * 1024) {
-          compressed = canvas.toDataURL('image/jpeg', 0.72);
+        let outMime: 'image/jpeg' | 'image/png' | 'image/webp' = preferredMime;
+        let outUrl = '';
+        if (preferredMime === 'image/png') {
+          outUrl = canvas.toDataURL('image/png');
+          // Large opaque PNGs compress much better as WEBP/JPEG
+          if (estimateDataUrlBytes(outUrl) > 1.8 * 1024 * 1024) {
+            outMime = 'image/webp';
+            outUrl = canvas.toDataURL('image/webp', 0.86);
+            if (!outUrl.startsWith('data:image/webp;base64,')) {
+              outMime = 'image/jpeg';
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              outUrl = canvas.toDataURL('image/jpeg', 0.85);
+            }
+          }
+        } else if (preferredMime === 'image/webp') {
+          outUrl = canvas.toDataURL('image/webp', 0.86);
+          if (!outUrl.startsWith('data:image/webp;base64,')) {
+            outMime = 'image/jpeg';
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            outUrl = canvas.toDataURL('image/jpeg', 0.85);
+          } else if (estimateDataUrlBytes(outUrl) > 1.8 * 1024 * 1024) {
+            outUrl = canvas.toDataURL('image/webp', 0.72);
+          }
+        } else {
+          outUrl = canvas.toDataURL('image/jpeg', 0.85);
+          if (estimateDataUrlBytes(outUrl) > 1.8 * 1024 * 1024) {
+            outUrl = canvas.toDataURL('image/jpeg', 0.7);
+          }
         }
-        resolve(compressed);
+
+        const outExt: 'jpg' | 'png' | 'webp' =
+          outMime === 'image/png' ? 'png' : outMime === 'image/webp' ? 'webp' : 'jpg';
+
+        resolve({
+          dataUrl: outUrl,
+          mimeType: outMime,
+          ext: outExt,
+          originalBytes: file.size,
+          compressedBytes: estimateDataUrlBytes(outUrl),
+          width,
+          height,
+          sourceName: file.name || `photo.${outExt}`,
+        });
       };
       img.onerror = () => {
-        if (isStandardDirectMime && file.size <= 4.5 * 1024 * 1024) {
-          resolve(rawDataUrl);
-          return;
-        }
-        reject(
-          new Error(
-            `Unsupported image format (${file.type || file.name}). Please upload a JPEG, PNG, or WEBP photo.`
-          )
-        );
+        reject(new Error('Could not decode selected image. Please choose a valid JPG, JPEG, PNG, or WEBP photo.'));
       };
       img.src = rawDataUrl;
     });
   }
 
-  async function uploadProductPhotoFile(file: File, productId?: string) {
-    const dataUrl = await compressImageDataUrl(file);
-    const res = await fetch('/api/owner/upload-image', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify(productId ? { dataUrl, productId } : { dataUrl }),
-    });
-    const data = await safeJson<{
-      ok?: boolean;
-      imageUrl?: string;
-      product?: OwnerProduct;
-      error?: string;
-    }>(res);
-    if (!res.ok || !data.ok || !data.imageUrl) {
-      throw new Error(data.error || `Image upload failed (HTTP ${res.status}).`);
+  function openPhotoUploadModal(
+    target: {
+      productId: string;
+      productName: string;
+      sku: string;
+      currentImageUrl: string;
+      updateSheet: boolean;
+    },
+    preselectedFile?: File
+  ) {
+    setPhotoModalTarget(target);
+    setPhotoPreviewData(null);
+    setPhotoUploadProgress(0);
+    setPhotoUploadStage('idle');
+    setPhotoUploadFeedback(null);
+
+    if (preselectedFile) {
+      void handleSelectPhotoForModal(preselectedFile);
     }
-    return data as { ok: true; imageUrl: string; product?: OwnerProduct };
   }
 
-  async function handleImageFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadingImage(true);
-    setBanner(null);
-    setProductFormFeedback(null);
+  function closePhotoUploadModal() {
+    if (photoUploadStage === 'uploading' || photoUploadStage === 'saving' || photoUploadStage === 'compressing') {
+      return;
+    }
+    setPhotoModalTarget(null);
+    setPhotoPreviewData(null);
+    setPhotoUploadProgress(0);
+    setPhotoUploadStage('idle');
+    setPhotoUploadFeedback(null);
+  }
+
+  async function handleSelectPhotoForModal(file: File) {
+    setPhotoUploadStage('compressing');
+    setPhotoUploadProgress(10);
+    setPhotoUploadFeedback(null);
     try {
-      const data = await uploadProductPhotoFile(file);
-      setPImageUrl(data.imageUrl);
-      const msg = editingId
-        ? 'Photo uploaded — click "Save Changes" below to save it to this product.'
-        : 'Photo uploaded — fill the details and click "Create Product" below to save.';
-      setProductFormFeedback({ type: 'ok', text: msg });
-      setBanner({ type: 'ok', text: msg });
+      const prepared = await compressImageFileForPreview(file);
+      setPhotoPreviewData(prepared);
+      setPhotoUploadStage('idle');
+      setPhotoUploadProgress(0);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Upload failed';
-      setProductFormFeedback({ type: 'err', text: msg });
-      setBanner({ type: 'err', text: msg });
-    } finally {
-      setUploadingImage(false);
-      e.target.value = '';
+      setPhotoPreviewData(null);
+      setPhotoUploadStage('error');
+      setPhotoUploadProgress(0);
+      setPhotoUploadFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to prepare image preview.',
+      });
     }
   }
 
-  async function handleQuickRowImageUpload(product: OwnerProduct, e: ChangeEvent<HTMLInputElement>) {
+  async function handleFormPhotoSelect(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setUploadingRowProductId(product.Product_ID);
-    setBanner(null);
-    try {
-      const data = await uploadProductPhotoFile(file, product.Product_ID);
-      const updatedUrl = data.imageUrl;
-      setProducts((prev) =>
-        prev.map((item) =>
-          item.Product_ID === product.Product_ID
-            ? data.product || { ...item, Image_URL: updatedUrl }
-            : item
-        )
-      );
-      if (editingId === product.Product_ID) {
-        setPImageUrl(updatedUrl);
+    const targetPid = editingId || draftProductId;
+    openPhotoUploadModal(
+      {
+        productId: targetPid,
+        productName: pName.trim() || 'New Spare Part',
+        sku: pSku.trim() || 'NEW',
+        currentImageUrl: pImageUrl.trim(),
+        updateSheet: Boolean(editingId),
+      },
+      file
+    );
+  }
+
+  function uploadProductPhotoWithProgress(payload: {
+    dataUrl: string;
+    productId: string;
+    sku: string;
+    updateSheet: boolean;
+  }): Promise<{
+    ok: true;
+    imageUrl: string;
+    fileName?: string;
+    folderName?: string;
+    storage?: string;
+    product?: OwnerProduct;
+  }> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/owner/upload-image', true);
+      xhr.withCredentials = true;
+
+      const hdrs = authHeaders();
+      for (const [k, v] of Object.entries(hdrs)) {
+        xhr.setRequestHeader(k, v);
       }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(80, Math.max(15, Math.round((ev.loaded / ev.total) * 75) + 10));
+          setPhotoUploadProgress(pct);
+          if (ev.loaded >= ev.total) {
+            setPhotoUploadStage('saving');
+            setPhotoUploadProgress(88);
+          }
+        }
+      };
+
+      xhr.upload.onload = () => {
+        setPhotoUploadStage('saving');
+        setPhotoUploadProgress(90);
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading image to server.'));
+      };
+
+      xhr.onload = () => {
+        let parsed: {
+          ok?: boolean;
+          imageUrl?: string;
+          fileName?: string;
+          folderName?: string;
+          storage?: string;
+          product?: OwnerProduct;
+          error?: string;
+          sheetsAuthRequired?: boolean;
+        } = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          reject(new Error(`Invalid server response (HTTP ${xhr.status}).`));
+          return;
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.imageUrl) {
+          resolve(
+            parsed as {
+              ok: true;
+              imageUrl: string;
+              fileName?: string;
+              folderName?: string;
+              storage?: string;
+              product?: OwnerProduct;
+            }
+          );
+          return;
+        }
+
+        const err = new Error(parsed.error || `Image upload failed (HTTP ${xhr.status}).`) as Error & {
+          sheetsAuthRequired?: boolean;
+        };
+        if (parsed.sheetsAuthRequired || xhr.status === 428) {
+          err.sheetsAuthRequired = true;
+        }
+        reject(err);
+      };
+
+      xhr.send(JSON.stringify(payload));
+    });
+  }
+
+  async function handleConfirmPhotoModalUpload() {
+    if (!photoModalTarget || !photoPreviewData) return;
+
+    setUploadingImage(true);
+    if (photoModalTarget.updateSheet) {
+      setUploadingRowProductId(photoModalTarget.productId);
+    }
+    setPhotoUploadStage('uploading');
+    setPhotoUploadProgress(15);
+    setPhotoUploadFeedback(null);
+    setBanner(null);
+
+    try {
+      const data = await uploadProductPhotoWithProgress({
+        dataUrl: photoPreviewData.dataUrl,
+        productId: photoModalTarget.productId,
+        sku: photoModalTarget.sku,
+        updateSheet: photoModalTarget.updateSheet,
+      });
+
+      setPhotoUploadProgress(100);
+      setPhotoUploadStage('success');
+
+      const nextUrl = data.imageUrl;
+      if (photoModalTarget.updateSheet) {
+        setProducts((prev) =>
+          prev.map((item) =>
+            item.Product_ID === photoModalTarget.productId
+              ? data.product || { ...item, Image_URL: nextUrl }
+              : item
+          )
+        );
+      }
+
+      if (editingId === photoModalTarget.productId || !photoModalTarget.updateSheet) {
+        setPImageUrl(nextUrl);
+      }
+
+      const storageNote =
+        data.storage === 'google_drive'
+          ? `Saved permanently to Google Drive (${data.folderName || 'KMS_PRODUCT_IMAGES'}/${data.fileName || ''}) and updated Image_URL.`
+          : 'Photo uploaded and updated.';
+
+      setPhotoModalTarget((prev) => (prev ? { ...prev, currentImageUrl: nextUrl } : prev));
+      setPhotoUploadFeedback({
+        type: 'ok',
+        text: photoModalTarget.updateSheet
+          ? `${storageNote}`
+          : `${storageNote} Click "Create Product" to save this new spare part.`,
+      });
       setBanner({
         type: 'ok',
-        text: `Photo uploaded and saved for ${product.Product_Name} (${product.SKU}).`,
+        text: `Photo updated for ${photoModalTarget.productName} (${photoModalTarget.sku}).`,
       });
+      if (!photoModalTarget.updateSheet) {
+        setProductFormFeedback({
+          type: 'ok',
+          text: 'Photo uploaded to Google Drive — click "Create Product" below to finish saving.',
+        });
+      } else {
+        void loadAll();
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Photo upload failed';
-      setBanner({ type: 'err', text: `${product.SKU}: ${msg}` });
+      const typedErr = err as Error & { sheetsAuthRequired?: boolean };
+      const msg = typedErr?.message || 'Image upload failed.';
+      setPhotoUploadStage('error');
+      setPhotoUploadProgress(0);
+      setPhotoUploadFeedback({
+        type: 'err',
+        text: msg,
+        sheetsAuthRequired: Boolean(typedErr?.sheetsAuthRequired),
+      });
+      setBanner({ type: 'err', text: `${photoModalTarget.sku}: ${msg}` });
     } finally {
+      setUploadingImage(false);
       setUploadingRowProductId(null);
-      e.target.value = '';
     }
   }
 
@@ -743,6 +1236,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         return Number.isFinite(parsed) && parsed > 0 ? parsed : editingId ? undefined : 0;
       };
       const payload = {
+        Product_ID: editingId || draftProductId,
         Product_Name: pName,
         SKU: pSku,
         Category: pCat,
@@ -1021,13 +1515,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  function handleDownloadInventoryCsv() {
-    if (products.length === 0) {
-      setBanner({ type: 'err', text: 'No inventory products available to export yet.' });
-      return;
-    }
+  async function handleDownloadInventoryCsv() {
+    setCsvDownloading(true);
     try {
-      const csvContent = buildInventoryCsv(products);
+      const exportList =
+        hasLoadedProductsRef.current && products.length > 0
+          ? products
+          : await loadProducts();
+      if (exportList.length === 0) {
+        setBanner({ type: 'err', text: 'No inventory products available to export yet.' });
+        return;
+      }
+      const csvContent = buildInventoryCsv(exportList);
       const filename = formatInventoryCsvFilename();
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -1040,13 +1539,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       URL.revokeObjectURL(url);
       setBanner({
         type: 'ok',
-        text: `Downloaded CSV for ${products.length} inventory item${products.length === 1 ? '' : 's'} (${filename}).`,
+        text: `Downloaded CSV for ${exportList.length} inventory item${exportList.length === 1 ? '' : 's'} (${filename}).`,
       });
     } catch (err) {
       setBanner({
         type: 'err',
         text: err instanceof Error ? err.message : 'Failed to generate inventory CSV.',
       });
+    } finally {
+      setCsvDownloading(false);
     }
   }
 
@@ -1542,29 +2043,61 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     loadAll();
   }
 
+  async function persistAppsScriptUrlToServer(candidateUrl: string): Promise<string> {
+    const trimmedUrl = candidateUrl.trim();
+    const res = await fetch('/api/owner/settings', {
+      method: 'PUT',
+      headers: authHeaders(),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({ appsScriptUrl: trimmedUrl }),
+    });
+    if (res.status === 401 || res.status === 403) {
+      onLogout();
+      throw new Error('Unauthorized Owner session');
+    }
+    const data = await safeJson<{
+      ok?: boolean;
+      error?: string;
+      urlChanged?: boolean;
+      settings?: { appsScriptUrl?: string };
+    }>(res);
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `Failed to save settings (HTTP ${res.status})`);
+    }
+    const verifyRes = await fetchJson('/api/owner/settings');
+    const persistedUrl = String(
+      verifyRes?.settings?.appsScriptUrl ?? data.settings?.appsScriptUrl ?? ''
+    ).trim();
+    if (trimmedUrl && !persistedUrl) {
+      throw new Error('Apps Script URL did not persist on the server. Please try again.');
+    }
+    setSavedAppsScriptUrl(persistedUrl);
+    setAppsScriptUrl(persistedUrl);
+    if (data.urlChanged) {
+      hasLoadedProductsRef.current = false;
+      loadedSecondaryTabsRef.current.delete('products');
+    }
+    return persistedUrl;
+  }
+
   async function handleSaveSettings(e: FormEvent) {
     e.preventDefault();
     setSheetsConnectionFeedback(null);
+    setSavingAppsScriptUrl(true);
     try {
-      const res = await fetch('/api/owner/settings', {
-        method: 'PUT',
-        headers: authHeaders(),
-        body: JSON.stringify({ appsScriptUrl: appsScriptUrl.trim() }),
-      });
-      const data = await safeJson<{ ok?: boolean; error?: string }>(res);
-      if (!data.ok) {
-        const msg = data.error || 'Failed to save settings';
-        setSheetsConnectionFeedback({ type: 'err', text: msg });
-        setBanner({ type: 'err', text: msg });
-        return;
-      }
-      const okMsg = 'Google Apps Script URL saved.';
+      const persistedUrl = await persistAppsScriptUrlToServer(appsScriptUrl);
+      const okMsg = persistedUrl
+        ? `Google Apps Script URL saved: ${persistedUrl}`
+        : 'Google Apps Script URL cleared.';
       setSheetsConnectionFeedback({ type: 'ok', text: okMsg });
       setBanner({ type: 'ok', text: okMsg });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save settings';
       setSheetsConnectionFeedback({ type: 'err', text: msg });
       setBanner({ type: 'err', text: msg });
+    } finally {
+      setSavingAppsScriptUrl(false);
     }
   }
 
@@ -1573,15 +2106,27 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setSheetsConnectionFeedback(null);
     setTestingSheets(true);
     try {
+      const enteredUrl = appsScriptUrl.trim();
+      const targetUrl =
+        enteredUrl && enteredUrl !== savedAppsScriptUrl.trim()
+          ? await persistAppsScriptUrlToServer(enteredUrl)
+          : savedAppsScriptUrl.trim() || enteredUrl;
       const res = await fetch('/api/owner/test-sheets', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ appsScriptUrl: appsScriptUrl.trim() }),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(targetUrl ? { appsScriptUrl: targetUrl } : {}),
       });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
       const data = await safeJson<{
         ok?: boolean;
         error?: string;
         appsScriptUrl?: string;
+        savedAppsScriptUrl?: string;
         ownerConfigured?: boolean;
         authSupported?: boolean;
         authNote?: string;
@@ -1590,11 +2135,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         version?: string;
         totalProducts?: number;
       }>(res);
-      if (!data.ok) {
+      if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Could not connect to Google Apps Script.');
       }
-      if (data.appsScriptUrl) {
-        setAppsScriptUrl(data.appsScriptUrl);
+      const authoritativeUrl = String(
+        data.savedAppsScriptUrl || data.appsScriptUrl || targetUrl || ''
+      ).trim();
+      if (authoritativeUrl) {
+        setSavedAppsScriptUrl(authoritativeUrl);
+        setAppsScriptUrl(authoritativeUrl);
       }
       let msg: string;
       if (data.mode === 'api_v3') {
@@ -1607,7 +2156,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           ? data.ownerConfigured
             ? ' Owner authentication supported and configured.'
             : ' Owner authentication supported (claim Owner in Sheet on first sync).'
-          : ' Read-only deployment: Owner auth & write sync require deploying Code.gs v3.1+.';
+          : ' Read-only deployment: Owner auth & write sync require deploying Code.gs v4.1.';
         msg = `${data.message || 'KMS AUTO TRADERS API connected'}${ver}${count}${authStatusText}`;
       } else {
         msg = data.ownerConfigured
@@ -1630,25 +2179,46 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setSheetsConnectionFeedback(null);
     setPullingSheets(true);
     try {
+      const enteredUrl = appsScriptUrl.trim();
+      const targetUrl =
+        enteredUrl && enteredUrl !== savedAppsScriptUrl.trim()
+          ? await persistAppsScriptUrlToServer(enteredUrl)
+          : savedAppsScriptUrl.trim() || enteredUrl;
       const res = await fetch('/api/owner/pull-sheets', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ appsScriptUrl: appsScriptUrl.trim() }),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(targetUrl ? { appsScriptUrl: targetUrl } : {}),
       });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
       const data = await safeJson<{
         ok?: boolean;
+        sheetsAuthRequired?: boolean;
         error?: string;
         imported?: number;
         updated?: number;
         skipped?: number;
         total?: number;
         appsScriptUrl?: string;
+        savedAppsScriptUrl?: string;
       }>(res);
-      if (!data.ok) {
+      if (!res.ok || !data.ok) {
+        if (data.sheetsAuthRequired) {
+          setSheetsAuthRequired(true);
+        }
         throw new Error(data.error || 'Could not pull products from Google Sheet.');
       }
-      if (data.appsScriptUrl) {
-        setAppsScriptUrl(data.appsScriptUrl);
+      setSheetsAuthRequired(false);
+      const authoritativeUrl = String(
+        data.savedAppsScriptUrl || data.appsScriptUrl || targetUrl || ''
+      ).trim();
+      if (authoritativeUrl) {
+        setSavedAppsScriptUrl(authoritativeUrl);
+        setAppsScriptUrl(authoritativeUrl);
       }
       const msg = `Pulled from Google Sheet: ${data.imported || 0} added, ${data.updated || 0} updated${
         data.skipped ? `, ${data.skipped} blank rows skipped` : ''
@@ -1662,6 +2232,109 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: msg });
     } finally {
       setPullingSheets(false);
+    }
+  }
+
+  async function handleAuthenticateSheetsOwner(e?: FormEvent) {
+    if (e) e.preventDefault();
+    setBanner(null);
+    setSheetsConnectionFeedback(null);
+    const trimmedUser = sheetUsername.trim();
+    if (!trimmedUser || !sheetPassword) {
+      const msg = 'Enter your Google Sheet Owner username and password (from the Sheet USERS tab).';
+      setSheetsConnectionFeedback({ type: 'err', text: msg });
+      setProductsError(msg);
+      return;
+    }
+    setSheetsAuthLoading(true);
+    try {
+      const enteredUrl = appsScriptUrl.trim();
+      const targetUrl =
+        enteredUrl && enteredUrl !== savedAppsScriptUrl.trim()
+          ? await persistAppsScriptUrlToServer(enteredUrl)
+          : savedAppsScriptUrl.trim() || enteredUrl;
+
+      const res = await fetch('/api/owner/sheets-auth', {
+        method: 'POST',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          ...(targetUrl ? { appsScriptUrl: targetUrl } : {}),
+          username: trimmedUser,
+          password: sheetPassword,
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
+      const data = await safeJson<{
+        ok?: boolean;
+        error?: string;
+        connected?: boolean;
+        username?: string;
+        expiresAt?: number;
+        totalProducts?: number;
+        withPurchasePrice?: number;
+        withMechanicPrice?: number;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Google Sheet Owner authentication failed.');
+      }
+
+      setSheetPassword('');
+      setSheetsAuthRequired(false);
+      setProductsError(null);
+      setPricingNotice(null);
+      setSheetsAuthStatus({
+        connected: Boolean(data.connected),
+        username: String(data.username || trimmedUser),
+        expiresAt: Number(data.expiresAt || 0),
+      });
+      const okMsg = `Google Sheet Owner authenticated (@${data.username || trimmedUser}). Loaded ${data.totalProducts ?? 0} products (${data.withPurchasePrice ?? 0} Purchase_Price, ${data.withMechanicPrice ?? 0} Mechanic_Price) and persisted session across restarts.`;
+      setSheetsConnectionFeedback({ type: 'ok', text: okMsg });
+      setBanner({ type: 'ok', text: okMsg });
+      await Promise.all([loadProducts({ refresh: true }), loadDashboardSummary()]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sheet Owner authentication failed.';
+      setSheetsConnectionFeedback({ type: 'err', text: msg });
+      setProductsError(msg);
+      setBanner({ type: 'err', text: msg });
+    } finally {
+      setSheetsAuthLoading(false);
+    }
+  }
+
+  async function handleDisconnectSheetsAuth() {
+    setBanner(null);
+    setSheetsConnectionFeedback(null);
+    setSheetsAuthLoading(true);
+    try {
+      const res = await fetch('/api/owner/sheets-auth', {
+        method: 'DELETE',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
+      const data = await safeJson<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not clear Google Sheet Owner session.');
+      }
+      setSheetsAuthStatus({ connected: false, username: '', expiresAt: 0 });
+      setSheetsAuthRequired(true);
+      const msg = 'Google Sheet Owner token cleared from this server.';
+      setSheetsConnectionFeedback({ type: 'ok', text: msg });
+      setBanner({ type: 'ok', text: msg });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to disconnect Sheet session.';
+      setSheetsConnectionFeedback({ type: 'err', text: msg });
+    } finally {
+      setSheetsAuthLoading(false);
     }
   }
 
@@ -1720,14 +2393,20 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       const res = await fetch('/api/owner/settings', {
         method: 'PUT',
         headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
         body: JSON.stringify({
           customerPointsPer100: Number(custPtsRateInput || 0),
           mechanicPointsPer100: Number(mechPtsRateInput || 0),
           pointValueInr: Number(pointValInput || 0),
         }),
       });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
       const data = await safeJson<{ ok?: boolean; error?: string }>(res);
-      if (!data.ok) {
+      if (!res.ok || !data.ok) {
         setBanner({ type: 'err', text: data.error || 'Failed to save points rules' });
         return;
       }
@@ -1846,36 +2525,122 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  async function handlePushProductsToZoho() {
+  async function handlePushProductsToZoho(options?: { testSingle?: boolean }) {
+    const isSingleTest = Boolean(options?.testSingle);
+    zohoPushStopRef.current = false;
     setBanner(null);
     setZohoFeedback(null);
     setLastPushResult(null);
-    setZohoBusy('push-items');
+    setZohoPushProgress(null);
+    setZohoBusy(isSingleTest ? 'push-single' : 'push-items');
+
+    const batchSize = isSingleTest ? 1 : 20;
+    const batchSessionId = `zpush-${Date.now()}`;
+    let offset = 0;
+    let totalProducts = 0;
+    let processedCount = 0;
+    let totalCreated = 0;
+    let totalUpdated = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
+    let resolvedSource = '';
+    let resolvedOrgId = '';
+    let ownerAuthLoaded: boolean | undefined;
+    const allSkippedItems: NonNullable<ZohoPushResult['skippedItems']> = [];
+    const allFailedItems: NonNullable<ZohoPushResult['failedItems']> = [];
+    const allSyncedItems: NonNullable<ZohoPushResult['syncedItems']> = [];
+    const notices = new Set<string>();
+    let stoppedEarly = false;
+
     try {
-      const res = await fetch('/api/owner/zoho/sync-items', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      });
-      if (res.status === 401 || res.status === 403) {
-        onLogout();
-        return;
+      while (true) {
+        if (zohoPushStopRef.current) {
+          stoppedEarly = true;
+          break;
+        }
+
+        const res = await fetch('/api/owner/zoho/sync-items', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            offset,
+            limit: batchSize,
+            source: 'auto',
+            batchSessionId,
+          }),
+        });
+        if (res.status === 401 || res.status === 403) {
+          onLogout();
+          return;
+        }
+        const data = await safeJson<ZohoPushResult>(res);
+
+        resolvedSource = data.source || resolvedSource;
+        resolvedOrgId = data.organizationId || resolvedOrgId;
+        if (data.ownerAuthLoaded !== undefined) ownerAuthLoaded = data.ownerAuthLoaded;
+        if (data.notice) notices.add(data.notice);
+
+        totalProducts = data.totalProducts ?? totalProducts;
+        processedCount += data.batchCount ?? 0;
+        totalCreated += data.created ?? 0;
+        totalUpdated += data.updated ?? 0;
+        totalSkipped += data.skipped ?? 0;
+        totalFailed += data.failed ?? 0;
+        if (data.skippedItems?.length) allSkippedItems.push(...data.skippedItems);
+        if (data.failedItems?.length) allFailedItems.push(...data.failedItems);
+        if (data.syncedItems?.length) allSyncedItems.push(...data.syncedItems);
+
+        const aggregated: ZohoPushResult = {
+          ok: data.ok && totalFailed === 0,
+          organizationId: resolvedOrgId || data.organizationId,
+          source: resolvedSource || undefined,
+          ownerAuthLoaded,
+          totalProducts,
+          batchStart: 0,
+          batchCount: processedCount,
+          nextOffset: data.nextOffset ?? null,
+          hasMore: Boolean(data.hasMore) && !isSingleTest,
+          created: totalCreated,
+          updated: totalUpdated,
+          skipped: totalSkipped,
+          failed: totalFailed,
+          skippedItems: allSkippedItems,
+          failedItems: allFailedItems,
+          syncedItems: allSyncedItems,
+          notice: Array.from(notices).join(' ') || undefined,
+          errorCode: data.errorCode,
+          httpStatus: data.httpStatus,
+          zohoCode: data.zohoCode,
+          error: data.error,
+        };
+        setLastPushResult(aggregated);
+        if (totalProducts > 0) {
+          setZohoPushProgress({ processed: processedCount, total: isSingleTest ? 1 : totalProducts });
+        }
+
+        if (!res.ok || !data.ok) {
+          const msg =
+            data.error ||
+            `Zoho sync failed: ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped, ${totalFailed} failed.`;
+          setZohoFeedback({ type: 'err', text: msg });
+          setBanner({ type: 'err', text: msg });
+          return;
+        }
+
+        if (isSingleTest || !data.hasMore || data.nextOffset === null || data.nextOffset === undefined) {
+          break;
+        }
+        offset = data.nextOffset;
       }
-      const data = await safeJson<ZohoPushResult>(res);
-      setLastPushResult(data);
-      if (!data.ok) {
-        const msg =
-          data.error ||
-          `Push failed: ${data.created} created, ${data.updated} updated, ${data.skipped} skipped, ${data.failed} failed.`;
-        setZohoFeedback({ type: 'err', text: msg });
-        setBanner({ type: 'err', text: msg });
-        return;
-      }
-      const okMsg =
-        data.notice ||
-        `Zoho Books push complete: ${data.created} created, ${data.updated} updated, ${data.skipped} skipped, ${data.failed} failed.`;
-      setZohoFeedback({ type: 'ok', text: okMsg });
-      setBanner({ type: 'ok', text: okMsg });
+
+      const label = isSingleTest ? 'Single-product Zoho sync test' : stoppedEarly ? 'Batched Zoho push stopped' : 'Zoho Books push complete';
+      const summary = `${label}: ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped, ${totalFailed} failed (${processedCount}/${totalProducts || processedCount} processed).`;
+      const finalMsg = notices.size > 0 && totalCreated === 0 && totalUpdated === 0
+        ? Array.from(notices).join(' ')
+        : summary;
+      setZohoFeedback({ type: totalFailed > 0 ? 'err' : 'ok', text: finalMsg });
+      setBanner({ type: totalFailed > 0 ? 'err' : 'ok', text: finalMsg });
       loadAll();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to push products to Zoho Books.';
@@ -1883,6 +2648,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: msg });
     } finally {
       setZohoBusy(null);
+      setZohoPushProgress(null);
+      zohoPushStopRef.current = false;
     }
   }
 
@@ -2233,6 +3000,9 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   function openBulkCategoryModal() {
     if (selectedProductsList.length === 0 || !bulkTargetCategory.trim()) return;
+    if (!zohoStatus) {
+      void loadZohoStatus();
+    }
     setBulkSyncGoogleSheets(Boolean(appsScriptUrl.trim()));
     setBulkSyncZohoBooks(Boolean(zohoStatus?.connected));
     setBulkConfirmChecked(false);
@@ -2506,6 +3276,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     });
   }, [products, productQuery, productCategoryFilter, productPhotoFilter]);
 
+  useEffect(() => {
+    setProductsPage(1);
+  }, [productQuery, productCategoryFilter, productPhotoFilter, productsPageSize]);
+
+  const productsTotalPages = Math.max(1, Math.ceil(filteredProducts.length / productsPageSize));
+  const safeProductsPage = Math.min(productsPage, productsTotalPages);
+  const paginatedProducts = useMemo(() => {
+    const start = (safeProductsPage - 1) * productsPageSize;
+    return filteredProducts.slice(start, start + productsPageSize);
+  }, [filteredProducts, safeProductsPage, productsPageSize]);
+
   const allFilteredSelected =
     filteredProducts.length > 0 && filteredProducts.every((p) => selectedProductIds.has(p.Product_ID));
   const someFilteredSelected =
@@ -2724,39 +3505,48 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         )}
 
         {/* 1. OVERVIEW TAB */}
+        {tab === 'overview' && loading && !summary && (
+          <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard summary">
+            <div className="p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center gap-3 text-sm font-semibold text-slate-600 dark:text-zinc-300">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+              Loading Owner Dashboard summary...
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {[0, 1, 2, 3].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-24 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 animate-pulse"
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tab === 'overview' && !loading && dashboardError && !summary && (
+          <div className="p-5 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-sm font-bold text-red-800 dark:text-red-200">
+                  Unable to load Owner Dashboard Summary
+                </div>
+                <div className="text-xs text-red-700 dark:text-red-300 mt-0.5">{dashboardError}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadDashboardSummary()}
+              className="min-h-[40px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          </div>
+        )}
+
         {tab === 'overview' && summary && (
           <div className="space-y-6">
             <PWAInstallBanner portalLabel="Owner App" />
-            {productsError && (
-              <div className="p-4 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <div className="text-xs font-bold text-red-800 dark:text-red-200">
-                      Zoho Books Product Sync Error
-                    </div>
-                    <div className="text-xs text-red-700 dark:text-red-300">{productsError}</div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => loadAll()}
-                    className="min-h-[38px] px-3 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Retry
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTab('users')}
-                    className="min-h-[38px] px-3 rounded-xl border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 text-xs font-bold cursor-pointer"
-                  >
-                    Zoho Settings →
-                  </button>
-                </div>
-              </div>
-            )}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <MetricCard label="Total SKUs" value={String(summary.totalProducts)} sub={`${summary.totalUnits} total units`} />
               <MetricCard
@@ -2783,17 +3573,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   Offline Inventory Reporting
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                  Export the current inventory ({products.length} spare part{products.length === 1 ? '' : 's'}) with pricing and stock values as a CSV file.
+                  Export the current inventory ({products.length > 0 ? products.length : summary.totalProducts} spare part{(products.length > 0 ? products.length : summary.totalProducts) === 1 ? '' : 's'}) with pricing and stock values as a CSV file.
                 </p>
               </div>
               <button
                 type="button"
-                disabled={loading || products.length === 0}
+                disabled={csvDownloading || summary.totalProducts === 0}
                 onClick={handleDownloadInventoryCsv}
                 className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
               >
-                <Download className="w-4 h-4" />
-                Download Inventory CSV
+                {csvDownloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                {csvDownloading ? 'Preparing CSV...' : 'Download Inventory CSV'}
               </button>
             </div>
 
@@ -3200,33 +3990,73 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         {tab === 'products' && (
           <div className="space-y-4">
             {productsError && (
-              <div className="p-4 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <div className="text-xs font-bold text-red-800 dark:text-red-200">
-                      Google Sheets Product API Connection Error
+              <div className="p-4 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-bold text-red-800 dark:text-red-200">
+                        {sheetsAuthRequired
+                          ? 'Google Sheets Owner Authentication Required (Private Price Feed)'
+                          : 'Google Sheets Product API Connection Error'}
+                      </div>
+                      <div className="text-xs text-red-700 dark:text-red-300">{productsError}</div>
                     </div>
-                    <div className="text-xs text-red-700 dark:text-red-300">{productsError}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => loadAll()}
+                      className="min-h-[38px] px-3 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry Sync
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab('users')}
+                      className="min-h-[38px] px-3 rounded-xl border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 text-xs font-bold cursor-pointer"
+                    >
+                      Google Sheets Settings →
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => loadAll()}
-                    className="min-h-[38px] px-3 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                {sheetsAuthRequired && (
+                  <form
+                    onSubmit={handleAuthenticateSheetsOwner}
+                    className="pt-3 border-t border-red-200 dark:border-red-900/70 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Retry Sync
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTab('users')}
-                    className="min-h-[38px] px-3 rounded-xl border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 text-xs font-bold cursor-pointer"
-                  >
-                    Google Sheets Settings →
-                  </button>
-                </div>
+                    <div className="sm:col-span-4">
+                      <InputField
+                        label="Sheet Owner Username"
+                        value={sheetUsername}
+                        onChange={setSheetUsername}
+                        placeholder="Owner username in USERS sheet"
+                        required
+                      />
+                    </div>
+                    <div className="sm:col-span-4">
+                      <InputField
+                        label="Sheet Owner Password"
+                        type="password"
+                        value={sheetPassword}
+                        onChange={setSheetPassword}
+                        placeholder="Password in USERS sheet"
+                        required
+                      />
+                    </div>
+                    <div className="sm:col-span-4">
+                      <button
+                        type="submit"
+                        disabled={sheetsAuthLoading || !sheetUsername.trim() || !sheetPassword}
+                        className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {sheetsAuthLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {sheetsAuthLoading ? 'Authenticating...' : 'Authenticate & Load Private Prices'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             )}
 
@@ -3305,11 +4135,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={loading || products.length === 0}
+                  disabled={csvDownloading || productsLoading || products.length === 0}
                   onClick={handleDownloadInventoryCsv}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
                 >
-                  <Download className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                  {csvDownloading ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-700 dark:text-emerald-400" />
+                  ) : (
+                    <Download className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                  )}
                   Download Inventory CSV
                 </button>
                 <button
@@ -3796,11 +4630,23 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   <div className="flex flex-wrap items-center gap-2">
                     <label className="min-h-[44px] px-4 py-2 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer">
                       {uploadingImage ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                      {uploadingImage ? 'Uploading...' : pImageUrl ? 'Replace Photo' : 'Upload Photo'}
+                      {uploadingImage ? 'Uploading...' : pImageUrl ? 'Change Photo' : 'Upload Photo'}
                       <input
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,image/*"
-                        onChange={handleImageFileChange}
+                        accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                        onChange={handleFormPhotoSelect}
+                        disabled={uploadingImage}
+                        className="hidden"
+                      />
+                    </label>
+                    <label className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer">
+                      <Camera className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                      Camera
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleFormPhotoSelect}
                         disabled={uploadingImage}
                         className="hidden"
                       />
@@ -3913,8 +4759,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       </button>
                     ))}
                   </div>
-                  <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap shrink-0 pl-1">
-                    Showing {filteredProducts.length}
+                  <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap shrink-0 pl-1 flex items-center gap-2">
+                    {productsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />}
+                    <span>
+                      {filteredProducts.length === 0
+                        ? 'Showing 0'
+                        : `Showing ${(safeProductsPage - 1) * productsPageSize + 1}–${Math.min(
+                            safeProductsPage * productsPageSize,
+                            filteredProducts.length
+                          )} of ${filteredProducts.length}`}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -4032,7 +4886,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                  {filteredProducts.length === 0 ? (
+                  {productsLoading && products.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 px-4 text-center text-slate-500 dark:text-zinc-400">
+                        <div className="inline-flex items-center gap-2 font-semibold text-xs">
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                          Loading spare parts catalog...
+                        </div>
+                      </td>
+                    </tr>
+                  ) : filteredProducts.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-10 px-4 text-center text-slate-500 dark:text-zinc-400 space-y-2">
                         <div>
@@ -4060,7 +4923,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       </td>
                     </tr>
                   ) : (
-                    filteredProducts.map((p) => {
+                    paginatedProducts.map((p) => {
                       const isRowUploading = uploadingRowProductId === p.Product_ID;
                       const hasPhoto = Boolean(p.Image_URL && p.Image_URL.trim());
                       const isSelected = selectedProductIds.has(p.Product_ID);
@@ -4144,10 +5007,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center gap-1">
-                              <label
+                              <button
+                                type="button"
+                                disabled={Boolean(uploadingRowProductId)}
+                                onClick={() =>
+                                  openPhotoUploadModal({
+                                    productId: p.Product_ID,
+                                    productName: p.Product_Name,
+                                    sku: p.SKU,
+                                    currentImageUrl: p.Image_URL || '',
+                                    updateSheet: true,
+                                  })
+                                }
                                 title={hasPhoto ? `Change photo for ${p.Product_Name}` : `Upload photo for ${p.Product_Name}`}
                                 aria-label={hasPhoto ? `Change photo for ${p.Product_Name}` : `Upload photo for ${p.Product_Name}`}
-                                className={`min-h-[36px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                                className={`min-h-[36px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
                                   hasPhoto
                                     ? 'border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
                                     : 'border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
@@ -4158,17 +5032,10 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                                 ) : (
                                   <Camera className="w-3.5 h-3.5" />
                                 )}
-                                <span className="hidden sm:inline">
-                                  {isRowUploading ? 'Uploading...' : hasPhoto ? 'Photo' : 'Upload Pic'}
+                                <span className="hidden sm:inline whitespace-nowrap">
+                                  {isRowUploading ? 'Uploading...' : hasPhoto ? 'Change Photo' : 'Upload Photo'}
                                 </span>
-                                <input
-                                  type="file"
-                                  accept="image/jpeg,image/png,image/webp,image/*"
-                                  onChange={(e) => handleQuickRowImageUpload(p, e)}
-                                  disabled={Boolean(uploadingRowProductId)}
-                                  className="hidden"
-                                />
-                              </label>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => startEditProduct(p)}
@@ -4194,6 +5061,49 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </tbody>
               </table>
             </div>
+
+            {filteredProducts.length > 0 && (
+              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-3 text-slate-600 dark:text-zinc-300 font-medium">
+                  <span>
+                    Showing {(safeProductsPage - 1) * productsPageSize + 1}–
+                    {Math.min(safeProductsPage * productsPageSize, filteredProducts.length)} of{' '}
+                    {filteredProducts.length} spare parts
+                  </span>
+                  <select
+                    aria-label="Products per page"
+                    value={productsPageSize}
+                    onChange={(e) => setProductsPageSize(Number(e.target.value) as 25 | 50 | 100)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs font-semibold"
+                  >
+                    <option value={25}>25 / page</option>
+                    <option value={50}>50 / page</option>
+                    <option value={100}>100 / page</option>
+                  </select>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safeProductsPage <= 1}
+                    onClick={() => setProductsPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 font-semibold cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <span className="font-mono font-semibold text-slate-700 dark:text-zinc-200 px-2">
+                    Page {safeProductsPage} / {productsTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeProductsPage >= productsTotalPages}
+                    onClick={() => setProductsPage((p) => Math.min(productsTotalPages, p + 1))}
+                    className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 font-semibold cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
 
             {bulkModalOpen && (
               <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
@@ -4532,6 +5442,236 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </div>
             )}
 
+            {photoModalTarget && (
+              <div
+                onClick={closePhotoUploadModal}
+                className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl max-w-lg w-full p-5 space-y-4 max-h-[92vh] overflow-y-auto"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                        {photoModalTarget.currentImageUrl ? 'Change Product Photo' : 'Upload Product Photo'}
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-zinc-300 truncate mt-0.5">
+                        {photoModalTarget.productName} · <span className="font-mono">{photoModalTarget.sku}</span>
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-zinc-400 mt-0.5">
+                        Google Drive: KMS_PRODUCT_IMAGES/{photoModalTarget.productId.replace(/[^a-zA-Z0-9_-]/g, '_')}.
+                        {photoPreviewData?.ext || 'jpg'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        photoUploadStage === 'uploading' ||
+                        photoUploadStage === 'saving' ||
+                        photoUploadStage === 'compressing'
+                      }
+                      onClick={closePhotoUploadModal}
+                      aria-label="Close photo upload modal"
+                      className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Camera Capture & File/Gallery Pickers (JPG, JPEG, PNG, WEBP) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label
+                      className={`min-h-[44px] px-4 py-2.5 rounded-xl border border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer ${
+                        photoUploadStage === 'uploading' || photoUploadStage === 'saving'
+                          ? 'opacity-50 pointer-events-none'
+                          : ''
+                      }`}
+                    >
+                      <Camera className="w-4 h-4" />
+                      Take Camera Photo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        disabled={photoUploadStage === 'uploading' || photoUploadStage === 'saving'}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handleSelectPhotoForModal(f);
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                    <label
+                      className={`min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-800 dark:text-zinc-200 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer ${
+                        photoUploadStage === 'uploading' || photoUploadStage === 'saving'
+                          ? 'opacity-50 pointer-events-none'
+                          : ''
+                      }`}
+                    >
+                      <Upload className="w-4 h-4" />
+                      {photoPreviewData ? 'Choose Another File' : 'Select JPG / PNG / WEBP'}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                        disabled={photoUploadStage === 'uploading' || photoUploadStage === 'saving'}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handleSelectPhotoForModal(f);
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Image Preview Before Saving */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {photoModalTarget.currentImageUrl && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                          Current Product Photo
+                        </div>
+                        <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white overflow-hidden aspect-square flex items-center justify-center p-2">
+                          <ProductThumb
+                            src={photoModalTarget.currentImageUrl}
+                            alt={photoModalTarget.productName}
+                            sizeClass="w-full h-full"
+                            fit="contain"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className={`space-y-1.5 ${photoModalTarget.currentImageUrl ? '' : 'sm:col-span-2'}`}>
+                      <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 flex items-center justify-between gap-2">
+                        <span>Preview Before Saving</span>
+                        {photoPreviewData && (
+                          <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400">
+                            {photoPreviewData.width}×{photoPreviewData.height} ·{' '}
+                            {Math.max(1, Math.round(photoPreviewData.compressedBytes / 1024))} KB
+                          </span>
+                        )}
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 overflow-hidden aspect-square max-h-64 w-full flex items-center justify-center p-2">
+                        {photoUploadStage === 'compressing' ? (
+                          <div className="flex flex-col items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                            <Loader2 className="w-6 h-6 animate-spin text-emerald-700" />
+                            Optimizing image for fast upload...
+                          </div>
+                        ) : photoPreviewData ? (
+                          <img
+                            src={photoPreviewData.dataUrl}
+                            alt={`Preview for ${photoModalTarget.productName}`}
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <div className="text-center px-4 space-y-1.5 text-slate-500 dark:text-zinc-400">
+                            <Camera className="w-7 h-7 mx-auto opacity-60" />
+                            <div className="text-xs font-medium">
+                              Capture or select a JPG, PNG, or WEBP photo to preview before saving.
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Upload Progress Bar */}
+                  {(photoUploadStage === 'compressing' ||
+                    photoUploadStage === 'uploading' ||
+                    photoUploadStage === 'saving' ||
+                    photoUploadStage === 'success') && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-semibold">
+                        <span className="text-slate-700 dark:text-zinc-300">
+                          {photoUploadStage === 'compressing'
+                            ? 'Compressing image...'
+                            : photoUploadStage === 'uploading'
+                              ? 'Uploading photo...'
+                              : photoUploadStage === 'saving'
+                                ? 'Saving permanently in Google Drive (KMS_PRODUCT_IMAGES) & updating PRODUCTS sheet...'
+                                : 'Upload Complete'}
+                        </span>
+                        <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                          {photoUploadProgress}%
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-700 transition-all duration-200"
+                          style={{ width: `${Math.min(100, Math.max(0, photoUploadProgress))}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {photoUploadFeedback && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs font-semibold space-y-2 ${
+                        photoUploadFeedback.type === 'ok'
+                          ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                          : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+                      }`}
+                    >
+                      <div>{photoUploadFeedback.text}</div>
+                      {photoUploadFeedback.sheetsAuthRequired && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPhotoModalTarget(null);
+                            setTab('users');
+                          }}
+                          className="min-h-[34px] px-3 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Authenticate Google Sheet Owner →
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-100 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      disabled={
+                        photoUploadStage === 'uploading' ||
+                        photoUploadStage === 'saving' ||
+                        photoUploadStage === 'compressing'
+                      }
+                      onClick={closePhotoUploadModal}
+                      className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+                    >
+                      {photoUploadStage === 'success' ? 'Done' : 'Cancel'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !photoPreviewData ||
+                        photoUploadStage === 'compressing' ||
+                        photoUploadStage === 'uploading' ||
+                        photoUploadStage === 'saving' ||
+                        photoUploadStage === 'success'
+                      }
+                      onClick={() => void handleConfirmPhotoModalUpload()}
+                      className="min-h-[42px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      {photoUploadStage === 'uploading' || photoUploadStage === 'saving' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" />
+                      )}
+                      {photoUploadStage === 'uploading' || photoUploadStage === 'saving'
+                        ? 'Saving Photo...'
+                        : photoUploadStage === 'success'
+                          ? 'Saved Permanently'
+                          : 'Save & Upload Photo'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {previewPhoto && (
               <div
                 onClick={() => setPreviewPhoto(null)}
@@ -4560,11 +5700,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     </button>
                   </div>
                   <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white overflow-hidden aspect-square flex items-center justify-center">
-                    <img
+                    <ProductThumb
                       src={previewPhoto.url}
                       alt={previewPhoto.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-contain"
+                      sizeClass="w-full h-full"
+                      fit="contain"
                     />
                   </div>
                 </div>
@@ -6092,12 +7232,25 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   placeholder="https://script.google.com/macros/s/.../exec"
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs font-mono"
                 />
+                <div className="text-[11px] text-slate-600 dark:text-zinc-400 break-all">
+                  <span className="font-semibold">Persisted URL:</span>{' '}
+                  <span className="font-mono text-slate-800 dark:text-zinc-200">
+                    {savedAppsScriptUrl || 'Not saved yet'}
+                  </span>
+                  {appsScriptUrl.trim() !== savedAppsScriptUrl.trim() && (
+                    <span className="ml-2 text-amber-700 dark:text-amber-400 font-semibold">
+                      (Unsaved edit — click Save Connection URL)
+                    </span>
+                  )}
+                </div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="submit"
-                    className="min-h-[42px] px-4 rounded-xl bg-slate-900 dark:bg-zinc-800 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                    disabled={savingAppsScriptUrl}
+                    className="min-h-[42px] px-4 rounded-xl bg-slate-900 dark:bg-zinc-800 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    Save Connection URL
+                    {savingAppsScriptUrl && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {savingAppsScriptUrl ? 'Saving...' : 'Save Connection URL'}
                   </button>
                   <button
                     type="button"
@@ -6149,6 +7302,71 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     {sheetsConnectionFeedback.text}
                   </div>
                 )}
+
+                <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 dark:text-white">
+                        Google Sheet Owner Authentication (Private Price Feed)
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        Persisted encrypted server session for authenticated <span className="font-mono">getOwnerProducts</span> (<span className="font-mono">Purchase_Price</span> &amp; <span className="font-mono">Mechanic_Price</span>).
+                      </p>
+                    </div>
+                    {sheetsAuthStatus?.connected ? (
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          Active (@{sheetsAuthStatus.username || 'owner'})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={sheetsAuthLoading}
+                          onClick={handleDisconnectSheetsAuth}
+                          className="min-h-[34px] px-3 rounded-lg border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-bold cursor-pointer"
+                        >
+                          Disconnect Session
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs font-bold text-amber-700 dark:text-amber-400">
+                        Not Authenticated
+                      </span>
+                    )}
+                  </div>
+
+                  {!sheetsAuthStatus?.connected && (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                      <div className="sm:col-span-4">
+                        <InputField
+                          label="Sheet Owner Username"
+                          value={sheetUsername}
+                          onChange={setSheetUsername}
+                          placeholder="Owner username in USERS sheet"
+                        />
+                      </div>
+                      <div className="sm:col-span-4">
+                        <InputField
+                          label="Sheet Owner Password"
+                          type="password"
+                          value={sheetPassword}
+                          onChange={setSheetPassword}
+                          placeholder="Password in USERS sheet"
+                        />
+                      </div>
+                      <div className="sm:col-span-4">
+                        <button
+                          type="button"
+                          disabled={sheetsAuthLoading || !sheetUsername.trim() || !sheetPassword}
+                          onClick={() => void handleAuthenticateSheetsOwner()}
+                          className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          {sheetsAuthLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {sheetsAuthLoading ? 'Authenticating...' : 'Authenticate Sheet Owner'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </form>
 
               <form
@@ -6186,7 +7404,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   />
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                  Uses the Owner account in your Google Sheet <span className="font-mono">USERS</span> tab (automatically created on first sync if <span className="font-mono">USERS</span> has no Owner yet when running <span className="font-mono">Code.gs v3.1</span>).
+                  Uses the Owner account in your Google Sheet <span className="font-mono">USERS</span> tab (automatically created on first sync if <span className="font-mono">USERS</span> has no Owner yet when running <span className="font-mono">Code.gs v4.1</span>).
                 </p>
 
                 {(syncingSheets || syncProgress?.step === 'done') && syncProgress && (
@@ -6606,6 +7824,37 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       )}
                     </div>
                   )}
+
+                  {zohoStatus?.diagnostics?.oauthDiagnostics && (
+                    <div className="rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 p-2.5 text-[11px] font-mono space-y-1">
+                      <div className="font-bold text-slate-700 dark:text-zinc-300">
+                        OAuth Environment Diagnostics (Non-Secret)
+                      </div>
+                      <div className="text-slate-600 dark:text-zinc-400">
+                        Source: {zohoStatus.diagnostics.oauthDiagnostics.credentialSource} · Token Endpoint: {zohoStatus.diagnostics.oauthDiagnostics.tokenEndpoint}
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        <span className={zohoStatus.diagnostics.oauthDiagnostics.clientIdFormatOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                          Client ID: {zohoStatus.diagnostics.oauthDiagnostics.clientIdFormatOk ? 'Format OK' : 'Missing/Invalid'}
+                        </span>
+                        <span className={zohoStatus.diagnostics.oauthDiagnostics.clientSecretFormatOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                          Client Secret: {zohoStatus.diagnostics.oauthDiagnostics.clientSecretFormatOk ? 'Format OK' : 'Missing/Invalid'}
+                        </span>
+                        <span className={zohoStatus.diagnostics.oauthDiagnostics.refreshTokenFormatOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                          Refresh Token: {zohoStatus.diagnostics.oauthDiagnostics.refreshTokenFormatOk ? 'Format OK' : 'Missing/Invalid'}
+                        </span>
+                        <span className={!zohoStatus.diagnostics.oauthDiagnostics.hasWhitespaceOrQuotes ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                          Whitespace/Quotes: {zohoStatus.diagnostics.oauthDiagnostics.hasWhitespaceOrQuotes ? 'DETECTED' : 'None'}
+                        </span>
+                        <span className={!zohoStatus.diagnostics.oauthDiagnostics.hasMalformedEnvKey ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400 font-bold'}>
+                          Malformed ZOHO_CLIENT_* Secret Key: {zohoStatus.diagnostics.oauthDiagnostics.hasMalformedEnvKey ? 'DETECTED (cleanup needed)' : 'None'}
+                        </span>
+                        <span className={zohoStatus.diagnostics.oauthDiagnostics.orgIdMatchesEnforced ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400 font-bold'}>
+                          Org ID Numeric (60057355319): {zohoStatus.diagnostics.oauthDiagnostics.orgIdMatchesEnforced ? 'Match' : zohoStatus.diagnostics.oauthDiagnostics.orgIdNumeric ? 'Wrong Numeric ID' : 'Non-Numeric / Invalid'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {!zohoStatus?.connected ? (
@@ -6697,11 +7946,34 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       <button
                         type="button"
                         disabled={zohoBusy !== null}
-                        onClick={handlePushProductsToZoho}
+                        onClick={() => handlePushProductsToZoho({ testSingle: true })}
+                        className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 text-xs font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        {zohoBusy === 'push-single' ? 'Testing 1 Product...' : 'Test 1 Product Sync'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={zohoBusy !== null}
+                        onClick={() => handlePushProductsToZoho({ testSingle: false })}
                         className="min-h-[44px] px-4 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-40 text-xs font-bold whitespace-nowrap cursor-pointer"
                       >
-                        {zohoBusy === 'push-items' ? 'Pushing Items...' : 'Push Products to Zoho'}
+                        {zohoBusy === 'push-items'
+                          ? zohoPushProgress
+                            ? `Pushing (${zohoPushProgress.processed}/${zohoPushProgress.total})...`
+                            : 'Pushing Items...'
+                          : 'Push Products to Zoho'}
                       </button>
+                      {zohoBusy === 'push-items' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            zohoPushStopRef.current = true;
+                          }}
+                          className="min-h-[44px] px-3.5 rounded-xl border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          Stop Batch Sync
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={zohoBusy !== null}
@@ -6752,19 +8024,46 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
                     {lastPushResult && (
                       <div className="bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl p-3.5 text-xs space-y-2">
-                        <div className="flex flex-wrap items-center gap-3 font-mono font-bold">
-                          <span className="text-emerald-700 dark:text-emerald-400">Created: {lastPushResult.created}</span>
-                          <span className="text-slate-700 dark:text-zinc-300">Updated: {lastPushResult.updated}</span>
-                          <span className="text-amber-700 dark:text-amber-400">Skipped: {lastPushResult.skipped}</span>
-                          <span className="text-red-600 dark:text-red-400">Failed: {lastPushResult.failed}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-3 font-mono font-bold">
+                            <span className="text-emerald-700 dark:text-emerald-400">Created: {lastPushResult.created}</span>
+                            <span className="text-slate-700 dark:text-zinc-300">Updated: {lastPushResult.updated}</span>
+                            <span className="text-amber-700 dark:text-amber-400">Skipped: {lastPushResult.skipped}</span>
+                            <span className="text-red-600 dark:text-red-400">Failed: {lastPushResult.failed}</span>
+                            {typeof lastPushResult.totalProducts === 'number' && lastPushResult.totalProducts > 0 && (
+                              <span className="text-slate-500 dark:text-zinc-400">
+                                Processed: {lastPushResult.batchCount ?? 0}/{lastPushResult.totalProducts}
+                              </span>
+                            )}
+                          </div>
+                          {lastPushResult.source && (
+                            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300">
+                              Source: {lastPushResult.source}
+                            </span>
+                          )}
                         </div>
+                        {lastPushResult.error && (
+                          <div className="text-red-700 dark:text-red-300 font-semibold">
+                            Zoho Error{lastPushResult.errorCode ? ` (${lastPushResult.errorCode})` : ''}{lastPushResult.zohoCode !== undefined ? ` [Code ${lastPushResult.zohoCode}]` : ''}: {lastPushResult.error}
+                          </div>
+                        )}
                         {lastPushResult.notice && (
                           <div className="text-amber-800 dark:text-amber-300 font-medium">{lastPushResult.notice}</div>
                         )}
+                        {lastPushResult.syncedItems && lastPushResult.syncedItems.length > 0 && (
+                          <div className="space-y-1 text-emerald-800 dark:text-emerald-300 max-h-40 overflow-y-auto">
+                            <div className="font-bold">Synced Items ({lastPushResult.syncedItems.length}):</div>
+                            {lastPushResult.syncedItems.slice(0, 25).map((item, idx) => (
+                              <div key={`${item.productId}-${item.zohoItemId}-${idx}`} className="font-mono text-[11px]">
+                                • {item.action} via {item.matchedBy}: {item.sku} ({item.productName}) → Zoho Item ID {item.zohoItemId}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {lastPushResult.skippedItems && lastPushResult.skippedItems.length > 0 && (
-                          <div className="space-y-1 text-amber-800 dark:text-amber-300">
-                            <div className="font-bold">Skipped Reasons:</div>
-                            {lastPushResult.skippedItems.slice(0, 15).map((item, idx) => (
+                          <div className="space-y-1 text-amber-800 dark:text-amber-300 max-h-40 overflow-y-auto">
+                            <div className="font-bold">Skipped Reasons ({lastPushResult.skippedItems.length}):</div>
+                            {lastPushResult.skippedItems.slice(0, 50).map((item, idx) => (
                               <div key={`${item.productId}-${idx}`} className="font-mono text-[11px]">
                                 • {item.sku || item.productId} ({item.productName || 'Unnamed'}): {item.reason}
                               </div>
@@ -6772,11 +8071,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           </div>
                         )}
                         {lastPushResult.failedItems && lastPushResult.failedItems.length > 0 && (
-                          <div className="space-y-1 text-red-700 dark:text-red-300">
-                            <div className="font-bold">Failed Reasons:</div>
-                            {lastPushResult.failedItems.slice(0, 15).map((item, idx) => (
+                          <div className="space-y-1 text-red-700 dark:text-red-300 max-h-48 overflow-y-auto">
+                            <div className="font-bold">Failed Reasons ({lastPushResult.failedItems.length}):</div>
+                            {lastPushResult.failedItems.slice(0, 50).map((item, idx) => (
                               <div key={`${item.productId}-${idx}`} className="font-mono text-[11px]">
-                                • {item.sku || item.productId} ({item.productName || 'Unnamed'}): {item.reason}
+                                • {item.sku || item.productId} ({item.productName || 'Unnamed'}): {item.httpStatus ? `[HTTP ${item.httpStatus}] ` : ''}{item.zohoCode !== undefined ? `[Zoho ${item.zohoCode}] ` : ''}{item.reason}
                               </div>
                             ))}
                           </div>

@@ -1,5 +1,10 @@
 package com.kmsautotraders.app.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,8 +16,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -20,11 +28,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.kmsautotraders.app.data.*
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -48,33 +58,97 @@ fun OwnerDashboardScreen(
     var users by remember { mutableStateOf<List<AppUser>>(emptyList()) }
 
     var loading by remember { mutableStateOf(true) }
+    var productsLoading by remember { mutableStateOf(false) }
+    var dashboardInFlight by remember { mutableStateOf(false) }
+    var productsInFlight by remember { mutableStateOf(false) }
+    var productsLoaded by remember { mutableStateOf(false) }
+    var loadedTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var message by remember { mutableStateOf<String?>(null) }
 
-    fun refreshAll() {
+    fun loadDashboardSummary(force: Boolean = false, bypassCache: Boolean = false) {
+        if (dashboardInFlight && !force) return
+        scope.launch {
+            dashboardInFlight = true
+            loading = true
+            try {
+                val dash = ApiClient.getOwnerDashboard(
+                    summaryOnly = false,
+                    omitImages = true,
+                    bypassCache = bypassCache
+                )
+                summary = dash.first
+                lowStock = dash.second
+            } catch (e: Exception) {
+                message = e.message ?: "Error loading dashboard summary"
+            } finally {
+                loading = false
+                dashboardInFlight = false
+            }
+        }
+    }
+
+    fun loadProductsCatalog(force: Boolean = false, bypassCache: Boolean = false) {
+        if (productsInFlight || (productsLoaded && !force)) return
+        scope.launch {
+            productsInFlight = true
+            productsLoading = true
+            try {
+                products = ApiClient.getOwnerProducts(bypassCache = bypassCache)
+                productsLoaded = true
+            } catch (e: Exception) {
+                message = e.message ?: "Error loading products"
+            } finally {
+                productsLoading = false
+                productsInFlight = false
+            }
+        }
+    }
+
+    fun loadTabData(tabIndex: Int, force: Boolean = false, bypassCache: Boolean = false) {
+        if (!force && loadedTabs.contains(tabIndex)) return
         scope.launch {
             loading = true
             try {
-                products = ApiClient.getOwnerProducts()
-                try {
-                    val dash = ApiClient.getOwnerDashboard()
-                    summary = dash.first
-                    lowStock = dash.second
-                } catch (_: Exception) {
-                    // Keep products loaded even if summary call fails
+                when (tabIndex) {
+                    1 -> loadProductsCatalog(force, bypassCache = bypassCache)
+                    2 -> {
+                        loadProductsCatalog(force, bypassCache = bypassCache)
+                        purchases = runCatching { ApiClient.getPurchases() }.getOrElse { purchases }
+                    }
+                    3 -> {
+                        loadProductsCatalog(force, bypassCache = bypassCache)
+                        sales = runCatching { ApiClient.getSales() }.getOrElse { sales }
+                    }
+                    4 -> {
+                        movements = runCatching { ApiClient.getStockMovements() }.getOrElse { movements }
+                    }
+                    5 -> {
+                        users = runCatching { ApiClient.getUsers() }.getOrElse { users }
+                    }
                 }
-                purchases = runCatching { ApiClient.getPurchases() }.getOrElse { purchases }
-                sales = runCatching { ApiClient.getSales() }.getOrElse { sales }
-                movements = runCatching { ApiClient.getStockMovements() }.getOrElse { movements }
-                users = runCatching { ApiClient.getUsers() }.getOrElse { users }
-            } catch (e: Exception) {
-                message = e.message ?: "Error loading data"
+                loadedTabs = loadedTabs + tabIndex
             } finally {
                 loading = false
             }
         }
     }
 
-    LaunchedEffect(Unit) { refreshAll() }
+    fun refreshAll() {
+        loadedTabs = emptySet()
+        loadDashboardSummary(force = true, bypassCache = true)
+        if (selectedTab != 0) {
+            loadTabData(selectedTab, force = true, bypassCache = true)
+        } else if (productsLoaded) {
+            loadProductsCatalog(force = true, bypassCache = true)
+        }
+    }
+
+    LaunchedEffect(Unit) { loadDashboardSummary() }
+    LaunchedEffect(selectedTab) {
+        if (selectedTab != 0) {
+            loadTabData(selectedTab)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -111,7 +185,7 @@ fun OwnerDashboardScreen(
                 }
             }
 
-            if (loading) {
+            if (loading || productsLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             if (message != null) {
@@ -131,7 +205,9 @@ fun OwnerDashboardScreen(
                             try {
                                 val saved = ApiClient.saveProduct(prod)
                                 products = products.map { existing ->
-                                    if (existing.Product_ID.isNotBlank() && existing.Product_ID == saved.Product_ID) {
+                                    val sameId = existing.Product_ID.isNotBlank() && existing.Product_ID == saved.Product_ID
+                                    val sameSku = existing.Product_ID.isBlank() && existing.SKU.isNotBlank() && existing.SKU.equals(saved.SKU, ignoreCase = true)
+                                    if (sameId || sameSku) {
                                         saved
                                     } else {
                                         existing
@@ -143,6 +219,15 @@ fun OwnerDashboardScreen(
                                 message = e.message
                             }
                         }
+                    },
+                    onPhotoUploaded = { pid, sku, imageUrl ->
+                        products = products.map { existing ->
+                            val sameId = existing.Product_ID.isNotBlank() && existing.Product_ID == pid
+                            val sameSku = existing.Product_ID.isBlank() && sku.isNotBlank() && existing.SKU.equals(sku, ignoreCase = true)
+                            if (sameId || sameSku) existing.copy(Image_URL = imageUrl) else existing
+                        }
+                        message = "Product photo saved permanently to Google Drive"
+                        loadProductsCatalog(force = true, bypassCache = true)
                     },
                     onDelete = { id ->
                         scope.launch {
@@ -265,16 +350,30 @@ private fun StatCard(label: String, value: String, modifier: Modifier = Modifier
 
 private fun formatInr(value: Double): String = String.format(Locale.US, "%.2f", value)
 
+private data class PhotoUploadTarget(
+    val productId: String,
+    val productName: String,
+    val sku: String,
+    val currentImageUrl: String,
+    val updateSheet: Boolean,
+    val onSaved: (String) -> Unit
+)
+
 @Composable
 private fun ProductsTab(
     products: List<OwnerProduct>,
     onSave: (OwnerProduct) -> Unit,
+    onPhotoUploaded: (productId: String, sku: String, imageUrl: String) -> Unit,
     onDelete: (String) -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var currentPage by remember { mutableIntStateOf(1) }
+    val pageSize = 50
     var editingProduct by remember { mutableStateOf<OwnerProduct?>(null) }
+    var photoUploadTarget by remember { mutableStateOf<PhotoUploadTarget?>(null) }
 
+    var draftProductId by remember { mutableStateOf("PRD-${System.currentTimeMillis()}") }
     var name by remember { mutableStateOf("") }
     var sku by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Engine") }
@@ -300,13 +399,46 @@ private fun ProductsTab(
         }
     }
 
+    val totalPages = remember(filteredProducts) {
+        maxOf(1, (filteredProducts.size + pageSize - 1) / pageSize)
+    }
+    val safePage = currentPage.coerceIn(1, totalPages)
+    val pagedProducts = remember(filteredProducts, safePage) {
+        val start = (safePage - 1) * pageSize
+        val end = minOf(start + pageSize, filteredProducts.size)
+        if (start >= end) emptyList() else filteredProducts.subList(start, end)
+    }
+
     if (editingProduct != null) {
         OwnerProductEditDialog(
             product = editingProduct!!,
             onDismiss = { editingProduct = null },
+            onRequestPhotoUpload = { targetProductId, targetName, targetSku, currentUrl, onApplyUrl ->
+                photoUploadTarget = PhotoUploadTarget(
+                    productId = targetProductId,
+                    productName = targetName,
+                    sku = targetSku,
+                    currentImageUrl = currentUrl,
+                    updateSheet = true,
+                    onSaved = { uploadedUrl ->
+                        onApplyUrl(uploadedUrl)
+                        onPhotoUploaded(targetProductId, targetSku, uploadedUrl)
+                    }
+                )
+            },
             onConfirmSave = { updated ->
                 onSave(updated)
                 editingProduct = null
+            }
+        )
+    }
+
+    if (photoUploadTarget != null) {
+        OwnerPhotoUploadDialog(
+            target = photoUploadTarget!!,
+            onDismiss = { photoUploadTarget = null },
+            onSuccess = { uploadedUrl ->
+                photoUploadTarget?.onSaved?.invoke(uploadedUrl)
             }
         )
     }
@@ -315,7 +447,10 @@ private fun ProductsTab(
         item {
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
+                onValueChange = {
+                    searchQuery = it
+                    currentPage = 1
+                },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("Search ${products.size} parts by name, SKU, or category") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
@@ -323,7 +458,15 @@ private fun ProductsTab(
             )
         }
         item {
-            Button(onClick = { showForm = !showForm }, modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    if (!showForm) {
+                        draftProductId = "PRD-${System.currentTimeMillis()}"
+                    }
+                    showForm = !showForm
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Icon(Icons.Default.Add, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(if (showForm) "Close Product Form" else "Add New Spare Part")
@@ -378,12 +521,42 @@ private fun ProductsTab(
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(imageUrl, { imageUrl = it }, label = { Text("Product Image URL (optional)") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(imageUrl, { imageUrl = it }, label = { Text("Product Image URL (Google Drive)") }, modifier = Modifier.fillMaxWidth())
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ProductThumbImage(
+                                imageUrl = imageUrl,
+                                contentDescription = name.ifBlank { "New Product" },
+                                size = 52.dp,
+                                cornerRadius = 10.dp
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    photoUploadTarget = PhotoUploadTarget(
+                                        productId = draftProductId,
+                                        productName = name.ifBlank { "New Spare Part" },
+                                        sku = sku.ifBlank { "NEW-SKU" },
+                                        currentImageUrl = imageUrl,
+                                        updateSheet = false,
+                                        onSaved = { uploadedUrl -> imageUrl = uploadedUrl }
+                                    )
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.AddAPhoto, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (imageUrl.isNotBlank()) "Change Photo" else "Upload Photo")
+                            }
+                        }
                         Button(
                             enabled = name.isNotBlank() && sku.isNotBlank(),
                             onClick = {
                                 onSave(
                                     OwnerProduct(
+                                        Product_ID = draftProductId,
                                         Product_Name = name.trim(),
                                         SKU = sku.trim(),
                                         Category = category.trim().ifBlank { "General" },
@@ -397,6 +570,7 @@ private fun ProductsTab(
                                     )
                                 )
                                 showForm = false
+                                draftProductId = "PRD-${System.currentTimeMillis()}"
                                 name = ""; sku = ""; mrp = ""; retail = ""; mechanic = ""; purchase = ""; imageUrl = ""
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -405,51 +579,104 @@ private fun ProductsTab(
                 }
             }
         }
-        itemsIndexed(filteredProducts, key = { index, p -> "${p.Product_ID.ifBlank { p.SKU }}_$index" }) { _, p ->
+        itemsIndexed(pagedProducts, key = { index, p -> "${p.Product_ID.ifBlank { p.SKU }}_$index" }) { _, p ->
             Card(
                 onClick = { editingProduct = p },
                 modifier = Modifier.fillMaxWidth()
             ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ProductThumbImage(
+                            imageUrl = p.Image_URL,
+                            contentDescription = p.Product_Name,
+                            size = 52.dp,
+                            cornerRadius = 10.dp
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(p.Product_Name, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${p.SKU} · ${p.Category} · Stock: ${p.Current_Stock} (Min ${p.Minimum_Stock})",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Purchase: ₹${formatInr(p.purchasePrice)} · Mechanic: ₹${formatInr(p.mechanicPrice)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                "Retail: ₹${formatInr(p.retailPrice)} · MRP: ₹${formatInr(p.mrp)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { editingProduct = p }) {
+                            Icon(Icons.Default.Edit, contentDescription = "Edit Product", tint = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(onClick = { onDelete(p.Product_ID) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                photoUploadTarget = PhotoUploadTarget(
+                                    productId = p.Product_ID,
+                                    productName = p.Product_Name,
+                                    sku = p.SKU,
+                                    currentImageUrl = p.Image_URL,
+                                    updateSheet = true,
+                                    onSaved = { uploadedUrl ->
+                                        onPhotoUploaded(p.Product_ID, p.SKU, uploadedUrl)
+                                    }
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.AddAPhoto,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (p.Image_URL.isNotBlank()) "Change Photo" else "Upload Photo",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (filteredProducts.isNotEmpty()) {
+            item {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (p.Image_URL.isNotBlank()) {
-                        AsyncImage(
-                            model = p.Image_URL,
-                            contentDescription = p.Product_Name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                        )
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(p.Product_Name, fontWeight = FontWeight.Bold)
-                        Text(
-                            "${p.SKU} · ${p.Category} · Stock: ${p.Current_Stock} (Min ${p.Minimum_Stock})",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Purchase: ₹${formatInr(p.purchasePrice)} · Mechanic: ₹${formatInr(p.mechanicPrice)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            "Retail: ₹${formatInr(p.retailPrice)} · MRP: ₹${formatInr(p.mrp)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = { editingProduct = p }) {
-                        Icon(Icons.Default.Edit, contentDescription = "Edit Product", tint = MaterialTheme.colorScheme.primary)
-                    }
-                    IconButton(onClick = { onDelete(p.Product_ID) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error)
-                    }
+                    OutlinedButton(
+                        onClick = { currentPage = maxOf(1, safePage - 1) },
+                        enabled = safePage > 1
+                    ) { Text("Prev") }
+                    Text(
+                        "Page $safePage / $totalPages (${filteredProducts.size} parts)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(
+                        onClick = { currentPage = minOf(totalPages, safePage + 1) },
+                        enabled = safePage < totalPages
+                    ) { Text("Next") }
                 }
             }
         }
@@ -460,19 +687,28 @@ private fun ProductsTab(
 private fun OwnerProductEditDialog(
     product: OwnerProduct,
     onDismiss: () -> Unit,
+    onRequestPhotoUpload: (
+        productId: String,
+        productName: String,
+        sku: String,
+        currentImageUrl: String,
+        onApplied: (String) -> Unit
+    ) -> Unit,
     onConfirmSave: (OwnerProduct) -> Unit
 ) {
-    var name by remember(product) { mutableStateOf(product.Product_Name) }
-    var sku by remember(product) { mutableStateOf(product.SKU) }
-    var category by remember(product) { mutableStateOf(product.Category) }
-    var purchasePriceText by remember(product) { mutableStateOf(if (product.Purchase_Price > 0) formatInr(product.Purchase_Price) else "") }
-    var mechanicPriceText by remember(product) { mutableStateOf(if (product.Mechanic_Price > 0) formatInr(product.Mechanic_Price) else "") }
-    var retailPriceText by remember(product) { mutableStateOf(if (product.Retail_Price > 0) formatInr(product.Retail_Price) else "") }
-    var mrpText by remember(product) { mutableStateOf(if (product.MRP > 0) formatInr(product.MRP) else "") }
-    var currentStockText by remember(product) { mutableStateOf(product.Current_Stock.toString()) }
-    var minStockText by remember(product) { mutableStateOf(product.Minimum_Stock.toString()) }
-    var imageUrl by remember(product) { mutableStateOf(product.Image_URL) }
-    var validationError by remember(product) { mutableStateOf<String?>(null) }
+    val prodKey = Triple(product.Product_ID, product.SKU, product.Purchase_Price)
+    val priceKey = Triple(product.Mechanic_Price, product.Retail_Price, product.MRP)
+    var name by remember(prodKey) { mutableStateOf(product.Product_Name) }
+    var sku by remember(prodKey) { mutableStateOf(product.SKU) }
+    var category by remember(prodKey) { mutableStateOf(product.Category) }
+    var purchasePriceText by remember(prodKey, priceKey) { mutableStateOf(if (product.Purchase_Price > 0) formatInr(product.Purchase_Price) else "") }
+    var mechanicPriceText by remember(prodKey, priceKey) { mutableStateOf(if (product.Mechanic_Price > 0) formatInr(product.Mechanic_Price) else "") }
+    var retailPriceText by remember(prodKey, priceKey) { mutableStateOf(if (product.Retail_Price > 0) formatInr(product.Retail_Price) else "") }
+    var mrpText by remember(prodKey, priceKey) { mutableStateOf(if (product.MRP > 0) formatInr(product.MRP) else "") }
+    var currentStockText by remember(prodKey, product.Current_Stock) { mutableStateOf(product.Current_Stock.toString()) }
+    var minStockText by remember(prodKey, product.Minimum_Stock) { mutableStateOf(product.Minimum_Stock.toString()) }
+    var imageUrl by remember(prodKey, product.Image_URL) { mutableStateOf(product.Image_URL) }
+    var validationError by remember(prodKey, priceKey) { mutableStateOf<String?>(null) }
 
     fun validatePositiveOrKeep(raw: String, existing: Double, fieldName: String): Double? {
         val trimmed = raw.trim()
@@ -583,6 +819,35 @@ private fun OwnerProductEditDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ProductThumbImage(
+                        imageUrl = imageUrl,
+                        contentDescription = name.ifBlank { product.Product_Name },
+                        size = 54.dp,
+                        cornerRadius = 10.dp
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onRequestPhotoUpload(
+                                product.Product_ID,
+                                name.ifBlank { product.Product_Name },
+                                sku.ifBlank { product.SKU },
+                                imageUrl
+                            ) { uploadedUrl ->
+                                imageUrl = uploadedUrl
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.AddAPhoto, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (imageUrl.isNotBlank()) "Change Photo" else "Upload Photo")
+                    }
+                }
                 OutlinedTextField(
                     value = imageUrl,
                     onValueChange = { imageUrl = it },
@@ -635,6 +900,285 @@ private fun OwnerProductEditDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun OwnerPhotoUploadDialog(
+    target: PhotoUploadTarget,
+    onDismiss: () -> Unit,
+    onSuccess: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var prepared by remember(target.productId) { mutableStateOf<PreparedProductImage?>(null) }
+    var stage by remember(target.productId) { mutableStateOf("idle") } // idle, compressing, uploading, success, error
+    var statusText by remember(target.productId) { mutableStateOf<String?>(null) }
+    var errorText by remember(target.productId) { mutableStateOf<String?>(null) }
+    var pendingCameraUri by remember(target.productId) { mutableStateOf<Uri?>(null) }
+
+    DisposableEffect(target.productId) {
+        onDispose {
+            prepared?.previewBitmap?.recycle()
+        }
+    }
+
+    fun processSelectedUri(uri: Uri) {
+        scope.launch {
+            stage = "compressing"
+            errorText = null
+            statusText = "Optimizing photo for permanent Google Drive upload..."
+            try {
+                val next = ProductImageHelper.prepareCompressedImage(
+                    context = context,
+                    uri = uri,
+                    productId = target.productId
+                )
+                prepared?.previewBitmap?.recycle()
+                prepared = next
+                stage = "idle"
+                statusText = null
+            } catch (e: Exception) {
+                stage = "error"
+                errorText = e.message ?: "Could not prepare selected image."
+                statusText = null
+            }
+        }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            processSelectedUri(uri)
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { captured ->
+        val uri = pendingCameraUri
+        if (captured && uri != null) {
+            processSelectedUri(uri)
+        }
+    }
+
+    val isBusy = stage == "compressing" || stage == "uploading"
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        title = {
+            Column {
+                Text(
+                    if (target.currentImageUrl.isNotBlank()) "Change Product Photo" else "Upload Product Photo",
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "${target.productName} · ${target.sku}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Drive: KMS_PRODUCT_IMAGES/${prepared?.fileName ?: "${ProductImageHelper.sanitizeProductIdBase(target.productId)}.jpg"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        enabled = !isBusy,
+                        onClick = {
+                            runCatching {
+                                val tempUri = ProductImageHelper.createCameraTempUri(context)
+                                pendingCameraUri = tempUri
+                                cameraLauncher.launch(tempUri)
+                            }.onFailure { err ->
+                                errorText = err.message ?: "Camera unavailable on this device."
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Camera")
+                    }
+                    OutlinedButton(
+                        enabled = !isBusy,
+                        onClick = { galleryLauncher.launch("image/*") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Gallery")
+                    }
+                }
+
+                Text(
+                    "Supported formats: JPG, JPEG, PNG, WEBP",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (target.currentImageUrl.isNotBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Current Product Photo",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(110.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            ProductThumbImage(
+                                imageUrl = target.currentImageUrl,
+                                contentDescription = target.productName,
+                                size = 104.dp,
+                                cornerRadius = 8.dp,
+                                contentScale = ContentScale.Fit
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Preview Before Saving",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (prepared != null) {
+                            Text(
+                                "${prepared!!.width}×${prepared!!.height} · ${maxOf(1, prepared!!.compressedBytes / 1024)} KB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val currentPrepared = prepared
+                        if (stage == "compressing") {
+                            CircularProgressIndicator()
+                        } else if (currentPrepared != null && !currentPrepared.previewBitmap.isRecycled) {
+                            Image(
+                                bitmap = currentPrepared.previewBitmap.asImageBitmap(),
+                                contentDescription = "Preview for ${target.productName}",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().padding(6.dp)
+                            )
+                        } else {
+                            Text(
+                                "Take a camera photo or pick from gallery to preview before saving.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (stage == "compressing" || stage == "uploading") {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                if (statusText != null) {
+                    Text(
+                        statusText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (stage == "success") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (stage == "success") FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+
+                if (errorText != null) {
+                    Text(
+                        errorText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (stage == "success") {
+                Button(onClick = onDismiss) {
+                    Text("Done")
+                }
+            } else {
+                Button(
+                    enabled = prepared != null && !isBusy,
+                    onClick = {
+                        val ready = prepared ?: return@Button
+                        scope.launch {
+                            stage = "uploading"
+                            errorText = null
+                            statusText = "Uploading permanently to Google Drive (KMS_PRODUCT_IMAGES)..."
+                            try {
+                                val res = ApiClient.uploadProductImage(
+                                    productId = target.productId,
+                                    sku = target.sku,
+                                    fileName = ready.fileName,
+                                    mimeType = ready.mimeType,
+                                    imageBase64 = ready.base64,
+                                    updateSheet = target.updateSheet
+                                )
+                                stage = "success"
+                                statusText = if (res.sheetUpdated) {
+                                    "Photo saved to Google Drive (${res.fileName}) and PRODUCTS sheet updated."
+                                } else {
+                                    "Photo saved to Google Drive (${res.fileName}). Click Save Product to attach."
+                                }
+                                onSuccess(res.imageUrl)
+                            } catch (e: Exception) {
+                                stage = "error"
+                                statusText = null
+                                errorText = e.message ?: "Photo upload failed. Please retry."
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (stage == "uploading") "Uploading..." else "Save & Upload Photo")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isBusy,
+                onClick = onDismiss
+            ) {
+                Text(if (stage == "success") "Close" else "Cancel")
             }
         }
     )

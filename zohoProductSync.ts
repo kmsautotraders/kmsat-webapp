@@ -91,13 +91,37 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 export class ZohoHttpError extends Error {
   status: number;
   zohoCode?: number;
+  retryAfterMs?: number;
 
-  constructor(message: string, status: number, zohoCode?: number) {
+  constructor(message: string, status: number, zohoCode?: number, retryAfterMs?: number) {
     super(message);
     this.name = 'ZohoHttpError';
     this.status = status;
     this.zohoCode = zohoCode;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+export function parseRetryAfterHeaderMs(retryAfterHeader: string | null | undefined): number | undefined {
+  const raw = String(retryAfterHeader || '').trim();
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(60_000, Math.max(250, Math.round(seconds * 1000)));
+  }
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) {
+    const diff = parsedDate - Date.now();
+    if (diff > 0) return Math.min(60_000, Math.max(250, diff));
+  }
+  return undefined;
+}
+
+export function isZohoRateLimitError(err: unknown): err is ZohoHttpError {
+  if (!(err instanceof ZohoHttpError)) return false;
+  if (err.status === 429 || err.status === 503) return true;
+  if (err.zohoCode !== undefined && [43, 44, 45].includes(err.zohoCode)) return true;
+  return /rate\s*limit|too\s*many\s*requests|throttle|exceeded.*limit/i.test(err.message);
 }
 
 export function sanitizeZohoText(input: unknown): string {
@@ -127,7 +151,13 @@ export function validateEnforcedZohoOrganizationId(
     if (cleaned.toLowerCase() === 'kmsautotraders') {
       return {
         ok: false,
-        error: `Zoho Organization ID mismatch (${context}): configured value "kmsautotraders" is the organization name/subdomain, not the numeric Zoho Books Organization ID. The required numeric Organization ID is ${ENFORCED_ZOHO_ORG_ID}. Set ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run environment variables.`,
+        error: `Zoho Organization ID mismatch (${context}): configured value "kmsautotraders" is a non-numeric organization name/subdomain, not the numeric Zoho Books Organization ID. The required numeric Organization ID is ${ENFORCED_ZOHO_ORG_ID}. Set ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run environment variables.`,
+      };
+    }
+    if (!/^\d+$/.test(cleaned)) {
+      return {
+        ok: false,
+        error: `Zoho Organization ID mismatch (${context}): configured value "${cleaned}" is non-numeric. A numeric Zoho Books Organization ID (${ENFORCED_ZOHO_ORG_ID}) is required. Set ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run environment variables.`,
       };
     }
     if (cleaned === CONFIRMED_ZOHO_USER_ID) {
@@ -142,6 +172,73 @@ export function validateEnforcedZohoOrganizationId(
     };
   }
   return { ok: true, orgId: ENFORCED_ZOHO_ORG_ID };
+}
+
+export interface ZohoOAuthConfigDiagnostics {
+  credentialSource: string;
+  tokenEndpoint: string;
+  clientIdPresent: boolean;
+  clientIdFormatOk: boolean;
+  clientSecretPresent: boolean;
+  clientSecretFormatOk: boolean;
+  refreshTokenPresent: boolean;
+  refreshTokenFormatOk: boolean;
+  hasWhitespaceOrQuotes: boolean;
+  hasMalformedEnvKey: boolean;
+  orgIdPresent: boolean;
+  orgIdNumeric: boolean;
+  orgIdMatchesEnforced: boolean;
+}
+
+export function diagnoseZohoOAuthSetup(opts: {
+  env: Record<string, string | undefined>;
+  accountsBase: string;
+  hasDotEnvFile?: boolean;
+  hasSecretMounts?: boolean;
+  storedRefreshToken?: string;
+}): ZohoOAuthConfigDiagnostics {
+  const rawCid = opts.env.ZOHO_CLIENT_ID ?? '';
+  const rawCsec = opts.env.ZOHO_CLIENT_SECRET ?? '';
+  const rawRtok = opts.storedRefreshToken || opts.env.ZOHO_REFRESH_TOKEN || '';
+  const rawOrg = opts.env.ZOHO_ORGANIZATION_ID ?? '';
+
+  const cid = rawCid.trim();
+  const csec = rawCsec.trim();
+  const rtok = rawRtok.trim();
+  const org = rawOrg.trim();
+
+  const hasWsOrQuotes = (v: string) =>
+    v.length !== v.trim().length || /\s/.test(v.trim()) || /^["']|["']$/.test(v.trim());
+
+  const hasMalformedEnvKey = Object.keys(opts.env).some(
+    (k) =>
+      k.startsWith('ZOHO_CLIENT_') &&
+      k !== 'ZOHO_CLIENT_ID' &&
+      k !== 'ZOHO_CLIENT_SECRET'
+  );
+
+  const credentialSource = opts.hasSecretMounts
+    ? 'Cloud Run Secret Manager mount + process.env'
+    : opts.hasDotEnvFile
+      ? '.env file + process.env'
+      : 'Cloud Run environment variables (process.env)';
+
+  return {
+    credentialSource,
+    tokenEndpoint: `${opts.accountsBase.replace(/\/+$/, '')}/oauth/v2/token`,
+    clientIdPresent: Boolean(cid),
+    clientIdFormatOk: /^1000\.[A-Za-z0-9]{20,40}$/.test(cid),
+    clientSecretPresent: Boolean(csec),
+    clientSecretFormatOk: /^[0-9A-Za-z]{32,64}$/.test(csec),
+    refreshTokenPresent: Boolean(rtok),
+    refreshTokenFormatOk: /^1000\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(rtok),
+    hasWhitespaceOrQuotes:
+      hasWsOrQuotes(rawCid) || hasWsOrQuotes(rawCsec) || hasWsOrQuotes(rawRtok) || hasWsOrQuotes(rawOrg),
+    hasMalformedEnvKey,
+    orgIdPresent: Boolean(org),
+    orgIdNumeric: /^\d+$/.test(org),
+    orgIdMatchesEnforced: org === ENFORCED_ZOHO_ORG_ID,
+  };
 }
 
 export function selectEnforcedZohoOrganization(
@@ -214,6 +311,9 @@ export async function zohoRequestWithSanitizedLog<T = Record<string, unknown>>(
   const zohoMsg = sanitizeZohoText(
     data?.message || (resp.ok ? 'ok' : rawText.slice(0, 180) || `HTTP ${resp.status}`)
   );
+  const retryAfterMs = parseRetryAfterHeaderMs(
+    typeof resp.headers?.get === 'function' ? resp.headers.get('retry-after') : undefined
+  );
 
   logFn(
     `[ZOHO API] ${method} ${safeEndpoint} org=${logOrgLabel} -> status=${resp.status} code=${zohoCode ?? 'n/a'} message="${zohoMsg}"`
@@ -223,7 +323,8 @@ export async function zohoRequestWithSanitizedLog<T = Record<string, unknown>>(
     throw new ZohoHttpError(
       zohoMsg || `Zoho Books API error (${resp.status})`,
       resp.status,
-      zohoCode
+      zohoCode,
+      retryAfterMs
     );
   }
 
@@ -235,7 +336,8 @@ export async function zohoCallWithTokenRetry<T>(
   buildPath: (orgId: string) => string,
   init?: RequestInit,
   fetchImpl: FetchLike = fetch,
-  logFn?: (line: string) => void
+  logFn?: (line: string) => void,
+  delayFn: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 ): Promise<{ data: T; auth: ZohoAuthContext; retriedToken: boolean }> {
   let auth = await getAuth(false);
   const orgCheck = validateEnforcedZohoOrganizationId(auth.orgId);
@@ -267,9 +369,15 @@ export async function zohoCallWithTokenRetry<T>(
         retriedToken = true;
         continue;
       }
-      if (err instanceof ZohoHttpError && err.status === 429 && rateLimitRetries < 2) {
+      if (isZohoRateLimitError(err) && rateLimitRetries < 4) {
         rateLimitRetries++;
-        await new Promise((resolve) => setTimeout(resolve, 500 * rateLimitRetries));
+        const backoffMs = err.retryAfterMs ?? Math.min(16_000, 1000 * Math.pow(2, rateLimitRetries - 1));
+        if (logFn) {
+          logFn(
+            `[ZOHO API] Rate limit / transient throttle (status=${err.status}, code=${err.zohoCode ?? 'n/a'}); retry #${rateLimitRetries} in ${backoffMs}ms`
+          );
+        }
+        await delayFn(backoffMs);
         continue;
       }
       throw err;
@@ -1146,16 +1254,31 @@ export interface PushItemIssue {
   zohoCode?: number;
 }
 
+export interface PushItemSyncedEntry {
+  productId: string;
+  sku: string;
+  productName: string;
+  zohoItemId: string;
+  action: 'CREATED' | 'UPDATED';
+  matchedBy: 'Zoho_Item_ID' | 'SKU' | 'NEW';
+}
+
 export interface PushKmsToZohoResult {
   ok: boolean;
   organizationId: string;
   pagesFetched: number;
+  totalProducts: number;
+  batchStart: number;
+  batchCount: number;
+  nextOffset: number | null;
+  hasMore: boolean;
   created: number;
   updated: number;
   skipped: number;
   failed: number;
   skippedItems: PushItemIssue[];
   failedItems: PushItemIssue[];
+  syncedItems: PushItemSyncedEntry[];
   notice?: string;
 }
 
@@ -1165,8 +1288,17 @@ export async function pushKmsProductsToZoho(opts: {
   fetchImpl?: FetchLike;
   logFn?: (line: string) => void;
   uploadImageFn?: (apiBase: string, orgId: string, token: string, itemId: string, imageUrl: string) => Promise<void>;
+  offset?: number;
+  limit?: number;
+  targetProductId?: string;
+  targetSku?: string;
+  requestDelayMs?: number;
+  delayFn?: (ms: number) => Promise<void>;
+  preloadedZohoCatalog?: { items: ZohoRawItemPayload[]; pagesFetched: number };
+  preserveExistingZohoPurchaseRateOnZero?: boolean;
 }): Promise<PushKmsToZohoResult> {
   const fetchImpl = opts.fetchImpl || fetch;
+  const delayFn = opts.delayFn || ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const authCheck = await opts.getAuth(false);
   const orgCheck = validateEnforcedZohoOrganizationId(authCheck.orgId, 'Push Products to Zoho');
   if (!orgCheck.ok) {
@@ -1179,22 +1311,96 @@ export async function pushKmsProductsToZoho(opts: {
       ok: true,
       organizationId: authCheck.orgId,
       pagesFetched: 0,
+      totalProducts: 0,
+      batchStart: 0,
+      batchCount: 0,
+      nextOffset: null,
+      hasMore: false,
       created: 0,
       updated: 0,
       skipped: 0,
       failed: 0,
       skippedItems: [],
       failedItems: [],
+      syncedItems: [],
       notice:
-        'KMS local product list is empty. Zoho Books product master was not modified. Use PULL PRODUCTS FROM ZOHO to import existing Zoho products first.',
+        'No products found in KMS local store or Google Sheets. Zoho Books product master was not modified.',
     };
   }
 
-  const { items: zohoItems, pagesFetched } = await fetchAllZohoItemsPaginated(
-    opts.getAuth,
-    fetchImpl,
-    opts.logFn
-  );
+  const targetProdId = String(opts.targetProductId || '').trim();
+  const targetSkuNorm = String(opts.targetSku || '').trim().toUpperCase();
+  let candidateProducts = opts.products;
+  if (targetProdId || targetSkuNorm) {
+    candidateProducts = opts.products.filter((p) => {
+      const pidMatch = targetProdId && String(p.Product_ID || '').trim() === targetProdId;
+      const skuMatch = targetSkuNorm && String(p.SKU || '').trim().toUpperCase() === targetSkuNorm;
+      return Boolean(pidMatch || skuMatch);
+    });
+    if (candidateProducts.length === 0) {
+      return {
+        ok: false,
+        organizationId: authCheck.orgId,
+        pagesFetched: 0,
+        totalProducts: opts.products.length,
+        batchStart: 0,
+        batchCount: 0,
+        nextOffset: null,
+        hasMore: false,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        failed: 1,
+        skippedItems: [],
+        failedItems: [
+          {
+            productId: targetProdId || targetSkuNorm,
+            sku: targetSkuNorm,
+            productName: '',
+            reason: `Requested product (${targetProdId || targetSkuNorm}) was not found in active catalog.`,
+          },
+        ],
+        syncedItems: [],
+      };
+    }
+  }
+
+  const totalProducts = candidateProducts.length;
+  const rawOffset = Number(opts.offset ?? 0);
+  const batchStart = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const rawLimit = opts.limit !== undefined ? Number(opts.limit) : totalProducts;
+  const batchLimit =
+    Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), totalProducts) : totalProducts;
+  const batchProducts = candidateProducts.slice(batchStart, batchStart + batchLimit);
+  const batchCount = batchProducts.length;
+  const nextOffset = batchStart + batchCount < totalProducts ? batchStart + batchCount : null;
+  const hasMore = nextOffset !== null;
+
+  if (batchProducts.length === 0) {
+    return {
+      ok: true,
+      organizationId: authCheck.orgId,
+      pagesFetched: 0,
+      totalProducts,
+      batchStart,
+      batchCount: 0,
+      nextOffset: null,
+      hasMore: false,
+      created: 0,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+      skippedItems: [],
+      failedItems: [],
+      syncedItems: [],
+      notice: `Batch offset ${batchStart} is past end of catalog (${totalProducts} products).`,
+    };
+  }
+
+  const catalogResult = opts.preloadedZohoCatalog
+    ? opts.preloadedZohoCatalog
+    : await fetchAllZohoItemsPaginated(opts.getAuth, fetchImpl, opts.logFn);
+  const { items: zohoItems, pagesFetched } = catalogResult;
 
   const zohoById = new Map<string, ZohoRawItemPayload>();
   const zohoBySku = new Map<string, ZohoRawItemPayload>();
@@ -1207,6 +1413,11 @@ export async function pushKmsProductsToZoho(opts: {
 
   const pushedZohoIds = new Set<string>();
   const pushedSkus = new Set<string>();
+  const seenGlobalSkus = new Set<string>();
+  for (let i = 0; i < batchStart; i++) {
+    const priorSku = String(candidateProducts[i]?.SKU || '').trim().toUpperCase();
+    if (priorSku) seenGlobalSkus.add(priorSku);
+  }
 
   let created = 0;
   let updated = 0;
@@ -1214,8 +1425,12 @@ export async function pushKmsProductsToZoho(opts: {
   let failed = 0;
   const skippedItems: PushItemIssue[] = [];
   const failedItems: PushItemIssue[] = [];
+  const syncedItems: PushItemSyncedEntry[] = [];
+  const pacingMs =
+    opts.requestDelayMs !== undefined ? Math.max(0, opts.requestDelayMs) : batchProducts.length > 1 ? 120 : 0;
 
-  for (const prod of opts.products) {
+  for (let idx = 0; idx < batchProducts.length; idx++) {
+    const prod = batchProducts[idx];
     const sku = String(prod.SKU || '').trim().toUpperCase();
     const name = String(prod.Product_Name || '').trim();
     const prodZohoId = String(prod.Zoho_Item_ID || '').trim();
@@ -1242,13 +1457,13 @@ export async function pushKmsProductsToZoho(opts: {
       continue;
     }
 
-    if (pushedSkus.has(sku)) {
+    if (pushedSkus.has(sku) || seenGlobalSkus.has(sku)) {
       skipped++;
       skippedItems.push({
         productId: prod.Product_ID,
         sku,
         productName: name,
-        reason: `Duplicate SKU "${sku}" in KMS local product list (skipped to prevent Zoho duplicate)`,
+        reason: `Duplicate SKU "${sku}" in KMS catalog (skipped to prevent Zoho duplicate)`,
       });
       continue;
     }
@@ -1269,6 +1484,11 @@ export async function pushKmsProductsToZoho(opts: {
     }
 
     const matchedZoho = matchedById || matchedBySku;
+    const matchedBy: 'Zoho_Item_ID' | 'SKU' | 'NEW' = matchedById
+      ? 'Zoho_Item_ID'
+      : matchedBySku
+        ? 'SKU'
+        : 'NEW';
     const targetZohoId = matchedZoho?.item_id ? String(matchedZoho.item_id).trim() : '';
 
     if (targetZohoId && pushedZohoIds.has(targetZohoId)) {
@@ -1277,64 +1497,105 @@ export async function pushKmsProductsToZoho(opts: {
         productId: prod.Product_ID,
         sku,
         productName: name,
-        reason: `Duplicate Zoho_Item_ID "${targetZohoId}" in KMS local product list`,
+        reason: `Duplicate Zoho_Item_ID "${targetZohoId}" in batch`,
       });
       continue;
     }
+
+    const existingZohoPurchaseRate = Number(matchedZoho?.purchase_rate ?? 0);
+    const shouldPreserveZohoPurchaseRate =
+      Boolean(opts.preserveExistingZohoPurchaseRateOnZero) &&
+      Boolean(targetZohoId) &&
+      prod.Purchase_Price <= 0 &&
+      Number.isFinite(existingZohoPurchaseRate) &&
+      existingZohoPurchaseRate > 0;
+
+    const existingZohoDescMech = Number(
+      /Mechanic Price:\s*([0-9.]+)/i.exec(String(matchedZoho?.description || ''))?.[1] || 0
+    );
+    const effectiveMechanicDesc =
+      Boolean(opts.preserveExistingZohoPurchaseRateOnZero) &&
+      prod.Mechanic_Price <= 0 &&
+      existingZohoDescMech > 0
+        ? existingZohoDescMech
+        : prod.Mechanic_Price;
 
     // Build payload strictly within allowed fields (NO GST / NO HSN)
     const payload: Record<string, unknown> = {
       name,
       sku,
       rate: prod.Retail_Price,
-      purchase_rate: prod.Purchase_Price,
+      ...(shouldPreserveZohoPurchaseRate ? {} : { purchase_rate: prod.Purchase_Price }),
       item_type: 'sales_and_purchases',
       product_type: 'goods',
       reorder_level: prod.Minimum_Stock,
       status: prod.Status === 'INACTIVE' ? 'inactive' : 'active',
-      description: `Category: ${prod.Category} | MRP: ${prod.MRP} | Mechanic Price: ${prod.Mechanic_Price}`,
+      description: `Category: ${prod.Category} | MRP: ${prod.MRP} | Mechanic Price: ${effectiveMechanicDesc}`,
     };
     if (prod.Brand && prod.Brand.trim()) {
       payload.brand = prod.Brand.trim();
     }
 
+    if (idx > 0 && pacingMs > 0) {
+      await delayFn(pacingMs);
+    }
+
     try {
       let resolvedItemId = targetZohoId;
+      let actionTaken: 'CREATED' | 'UPDATED';
       if (targetZohoId) {
-        const res = await zohoCallWithTokenRetry<{ item?: { item_id?: string } }>(
+        const res = await zohoCallWithTokenRetry<{ item?: ZohoRawItemPayload }>(
           opts.getAuth,
           (orgId) => `/items/${encodeURIComponent(targetZohoId)}?organization_id=${encodeURIComponent(orgId)}`,
           { method: 'PUT', body: JSON.stringify(payload) },
           fetchImpl,
-          opts.logFn
+          opts.logFn,
+          delayFn
         );
         resolvedItemId = String(res.data.item?.item_id || targetZohoId);
+        const updatedRecord = res.data.item || { ...matchedZoho, item_id: resolvedItemId, name, sku };
+        zohoById.set(resolvedItemId, updatedRecord);
+        zohoBySku.set(sku, updatedRecord);
         updated++;
+        actionTaken = 'UPDATED';
       } else {
         if (prod.Current_Stock > 0) {
           payload.initial_stock = prod.Current_Stock;
           payload.initial_stock_rate = prod.Purchase_Price > 0 ? prod.Purchase_Price : prod.Retail_Price;
         }
-        const res = await zohoCallWithTokenRetry<{ item?: { item_id?: string } }>(
+        const res = await zohoCallWithTokenRetry<{ item?: ZohoRawItemPayload }>(
           opts.getAuth,
           (orgId) => `/items?organization_id=${encodeURIComponent(orgId)}`,
           { method: 'POST', body: JSON.stringify(payload) },
           fetchImpl,
-          opts.logFn
+          opts.logFn,
+          delayFn
         );
         resolvedItemId = String(res.data.item?.item_id || '');
         if (!resolvedItemId) {
           throw new Error('Zoho create item returned no item_id');
         }
-        zohoById.set(resolvedItemId, { item_id: resolvedItemId, name, sku });
-        zohoBySku.set(sku, { item_id: resolvedItemId, name, sku });
+        const createdRecord = res.data.item || { item_id: resolvedItemId, name, sku };
+        zohoItems.push(createdRecord);
+        zohoById.set(resolvedItemId, createdRecord);
+        zohoBySku.set(sku, createdRecord);
         created++;
+        actionTaken = 'CREATED';
       }
 
       pushedSkus.add(sku);
+      seenGlobalSkus.add(sku);
       if (resolvedItemId) {
         pushedZohoIds.add(resolvedItemId);
         prod.Zoho_Item_ID = resolvedItemId;
+        syncedItems.push({
+          productId: prod.Product_ID,
+          sku,
+          productName: name,
+          zohoItemId: resolvedItemId,
+          action: actionTaken,
+          matchedBy,
+        });
         if (prod.Image_URL && opts.uploadImageFn) {
           const freshAuth = await opts.getAuth(false);
           await opts.uploadImageFn(freshAuth.apiBase, freshAuth.orgId, freshAuth.token, resolvedItemId, prod.Image_URL);
@@ -1357,12 +1618,18 @@ export async function pushKmsProductsToZoho(opts: {
     ok: !allFailed,
     organizationId: authCheck.orgId,
     pagesFetched,
+    totalProducts,
+    batchStart,
+    batchCount,
+    nextOffset,
+    hasMore,
     created,
     updated,
     skipped,
     failed,
     skippedItems,
     failedItems,
+    syncedItems,
   };
 }
 
@@ -1407,6 +1674,7 @@ export async function verifyLiveZohoConnection(opts: {
   accountsBase: string;
   apiBase: string;
   fetchImpl?: FetchLike;
+  runReadOnlyOAuthProbeEvenIfEnvMismatch?: boolean;
   onTokenRefreshed?: (accessToken: string, expiresInSec: number, organizations: ZohoOrgCandidate[], chosen: ZohoOrgCandidate) => void;
 }): Promise<LiveZohoVerificationResult> {
   const fetchImpl = opts.fetchImpl || fetch;
@@ -1423,69 +1691,77 @@ export async function verifyLiveZohoConnection(opts: {
 
   // Step 1: Validate ZOHO_ORGANIZATION_ID from environment variables against ENFORCED_ZOHO_ORG_ID (60057355319). Confirmed Zoho User ID is 60057355184.
   let envOrgStep: LiveZohoVerificationStep;
+  let envMismatchError = '';
   if (envOrgId && envOrgId !== ENFORCED_ZOHO_ORG_ID) {
     const val = validateEnforcedZohoOrganizationId(envOrgId, 'Cloud Run ZOHO_ORGANIZATION_ID');
     const msg = val.ok ? `Cloud Run ZOHO_ORGANIZATION_ID is "${envOrgId}", expected ${ENFORCED_ZOHO_ORG_ID}.` : val.error;
     envOrgStep = { ok: false, status: 'FAILED', message: msg };
-    return {
-      ok: false,
-      verified: false,
-      enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
-      confirmedUserId: CONFIRMED_ZOHO_USER_ID,
-      envOrganizationId: envOrgId,
-      connectedOrganizationId: '',
-      connectedOrganizationName: '',
-      currencyCode: '',
-      region: opts.region,
-      accountsBase: opts.accountsBase,
-      apiBase: opts.apiBase,
-      tokenSource: opts.tokenSource,
-      organizations: [],
-      error: msg,
-      errorCode: 'org_id_mismatch',
-      steps: makeSteps({ envOrgValidation: envOrgStep }),
-    };
+    envMismatchError = msg;
+    if (!opts.runReadOnlyOAuthProbeEvenIfEnvMismatch) {
+      return {
+        ok: false,
+        verified: false,
+        enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+        confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+        envOrganizationId: envOrgId,
+        connectedOrganizationId: '',
+        connectedOrganizationName: '',
+        currencyCode: '',
+        region: opts.region,
+        accountsBase: opts.accountsBase,
+        apiBase: opts.apiBase,
+        tokenSource: opts.tokenSource,
+        organizations: [],
+        error: msg,
+        errorCode: 'org_id_mismatch',
+        steps: makeSteps({ envOrgValidation: envOrgStep }),
+      };
+    }
+  } else {
+    envOrgStep = { ok: false, status: 'SKIPPED', message: 'Pending.' };
   }
 
-  if (envOrgId === ENFORCED_ZOHO_ORG_ID) {
-    envOrgStep = {
-      ok: true,
-      status: 'PASSED',
-      message: `Environment ZOHO_ORGANIZATION_ID matches ${ENFORCED_ZOHO_ORG_ID}.`,
-    };
-  } else if (storedOrgId === ENFORCED_ZOHO_ORG_ID) {
-    envOrgStep = {
-      ok: true,
-      status: 'WARNING',
-      message: `ZOHO_ORGANIZATION_ID env var is unset; using OAuth-connected org ${ENFORCED_ZOHO_ORG_ID}. Set ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run Secrets.`,
-    };
-  } else if (!opts.clientId || !opts.clientSecret || !opts.refreshToken) {
-    const msg = `Cloud Run ZOHO_ORGANIZATION_ID and Zoho OAuth Secrets (ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN) are not configured.`;
-    envOrgStep = { ok: false, status: 'FAILED', message: msg };
-    return {
-      ok: false,
-      verified: false,
-      enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
-      confirmedUserId: CONFIRMED_ZOHO_USER_ID,
-      envOrganizationId: '',
-      connectedOrganizationId: '',
-      connectedOrganizationName: '',
-      currencyCode: '',
-      region: opts.region,
-      accountsBase: opts.accountsBase,
-      apiBase: opts.apiBase,
-      tokenSource: opts.tokenSource,
-      organizations: [],
-      error: msg,
-      errorCode: 'not_configured',
-      steps: makeSteps({ envOrgValidation: envOrgStep }),
-    };
-  } else {
-    envOrgStep = {
-      ok: true,
-      status: 'WARNING',
-      message: `ZOHO_ORGANIZATION_ID env var is unset; verifying live Zoho account against enforced ID ${ENFORCED_ZOHO_ORG_ID}.`,
-    };
+  if (!envMismatchError) {
+    if (envOrgId === ENFORCED_ZOHO_ORG_ID) {
+      envOrgStep = {
+        ok: true,
+        status: 'PASSED',
+        message: `Environment ZOHO_ORGANIZATION_ID matches ${ENFORCED_ZOHO_ORG_ID}.`,
+      };
+    } else if (storedOrgId === ENFORCED_ZOHO_ORG_ID) {
+      envOrgStep = {
+        ok: true,
+        status: 'WARNING',
+        message: `ZOHO_ORGANIZATION_ID env var is unset; using OAuth-connected org ${ENFORCED_ZOHO_ORG_ID}. Set ZOHO_ORGANIZATION_ID=${ENFORCED_ZOHO_ORG_ID} in Cloud Run Secrets.`,
+      };
+    } else if (!opts.clientId || !opts.clientSecret || !opts.refreshToken) {
+      const msg = `Cloud Run ZOHO_ORGANIZATION_ID and Zoho OAuth Secrets (ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REFRESH_TOKEN) are not configured.`;
+      envOrgStep = { ok: false, status: 'FAILED', message: msg };
+      return {
+        ok: false,
+        verified: false,
+        enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+        confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+        envOrganizationId: '',
+        connectedOrganizationId: '',
+        connectedOrganizationName: '',
+        currencyCode: '',
+        region: opts.region,
+        accountsBase: opts.accountsBase,
+        apiBase: opts.apiBase,
+        tokenSource: opts.tokenSource,
+        organizations: [],
+        error: msg,
+        errorCode: 'not_configured',
+        steps: makeSteps({ envOrgValidation: envOrgStep }),
+      };
+    } else {
+      envOrgStep = {
+        ok: true,
+        status: 'WARNING',
+        message: `ZOHO_ORGANIZATION_ID env var is unset; verifying live Zoho account against enforced ID ${ENFORCED_ZOHO_ORG_ID}.`,
+      };
+    }
   }
 
   // Step 2: Verify Zoho India OAuth refresh-token exchange (without exposing credentials/tokens)
@@ -1539,7 +1815,11 @@ export async function verifyLiveZohoConnection(opts: {
     };
     if (!tokenResp.ok || !tokenData.access_token) {
       const errCode = sanitizeZohoText(tokenData.error || `http_${tokenResp.status}`);
-      const msg = `Zoho OAuth refresh failed at ${opts.accountsBase} (${errCode}). Reconnect Zoho Books or verify Refresh Token and Client credentials.`;
+      const reasonDetail =
+        errCode.toLowerCase() === 'invalid_client'
+          ? `Zoho (${opts.accountsBase}/oauth/v2/token) returned "invalid_client": ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET in Cloud Run Secrets do not match an active Zoho OAuth client (client/secret mismatch, deleted/regenerated app, or mixed credentials from separate OAuth apps).`
+          : `Zoho OAuth refresh failed at ${opts.accountsBase}/oauth/v2/token (${errCode}). Reconnect Zoho Books or verify Refresh Token and Client credentials.`;
+      const combinedError = envMismatchError ? `${envMismatchError} | OAuth check: ${reasonDetail}` : reasonDetail;
       return {
         ok: false,
         verified: false,
@@ -1554,11 +1834,11 @@ export async function verifyLiveZohoConnection(opts: {
         apiBase: opts.apiBase,
         tokenSource: opts.tokenSource,
         organizations: [],
-        error: msg,
+        error: combinedError,
         errorCode: errCode,
         steps: makeSteps({
           envOrgValidation: envOrgStep,
-          oauthRefresh: { ok: false, status: 'FAILED', message: msg },
+          oauthRefresh: { ok: false, status: 'FAILED', message: reasonDetail },
         }),
       };
     }
@@ -1676,15 +1956,41 @@ export async function verifyLiveZohoConnection(opts: {
   }
 
   const chosen = orgSelect.organization;
-  if (opts.onTokenRefreshed) {
-    opts.onTokenRefreshed(freshAccessToken, expiresInSec, organizations, chosen);
-  }
-
   const matchStep: LiveZohoVerificationStep = {
     ok: true,
     status: 'PASSED',
-    message: `Confirmed connected Organization: ${chosen.name} (${chosen.organizationId} · ${chosen.currencyCode || 'INR'}).`,
+    message: `Confirmed Zoho account owns Organization: ${chosen.name} (${chosen.organizationId} · ${chosen.currencyCode || 'INR'}).`,
   };
+
+  if (envMismatchError) {
+    return {
+      ok: false,
+      verified: false,
+      enforcedOrganizationId: ENFORCED_ZOHO_ORG_ID,
+      confirmedUserId: CONFIRMED_ZOHO_USER_ID,
+      envOrganizationId: envOrgId,
+      connectedOrganizationId: chosen.organizationId,
+      connectedOrganizationName: chosen.name,
+      currencyCode: chosen.currencyCode || 'INR',
+      region: opts.region,
+      accountsBase: opts.accountsBase,
+      apiBase: opts.apiBase,
+      tokenSource: opts.tokenSource,
+      organizations,
+      error: envMismatchError,
+      errorCode: 'org_id_mismatch',
+      steps: {
+        envOrgValidation: envOrgStep,
+        oauthRefresh: oauthStep,
+        organizationsApi: orgApiStep,
+        organizationMatch: matchStep,
+      },
+    };
+  }
+
+  if (opts.onTokenRefreshed) {
+    opts.onTokenRefreshed(freshAccessToken, expiresInSec, organizations, chosen);
+  }
 
   return {
     ok: true,

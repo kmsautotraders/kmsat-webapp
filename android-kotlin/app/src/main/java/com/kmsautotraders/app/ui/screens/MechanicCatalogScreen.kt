@@ -3,19 +3,16 @@ package com.kmsautotraders.app.ui.screens
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.kmsautotraders.app.data.ApiClient
 import com.kmsautotraders.app.data.MechanicProduct
 import java.util.Locale
@@ -30,12 +27,16 @@ fun MechanicCatalogScreen(
     var products by remember { mutableStateOf<List<MechanicProduct>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(query) {
+    LaunchedEffect(query, refreshNonce) {
         loading = true
         error = null
         try {
-            products = ApiClient.getMechanicProducts(query = query)
+            products = ApiClient.getMechanicProducts(
+                query = query,
+                bypassCache = refreshNonce > 0
+            )
         } catch (e: Exception) {
             error = e.message ?: "Failed to load mechanic catalog"
         } finally {
@@ -53,6 +54,9 @@ fun MechanicCatalogScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { refreshNonce += 1 }, enabled = !loading) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Catalog")
+                    }
                     IconButton(onClick = onLogout) {
                         Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "Logout")
                     }
@@ -81,7 +85,14 @@ fun MechanicCatalogScreen(
                 loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
+                error != null -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(error!!, color = MaterialTheme.colorScheme.error)
+                    OutlinedButton(onClick = { refreshNonce += 1 }) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry")
+                    }
+                }
                 products.isEmpty() -> Text("No matching spare parts found.")
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(products, key = { index, item -> "${item.productId.ifBlank { item.sku }}_$index" }) { _, item ->
@@ -93,16 +104,12 @@ fun MechanicCatalogScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (item.imageUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = item.imageUrl,
-                                        contentDescription = item.productName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                    )
-                                }
+                                ProductThumbImage(
+                                    imageUrl = item.imageUrl,
+                                    contentDescription = item.productName,
+                                    size = 56.dp,
+                                    cornerRadius = 12.dp
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.productName, fontWeight = FontWeight.Bold)
                                     Text(
@@ -133,6 +140,13 @@ fun MechanicCatalogScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (item.retailPrice > 0.0) {
+                                        Text(
+                                            "Retail ₹${String.format(Locale.US, "%.2f", item.retailPrice)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     if (item.mrp > 0.0) {
                                         Text(
                                             "MRP ₹${String.format(Locale.US, "%.2f", item.mrp)}",
@@ -149,4 +163,3 @@ fun MechanicCatalogScreen(
         }
     }
 }
-

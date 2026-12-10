@@ -881,5 +881,63 @@ runTest('Timeout fix: doPost skips LockService on read actions and invalidates C
   assertEqual(postAfterWrite.products[0].Mechanic_Price, 888, 'Updated Mechanic_Price visible immediately after write');
 });
 
+runTest('v4.1 upgrade: API_VERSION, role pricing isolation, image normalization, and Android/Web UI alignment', () => {
+  const { sandbox } = createCodeGsSandbox(buildReordered448ProductsGrid());
+  const ownerToken = sandbox.signToken({ User_ID: 'USR-OWN', Username: 'owner', Role: 'OWNER' }) as string;
+  const mechToken = sandbox.signToken({ User_ID: 'USR-MECH', Username: 'mech1', Role: 'MECHANIC' }) as string;
+
+  const healthOut = sandbox.doGet({ parameter: { page: 'api', action: 'health' } }) as { getContent(): string };
+  const healthJson = JSON.parse(healthOut.getContent()) as { ok: boolean; version: string };
+  assertEqual(healthJson.ok, true, 'Health endpoint ok');
+  assertEqual(healthJson.version, '4.1', 'Apps Script API version updated to 4.1');
+
+  const ownerResp = sandbox.handleOwnerProducts(ownerToken) as { version: string; products: Array<Record<string, unknown>> };
+  assertEqual(ownerResp.version, '4.1', 'Owner products response version 4.1');
+  assertEqual(ownerResp.products[0].purchase_price, 101, 'Owner emits snake_case purchase_price');
+  assertEqual(ownerResp.products[0].mechanic_price, 126, 'Owner emits snake_case mechanic_price');
+  assertEqual(ownerResp.products[0].retail_price, 156, 'Owner emits snake_case retail_price');
+
+  const mechResp = sandbox.handleMechanicProducts(mechToken, { query: '' }) as { version: string; products: Array<Record<string, unknown>> };
+  assertEqual(mechResp.version, '4.1', 'Mechanic products response version 4.1');
+  assertEqual(mechResp.products[0].retailPrice, 156, 'Mechanic includes retailPrice');
+  assertEqual(mechResp.products[0].retail_price, 156, 'Mechanic includes snake_case retail_price');
+  assert(!('purchase_price' in mechResp.products[0]) && !('Purchase_Price' in mechResp.products[0]) && !('purchasePrice' in mechResp.products[0]), 'Mechanic omits Purchase Price');
+
+  const custResp = sandbox.handleCustomerProducts({ query: '' }) as { version: string; products: Array<Record<string, unknown>> };
+  assertEqual(custResp.version, '4.1', 'Customer products response version 4.1');
+  assertEqual(custResp.products[0].retail_price, 156, 'Customer emits snake_case retail_price');
+  assert(!('mechanic_price' in custResp.products[0]) && !('purchase_price' in custResp.products[0]), 'Customer strictly excludes mechanic_price & purchase_price');
+
+  assertEqual(
+    sandbox.sanitizeImageUrl('https://drive.google.com/file/d/1AbCDefGhiJkLmN/view?usp=sharing'),
+    'https://drive.google.com/thumbnail?id=1AbCDefGhiJkLmN&sz=w800',
+    'Code.gs converts Google Drive share URL to thumbnail URL'
+  );
+  assertEqual(
+    sandbox.sanitizeImageUrl('/uploads/sample-part.jpg'),
+    '/uploads/sample-part.jpg',
+    'Code.gs preserves /uploads/ relative image URL'
+  );
+
+  const apiClientSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-kotlin/app/src/main/java/com/kmsautotraders/app/data/ApiClient.kt'),
+    'utf8'
+  );
+  assert(!apiClientSrc.includes('android.util.Log.d'), 'ApiClient.kt does not contain stray Log.d in isOwnerConfigured()');
+  assert(apiClientSrc.includes('normalizeProductImageUrl'), 'ApiClient.kt normalizes Drive & relative image URLs');
+
+  const mechScreenSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-kotlin/app/src/main/java/com/kmsautotraders/app/ui/screens/MechanicCatalogScreen.kt'),
+    'utf8'
+  );
+  assert(mechScreenSrc.includes('Retail ₹') && mechScreenSrc.includes('MRP ₹') && mechScreenSrc.includes('Mechanic Rate'), 'MechanicCatalogScreen renders Mechanic Rate, Retail Price, and MRP');
+
+  const webMechSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/MechanicView.tsx'), 'utf8');
+  assert(webMechSrc.includes('Retail ₹') && webMechSrc.includes('Special Mechanic Rate'), 'Web MechanicView renders Retail Price alongside Special Mechanic Rate');
+
+  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  assert(serverSrc.includes('retailPrice: parsePriceNum'), 'server.ts /api/mechanic/products emits retailPrice');
+});
+
 console.log('All Apps Script & Android pricing model tests passed!');
 

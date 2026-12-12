@@ -53,6 +53,23 @@ export function extractAppsScriptTokenExpiry(token: string, now = Date.now()): n
   return now + DEFAULT_TOKEN_TTL_MS;
 }
 
+export function extractAppsScriptTokenRole(token: string): AppsScriptAuthRole | '' {
+  const clean = String(token || '').trim();
+  const dotIdx = clean.indexOf('.');
+  if (dotIdx <= 0) return '';
+  try {
+    const jsonStr = Buffer.from(clean.slice(0, dotIdx), 'base64url').toString('utf8');
+    const parsed = JSON.parse(jsonStr) as { role?: unknown; r?: unknown };
+    const rawRole = String(parsed?.role ?? parsed?.r ?? '').trim().toUpperCase();
+    if (rawRole === 'OWNER' || rawRole === 'MECHANIC') {
+      return rawRole;
+    }
+  } catch {
+    // Non-JSON payload
+  }
+  return '';
+}
+
 function deriveEncryptionKey(secret: string): Buffer {
   return crypto.createHash('sha256').update(`kms-gas-session-v1:${secret}`, 'utf8').digest();
 }
@@ -116,6 +133,10 @@ export function persistAppsScriptSessionToken<T extends StoreWithAppsScriptSessi
   const cleanToken = String(opts.token || '').trim();
   const cleanUser = String(opts.username || '').trim().toLowerCase() || (opts.role === 'OWNER' ? 'owner' : 'mechanic');
   if (!urlKey || !cleanToken) return null;
+  const embeddedRole = extractAppsScriptTokenRole(cleanToken);
+  if (opts.role === 'MECHANIC' && embeddedRole === 'OWNER') {
+    throw new Error('Security policy violation: Mechanic session cannot store an Owner token.');
+  }
 
   const now = opts.now ?? Date.now();
   const entry: PersistedAppsScriptSession = {
@@ -161,11 +182,14 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
   const list = Array.isArray(opts.store.APPS_SCRIPT_SESSIONS) ? opts.store.APPS_SCRIPT_SESSIONS : [];
   const cleanUser = String(opts.username || '').trim().toLowerCase();
 
-  const tryDecrypt = (candidate: PersistedAppsScriptSession | undefined) => {
+  const tryDecrypt = (candidate: PersistedAppsScriptSession | undefined, enforceNotOwner = false) => {
     if (!candidate) return null;
     if (candidate.urlKey !== urlKey || Number(candidate.expiresAt) <= now) return null;
     const token = unsealAppsScriptToken(candidate.tokenCipher, opts.encryptionSecret);
     if (!token) return null;
+    if (enforceNotOwner && extractAppsScriptTokenRole(token) === 'OWNER') {
+      return null;
+    }
     return {
       token,
       username: candidate.username,
@@ -175,15 +199,17 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
   };
 
   if (opts.role === 'MECHANIC') {
+    const enforceNotOwner = !opts.allowOwnerFallback;
     if (cleanUser) {
       const exactMech = tryDecrypt(
-        list.find((s) => s.urlKey === urlKey && s.role === 'MECHANIC' && s.username.toLowerCase() === cleanUser)
+        list.find((s) => s.urlKey === urlKey && s.role === 'MECHANIC' && s.username.toLowerCase() === cleanUser),
+        enforceNotOwner
       );
       if (exactMech) return exactMech;
     } else {
       for (const s of list) {
         if (s.urlKey === urlKey && s.role === 'MECHANIC') {
-          const ok = tryDecrypt(s);
+          const ok = tryDecrypt(s, enforceNotOwner);
           if (ok) return ok;
         }
       }
@@ -191,7 +217,7 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
     if (opts.allowOwnerFallback) {
       for (const s of list) {
         if (s.urlKey === urlKey && s.role === 'OWNER') {
-          const ok = tryDecrypt(s);
+          const ok = tryDecrypt(s, false);
           if (ok) return ok;
         }
       }

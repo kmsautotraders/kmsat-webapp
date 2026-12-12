@@ -58,10 +58,16 @@ export function LoginView({
     setSubmitting(true);
     setError(null);
     try {
-      const endpoint = isFirstOwnerSetup ? '/api/auth/claim-owner' : '/api/auth/login';
+      const endpoint = isFirstOwnerSetup
+        ? '/api/auth/claim-owner'
+        : expectedRole === 'MECHANIC'
+          ? '/api/mechanic/login'
+          : '/api/auth/login';
       const body = isFirstOwnerSetup
         ? { username, fullName: fullName || 'Owner', phone, password }
-        : { username, password, expectedRole };
+        : expectedRole === 'MECHANIC'
+          ? { username, password }
+          : { username, password, expectedRole };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -183,7 +189,7 @@ export function LoginView({
 
           {expectedRole === 'MECHANIC' && !checking && !hasMechanics && (
             <div className="p-3.5 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-              No mechanic accounts have been created yet. Please contact the store owner to add your mechanic account.
+              Sign in with your active Google Sheets USERS Mechanic username or mobile number and password.
             </div>
           )}
 

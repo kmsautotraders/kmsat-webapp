@@ -85,12 +85,27 @@ fun MechanicCatalogScreen(
                 loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                error != null -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(error!!, color = MaterialTheme.colorScheme.error)
-                    OutlinedButton(onClick = { refreshNonce += 1 }) {
-                        Icon(Icons.Default.Refresh, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Retry")
+                error != null -> {
+                    val errMsg = error!!
+                    val isAuthError = errMsg.contains("session", ignoreCase = true) ||
+                        errMsg.contains("expired", ignoreCase = true) ||
+                        errMsg.contains("unauthorized", ignoreCase = true) ||
+                        errMsg.contains("owner token", ignoreCase = true) ||
+                        errMsg.contains("sign in", ignoreCase = true)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(errMsg, color = MaterialTheme.colorScheme.error)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { refreshNonce += 1 }) {
+                                Icon(Icons.Default.Refresh, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Retry Connection")
+                            }
+                            if (isAuthError) {
+                                Button(onClick = onLogout) {
+                                    Text("Sign In Again")
+                                }
+                            }
+                        }
                     }
                 }
                 products.isEmpty() -> Text("No matching spare parts found.")

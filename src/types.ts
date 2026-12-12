@@ -73,10 +73,8 @@ export interface BulkCategoryItemResult {
   sku: string;
   previousCategory: string;
   targetCategory: string;
-  zohoItemId?: string;
   kms: BulkCategoryChannelOutcome;
   googleSheets: BulkCategoryChannelOutcome;
-  zohoBooks: BulkCategoryChannelOutcome;
 }
 
 export interface DashboardSummary {
@@ -399,7 +397,6 @@ export interface AuditProductSnapshot {
   skuId: string;
   productId: string;
   sku: string;
-  zohoItemId?: string;
   productName: string;
   category: string;
   brand: string;
@@ -418,11 +415,10 @@ export interface MasterSyncAuditRow {
   productId: string;
   productName: string;
   auditStatus: 'MATCHED' | 'MISMATCH' | 'MISSING';
-  missingIn: Array<'KMS Local' | 'Google Sheets' | 'Zoho Books'>;
+  missingIn: Array<'KMS Local' | 'Google Sheets'>;
   mismatchFields: MasterAuditFieldKey[];
   kms: AuditProductSnapshot | null;
   googleSheets: AuditProductSnapshot | null;
-  zohoBooks: AuditProductSnapshot | null;
 }
 
 export interface MasterSyncAuditResponse {
@@ -432,7 +428,6 @@ export interface MasterSyncAuditResponse {
   sources: {
     kmsLocal: { reachable: boolean; count: number };
     googleSheets: { configured: boolean; reachable: boolean; count: number; error: string | null };
-    zohoBooks: { connected: boolean; reachable: boolean; count: number; error: string | null };
   };
   summary: {
     totalUniqueProducts: number;
@@ -440,7 +435,6 @@ export interface MasterSyncAuditResponse {
     mismatchCount: number;
     missingInKmsCount: number;
     missingInSheetsCount: number;
-    missingInZohoCount: number;
     fieldMismatchCounts: Record<MasterAuditFieldKey, number>;
   };
   rows: MasterSyncAuditRow[];
@@ -452,104 +446,6 @@ export interface CodeBundleFile {
   relPath: string;
   lang: string;
   content: string;
-}
-
-export interface ZohoApprovedImportFields {
-  retailPrice: boolean;
-  mechanicPrice: boolean;
-  purchasePrice: boolean;
-  currentStock: boolean;
-  minimumStock: boolean;
-  imageUrl: boolean;
-}
-
-export type ZohoProtectedFieldKey = keyof ZohoApprovedImportFields;
-
-export interface ZohoPullPreviewRow {
-  Product_ID: string;
-  Zoho_Item_ID: string;
-  SKU: string;
-  Product_Name: string;
-  Category: string;
-  Brand: string;
-  MRP: number;
-  Retail_Price: number;
-  Mechanic_Price: number;
-  Purchase_Price: number;
-  Current_Stock: number;
-  Minimum_Stock: number;
-  Status: 'ACTIVE' | 'INACTIVE';
-  Image_URL: string;
-  action: 'NEW' | 'UPDATE' | 'UNCHANGED' | 'SKIPPED' | 'FAILED';
-  matchBy: 'Zoho_Item_ID' | 'SKU' | 'NONE';
-  reason?: string;
-  isDuplicateConflict?: boolean;
-  safeUpdateFields: string[];
-  protectedDiffFields: ZohoProtectedFieldKey[];
-}
-
-export interface ZohoPullPreviewResponse {
-  ok: boolean;
-  error?: string;
-  preview?: {
-    organizationId: string;
-    pagesFetched: number;
-    totalZohoItems: number;
-    activeCount: number;
-    inactiveCount: number;
-    newCount: number;
-    matchedCount: number;
-    updatedCount: number;
-    skippedCount: number;
-    failedCount: number;
-    duplicateConflictCount: number;
-    protectedDiffCounts: Record<ZohoProtectedFieldKey, number>;
-    approvedFields: ZohoApprovedImportFields;
-    rows: ZohoPullPreviewRow[];
-  };
-}
-
-export interface ZohoPushIssue {
-  productId: string;
-  sku: string;
-  productName: string;
-  reason: string;
-  httpStatus?: number;
-  zohoCode?: number;
-}
-
-export interface ZohoPushSyncedEntry {
-  productId: string;
-  sku: string;
-  productName: string;
-  zohoItemId: string;
-  action: 'CREATED' | 'UPDATED';
-  matchedBy: 'Zoho_Item_ID' | 'SKU' | 'NEW';
-}
-
-export interface ZohoPushResult {
-  ok: boolean;
-  organizationId?: string;
-  source?: string;
-  ownerAuthLoaded?: boolean;
-  pagesFetched?: number;
-  totalProducts?: number;
-  batchStart?: number;
-  batchCount?: number;
-  nextOffset?: number | null;
-  hasMore?: boolean;
-  created: number;
-  updated: number;
-  skipped: number;
-  failed: number;
-  skippedItems?: ZohoPushIssue[];
-  failedItems?: ZohoPushIssue[];
-  syncedItems?: ZohoPushSyncedEntry[];
-  notice?: string;
-  errorCode?: string;
-  httpStatus?: number;
-  zohoCode?: number;
-  error?: string;
 }
 
 export interface MechanicCandidateMatch {

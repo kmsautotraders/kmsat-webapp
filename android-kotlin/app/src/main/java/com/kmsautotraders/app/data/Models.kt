@@ -206,4 +206,50 @@ data class UploadProductImageResult(
     val sheetUpdated: Boolean = false
 )
 
+data class OrderItemRecord(
+    @SerializedName("Product_ID", alternate = ["productId", "product_id"])
+    val Product_ID: String = "",
+    @SerializedName("Product_Name", alternate = ["productName", "product_name"])
+    val Product_Name: String = "",
+    @SerializedName("SKU", alternate = ["sku"])
+    val SKU: String = "",
+    @SerializedName("Quantity", alternate = ["quantity", "qty"])
+    val Quantity: Int = 0,
+    @SerializedName("Unit_Price", alternate = ["unitPrice", "unit_price"])
+    val Unit_Price: Double = 0.0,
+    @SerializedName("Line_Total", alternate = ["lineTotal", "line_total"])
+    val Line_Total: Double = 0.0
+)
 
+data class OrderRecord(
+    @SerializedName("Order_ID", alternate = ["orderId", "order_id"])
+    val Order_ID: String = "",
+    @SerializedName("Order_No", alternate = ["orderNo", "order_no"])
+    val Order_No: String = "",
+    @SerializedName("Date", alternate = ["date"])
+    val Date: String = "",
+    @SerializedName("Buyer_Type", alternate = ["buyerType", "buyer_type"])
+    val Buyer_Type: String = "CUSTOMER",
+    @SerializedName("Buyer_Name", alternate = ["buyerName", "Customer_Name", "customerName"])
+    val Buyer_Name: String = "",
+    @SerializedName("Contact_Phone", alternate = ["contactPhone", "Customer_Phone", "customerPhone"])
+    val Contact_Phone: String = "",
+    @SerializedName("Customer_Code", alternate = ["customerCode", "customer_code"])
+    val Customer_Code: String = "",
+    @SerializedName("Request_Kind", alternate = ["requestKind"])
+    val Request_Kind: String = "ORDER",
+    @SerializedName("Search_Query", alternate = ["searchQuery"])
+    val Search_Query: String = "",
+    @SerializedName("Notes", alternate = ["notes"])
+    val Notes: String = "",
+    @SerializedName("Items_Summary", alternate = ["itemsSummary"])
+    val Items_Summary: String = "",
+    @SerializedName("Items", alternate = ["items"])
+    val Items: List<OrderItemRecord> = emptyList(),
+    @SerializedName("Total_Amount", alternate = ["totalAmount", "total_amount"])
+    val Total_Amount: Double = 0.0,
+    @SerializedName("Estimated_Points", alternate = ["estimatedPoints"])
+    val Estimated_Points: Int = 0,
+    @SerializedName("Status", alternate = ["status"])
+    val Status: String = "NEW"
+)

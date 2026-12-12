@@ -9,4 +9,5 @@ coverage/
 !.env.example
 data/backups/
 data/uploads/
+data/.kms_session_key
 .aistudio/

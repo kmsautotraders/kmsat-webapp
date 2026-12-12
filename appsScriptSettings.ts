@@ -69,7 +69,7 @@ export function atomicWriteJsonFile(filePath: string, payload: unknown): void {
 }
 
 /**
- * Prevents slow background/async handlers (e.g. Zoho token refresh, product sync)
+ * Prevents slow background/async handlers (e.g. product sync, batch import)
  * that loaded a StoreData snapshot earlier from overwriting newer SETTINGS written
  * concurrently to disk by PUT /api/owner/settings.
  */
@@ -143,6 +143,7 @@ export function saveAuthoritativeSettings<T extends StoreWithSettingsShape>(opts
 
   const nextVersion = Math.max(0, Number(latestStore.SETTINGS?.settingsVersion || 0)) + 1;
   const nextSettings: PersistentSettingsShape = {
+    ...latestStore.SETTINGS,
     businessName:
       String(opts.businessName || latestStore.SETTINGS?.businessName || 'KMS AUTO TRADERS').trim() ||
       'KMS AUTO TRADERS',

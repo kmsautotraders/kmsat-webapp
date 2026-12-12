@@ -62,10 +62,12 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sheetsAuthRequired, setSheetsAuthRequired] = useState(false);
+  const [hasActiveSheetSession, setHasActiveSheetSession] = useState(false);
   const [sheetAuthUsername, setSheetAuthUsername] = useState(session.username || '');
   const [sheetAuthPassword, setSheetAuthPassword] = useState('');
   const [sheetAuthBusy, setSheetAuthBusy] = useState(false);
   const [sheetAuthError, setSheetAuthError] = useState<string | null>(null);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const forceRefreshRef = useRef(false);
 
@@ -99,23 +101,28 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       cache: 'no-store',
     })
       .then(async (res) => {
-        if (res.status === 401 || res.status === 403) {
-          onLogout();
-          throw new Error('Mechanic session expired. Please sign in again.');
-        }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('application/json')) {
+        const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+        if (res.status === 401 || (res.status === 403 && !data?.sheetsAuthRequired)) {
+          onLogout();
+          throw new Error(data?.error || 'Mechanic session expired. Please sign in again.');
+        }
+        if (!data) {
           throw new Error('Unable to reach Google Sheets product API (invalid server response).');
         }
-        const data = await res.json();
         if (!res.ok || !data.ok) {
           if (active) {
-            setSheetsAuthRequired(Boolean(res.status === 428 || data.sheetsAuthRequired));
+            const needsAuth = Boolean(res.status === 428 || data.sheetsAuthRequired);
+            setSheetsAuthRequired(needsAuth);
+            setHasActiveSheetSession(Boolean(data.hasActiveSheetSession) && !needsAuth);
           }
           throw new Error(data.error || 'Failed to load mechanic catalog from Google Sheets.');
         }
         if (active) {
           setSheetsAuthRequired(false);
+          setHasActiveSheetSession(true);
+          setSheetAuthError(null);
         }
         return data;
       })
@@ -269,13 +276,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     }
   }
 
-  async function handleMechanicSheetsAuth(e: FormEvent) {
-    e.preventDefault();
-    const trimmedUser = sheetAuthUsername.trim();
-    if (!trimmedUser || !sheetAuthPassword) {
-      setSheetAuthError('Enter your Google Sheet username and password.');
-      return;
-    }
+  async function authenticateMechanicSheets(trimmedUser: string, passwordValue: string) {
     setSheetAuthBusy(true);
     setSheetAuthError(null);
     try {
@@ -286,20 +287,46 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         cache: 'no-store',
         body: JSON.stringify({
           username: trimmedUser,
-          password: sheetAuthPassword,
+          password: passwordValue,
         }),
       });
-      if (res.status === 401 || res.status === 403) {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json')
+        ? ((await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            connected?: boolean;
+            sheetsAuthError?: boolean;
+            error?: string;
+          })
+        : {};
+
+      if ((res.status === 401 || res.status === 403) && !data.sheetsAuthError) {
         onLogout();
-        throw new Error('Mechanic session expired. Please sign in again.');
+        throw new Error(data.error || 'Mechanic portal session expired. Please sign in again.');
       }
-      const data = await res.json();
+
       if (!res.ok || !data.ok) {
+        // Login succeeded & session persisted, but product fetch hit a transient Apps Script error:
+        if (data.connected) {
+          setSheetAuthPassword('');
+          setSheetsAuthRequired(false);
+          setHasActiveSheetSession(true);
+          setSheetAuthError(null);
+          setError(
+            data.error ||
+              'Google Sheets Mechanic session is active, but loading Mechanic Rates failed. Click Retry Connection.'
+          );
+          return;
+        }
         throw new Error(data.error || 'Google Sheet authentication failed.');
       }
+
       setSheetAuthPassword('');
+      setSheetAuthError(null);
       setSheetsAuthRequired(false);
+      setHasActiveSheetSession(true);
       setError(null);
+      forceRefreshRef.current = true;
       setRetryTick((t) => t + 1);
     } catch (err) {
       setSheetAuthError(
@@ -307,6 +334,63 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       );
     } finally {
       setSheetAuthBusy(false);
+    }
+  }
+
+  async function handleMechanicSheetsAuth(e: FormEvent) {
+    e.preventDefault();
+    const trimmedUser = sheetAuthUsername.trim();
+    if (!trimmedUser || !sheetAuthPassword) {
+      setSheetAuthError('Enter your Google Sheet Mechanic username and password.');
+      return;
+    }
+    await authenticateMechanicSheets(trimmedUser, sheetAuthPassword);
+  }
+
+  async function handleRetryConnection() {
+    setSheetAuthError(null);
+    const trimmedUser = sheetAuthUsername.trim();
+    if (sheetsAuthRequired && trimmedUser && sheetAuthPassword) {
+      await authenticateMechanicSheets(trimmedUser, sheetAuthPassword);
+      return;
+    }
+
+    setRetryingConnection(true);
+    try {
+      const statusRes = await fetch('/api/mechanic/sheets-auth/status?verify=1', {
+        headers: mechanicAuthHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (statusRes.status === 401 || statusRes.status === 403) {
+        onLogout();
+        return;
+      }
+      const ct = (statusRes.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        const statusData = (await statusRes.json().catch(() => null)) as {
+          ok?: boolean;
+          connected?: boolean;
+          error?: string;
+        } | null;
+        if (statusData?.ok) {
+          setHasActiveSheetSession(Boolean(statusData.connected));
+          if (statusData.connected) {
+            setSheetsAuthRequired(false);
+          } else {
+            setSheetsAuthRequired(true);
+            if (statusData.error) {
+              setSheetAuthError(statusData.error);
+            }
+          }
+        }
+      }
+    } catch {
+      // Proceed to retry catalog fetch directly
+    } finally {
+      setRetryingConnection(false);
+      forceRefreshRef.current = true;
+      setRetryTick((t) => t + 1);
     }
   }
 
@@ -1008,16 +1092,28 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
               <span>{orderResult.text}</span>
               <div className="flex items-center gap-3 shrink-0">
                 {orderResult.type === 'ok' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('orders');
-                      fetchMechanicOrders();
-                    }}
-                    className="underline font-bold cursor-pointer"
-                  >
-                    View My Orders →
-                  </button>
+                  <>
+                    <a
+                      href={`https://wa.me/916374381183?text=${encodeURIComponent(
+                        `*KMS Auto Traders Mechanic Order*\nGarage Phone: ${contactPhone}\nNotes: ${orderNotes || 'None'}`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-bold text-emerald-800 dark:text-emerald-200 cursor-pointer"
+                    >
+                      Send on WhatsApp →
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('orders');
+                        fetchMechanicOrders();
+                      }}
+                      className="underline font-bold cursor-pointer"
+                    >
+                      View My Orders →
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -1148,7 +1244,9 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                 <h3 className="text-sm font-bold text-red-800 dark:text-red-200">
                   {sheetsAuthRequired
                     ? 'Google Sheets Mechanic Authentication Required'
-                    : 'Unable to Load Trade Catalog from Google Sheets'}
+                    : hasActiveSheetSession
+                      ? 'Mechanic Session Active — Unable to Load Trade Catalog'
+                      : 'Unable to Load Trade Catalog from Google Sheets'}
                 </h3>
                 <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
               </div>
@@ -1162,6 +1260,9 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                   Verify Google Sheet Credentials to Load Mechanic Rates
                 </div>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Authenticates against the Google Sheets USERS tab (Role = MECHANIC, Active = TRUE) and restores across restarts.
+                </p>
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
                   <div className="sm:col-span-4 space-y-1">
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-zinc-400">
@@ -1192,7 +1293,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                   <div className="sm:col-span-4">
                     <button
                       type="submit"
-                      disabled={sheetAuthBusy || !sheetAuthUsername.trim() || !sheetAuthPassword}
+                      disabled={sheetAuthBusy || retryingConnection || !sheetAuthUsername.trim() || !sheetAuthPassword}
                       className="w-full min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                     >
                       {sheetAuthBusy ? 'Verifying...' : 'Authenticate & Load Rates'}
@@ -1200,21 +1301,22 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                   </div>
                 </div>
                 {sheetAuthError && (
-                  <p className="text-xs font-semibold text-red-700 dark:text-red-400">
+                  <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
                     {sheetAuthError}
                   </p>
                 )}
               </form>
             )}
 
-            <div>
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => setRetryTick((t) => t + 1)}
-                className="min-h-[40px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                disabled={loading || sheetAuthBusy || retryingConnection}
+                onClick={handleRetryConnection}
+                className="min-h-[40px] px-4 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Retry Connection
+                <RefreshCw className={`w-3.5 h-3.5 ${(loading || retryingConnection) ? 'animate-spin' : ''}`} />
+                {retryingConnection ? 'Retrying Connection...' : 'Retry Connection'}
               </button>
             </div>
           </div>

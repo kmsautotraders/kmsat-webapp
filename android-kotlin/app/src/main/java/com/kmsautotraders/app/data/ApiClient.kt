@@ -320,27 +320,119 @@ object ApiClient {
         return parseSession(json)
     }
 
-    suspend fun login(username: String, password: String, expectedRole: String): UserSession {
-        val json = postAction(
-            mapOf(
-                "action" to "login",
-                "username" to username,
-                "password" to password,
-                "expectedRole" to expectedRole
+    private fun extractTokenRole(token: String): String {
+        return try {
+            val payloadPart = token.substringBefore('.').trim()
+            if (payloadPart.isEmpty()) return ""
+            val decodedBytes = android.util.Base64.decode(
+                payloadPart,
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
             )
-        )
-        return parseSession(json)
+            val obj = gson.fromJson(String(decodedBytes, Charsets.UTF_8), JsonObject::class.java)
+            (obj?.get("r") ?: obj?.get("role") ?: obj?.get("Role"))
+                ?.takeIf { it.isJsonPrimitive }
+                ?.asString
+                ?.trim()
+                ?.uppercase()
+                ?: ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
-    private fun parseSession(json: JsonObject): UserSession {
-        val token = json.get("token").asString
+    suspend fun login(username: String, password: String, expectedRole: String): UserSession {
+        val isMechanicLogin = expectedRole.equals("MECHANIC", ignoreCase = true)
+        val json = try {
+            postAction(
+                mapOf(
+                    "action" to if (isMechanicLogin) "mechanicLogin" else "login",
+                    "username" to username,
+                    "password" to password,
+                    "expectedRole" to expectedRole,
+                    "skipProducts" to true
+                )
+            )
+        } catch (err: IllegalStateException) {
+            val msg = err.message.orEmpty()
+            if (isMechanicLogin && (msg.contains("Invalid API action", ignoreCase = true) || msg.contains("unknown action", ignoreCase = true))) {
+                postAction(
+                    mapOf(
+                        "action" to "login",
+                        "username" to username,
+                        "password" to password,
+                        "expectedRole" to "MECHANIC",
+                        "skipProducts" to true
+                    )
+                )
+            } else {
+                throw err
+            }
+        }
+        return parseSession(json, expectedRole)
+    }
+
+    suspend fun verifySession(expectedRole: String? = currentSession?.role): Boolean {
+        val session = currentSession ?: return false
+        return try {
+            val payload = mutableMapOf<String, Any?>("action" to "verifySession")
+            if (!expectedRole.isNullOrBlank()) {
+                payload["expectedRole"] = expectedRole.uppercase()
+            }
+            val json = postAction(payload)
+            val valid = json.get("valid")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: true
+            if (!valid) {
+                clearSession()
+                return false
+            }
+            if (expectedRole.equals("MECHANIC", ignoreCase = true) &&
+                (session.role.equals("OWNER", ignoreCase = true) || extractTokenRole(session.token) == "OWNER")
+            ) {
+                clearSession()
+                return false
+            }
+            true
+        } catch (err: IllegalStateException) {
+            val msg = err.message.orEmpty()
+            if (msg.contains("Invalid API action", ignoreCase = true) || msg.contains("unknown action", ignoreCase = true)) {
+                return !expectedRole.equals("MECHANIC", ignoreCase = true) ||
+                    (session.role.equals("MECHANIC", ignoreCase = true) && extractTokenRole(session.token) != "OWNER")
+            }
+            if (msg.contains("unauthorized", ignoreCase = true) ||
+                msg.contains("expired", ignoreCase = true) ||
+                msg.contains("inactive", ignoreCase = true) ||
+                msg.contains("mismatch", ignoreCase = true)
+            ) {
+                clearSession()
+                return false
+            }
+            true
+        }
+    }
+
+    private fun parseSession(json: JsonObject, expectedRole: String? = null): UserSession {
+        val token = extractString(json, listOf("token", "sessionToken", "accessToken"))
+        require(token.isNotBlank()) { "Authentication response did not include a session token." }
         val userObj = json.getAsJsonObject("user")
+            ?: throw IllegalStateException("Authentication response missing user details.")
+        val resolvedRole = extractString(userObj, listOf("role", "Role"), expectedRole ?: "").uppercase()
+        val tokenRole = extractTokenRole(token)
+
+        if (expectedRole.equals("MECHANIC", ignoreCase = true)) {
+            if (resolvedRole != "MECHANIC" || tokenRole == "OWNER") {
+                clearSession()
+                throw IllegalStateException("Mechanic sessions cannot use Owner accounts or Owner tokens.")
+            }
+        } else if (!expectedRole.isNullOrBlank() && resolvedRole.isNotEmpty() && !resolvedRole.equals(expectedRole, ignoreCase = true)) {
+            clearSession()
+            throw IllegalStateException("Access denied. Only $expectedRole accounts can sign in here.")
+        }
+
         val session = UserSession(
             token = token,
-            userId = userObj.get("userId").asString,
-            username = userObj.get("username").asString,
-            fullName = userObj.get("fullName").asString,
-            role = userObj.get("role").asString
+            userId = extractString(userObj, listOf("userId", "User_ID", "id")),
+            username = extractString(userObj, listOf("username", "Username")),
+            fullName = extractString(userObj, listOf("fullName", "Full_Name"), extractString(userObj, listOf("username", "Username"))),
+            role = resolvedRole
         )
         currentSession = session
         return session
@@ -368,13 +460,28 @@ object ApiClient {
         category: String = "all",
         bypassCache: Boolean = false
     ): List<MechanicProduct> {
+        val session = currentSession
+            ?: throw IllegalStateException("Google Sheets Mechanic session is not active. Please sign in.")
+        if (!session.role.equals("MECHANIC", ignoreCase = true) || extractTokenRole(session.token) == "OWNER") {
+            throw IllegalStateException("Mechanic sessions cannot use Owner tokens. Sign in with a Mechanic account.")
+        }
         val payload = mutableMapOf<String, Any?>(
             "action" to "getMechanicProducts",
             "query" to query,
             "category" to category
         )
         if (bypassCache) payload["bypassCache"] = true
-        val json = postAction(payload)
+        val json = try {
+            postAction(payload)
+        } catch (err: IllegalStateException) {
+            val msg = err.message.orEmpty()
+            if (msg.contains("Invalid API action", ignoreCase = true) || msg.contains("unknown action", ignoreCase = true)) {
+                payload["action"] = "products"
+                postAction(payload)
+            } else {
+                throw err
+            }
+        }
         val arr = json.getAsJsonArray("products") ?: return emptyList()
         val type = object : TypeToken<List<MechanicProduct>>() {}.type
         return gson.fromJson(arr, type) ?: emptyList()
@@ -591,6 +698,23 @@ object ApiClient {
                 "phone" to phone,
                 "password" to password,
                 "role" to "MECHANIC"
+            )
+        )
+    }
+
+    suspend fun getOrders(): List<OrderRecord> {
+        val json = postAction(mapOf("action" to "getOrders"))
+        val arr = json.get("orders")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        val type = object : TypeToken<List<OrderRecord>>() {}.type
+        return gson.fromJson(arr, type) ?: emptyList()
+    }
+
+    suspend fun updateOrderStatus(orderId: String, status: String) {
+        postAction(
+            mapOf(
+                "action" to "updateOrderStatus",
+                "orderId" to orderId,
+                "status" to status
             )
         )
     }

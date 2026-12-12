@@ -271,7 +271,7 @@ export function MechanicPriceImportModal({
                 Matches by <span className="font-mono font-semibold">Product_ID</span> first, then unique{' '}
                 <span className="font-mono font-semibold">SKU</span> only. Duplicate SKUs are never merged and
                 Product_Name-only rows require manual confirmation. Updates <span className="font-bold">ONLY Mechanic_Price</span>{' '}
-                while preserving Product_ID, SKU, MRP, Retail_Price, Purchase_Price, stock, categories, and images. Zoho Books sync is not triggered.
+                while preserving Product_ID, SKU, MRP, Retail_Price, Purchase_Price, stock, categories, and images.
               </p>
             </div>
           </div>

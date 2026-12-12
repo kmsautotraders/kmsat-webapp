@@ -47,15 +47,25 @@ fun OwnerDashboardScreen(
 ) {
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Overview", "Products", "Purchases", "Sales", "Reports", "Users")
 
     var summary by remember { mutableStateOf(DashboardSummary()) }
     var lowStock by remember { mutableStateOf<List<OwnerProduct>>(emptyList()) }
+    var orders by remember { mutableStateOf<List<OrderRecord>>(emptyList()) }
     var products by remember { mutableStateOf<List<OwnerProduct>>(emptyList()) }
     var purchases by remember { mutableStateOf<List<PurchaseRecord>>(emptyList()) }
     var sales by remember { mutableStateOf<List<SaleRecord>>(emptyList()) }
     var movements by remember { mutableStateOf<List<StockMovement>>(emptyList()) }
     var users by remember { mutableStateOf<List<AppUser>>(emptyList()) }
+    val newOrdersCount = orders.count { it.Status.equals("NEW", ignoreCase = true) }
+    val tabs = listOf(
+        "Overview",
+        if (newOrdersCount > 0) "Orders ($newOrdersCount)" else "Orders",
+        "Products",
+        "Purchases",
+        "Sales",
+        "Reports",
+        "Users"
+    )
 
     var loading by remember { mutableStateOf(true) }
     var productsLoading by remember { mutableStateOf(false) }
@@ -78,6 +88,7 @@ fun OwnerDashboardScreen(
                 )
                 summary = dash.first
                 lowStock = dash.second
+                orders = runCatching { ApiClient.getOrders() }.getOrElse { orders }
             } catch (e: Exception) {
                 message = e.message ?: "Error loading dashboard summary"
             } finally {
@@ -110,19 +121,22 @@ fun OwnerDashboardScreen(
             loading = true
             try {
                 when (tabIndex) {
-                    1 -> loadProductsCatalog(force, bypassCache = bypassCache)
-                    2 -> {
+                    1 -> {
+                        orders = runCatching { ApiClient.getOrders() }.getOrElse { orders }
+                    }
+                    2 -> loadProductsCatalog(force, bypassCache = bypassCache)
+                    3 -> {
                         loadProductsCatalog(force, bypassCache = bypassCache)
                         purchases = runCatching { ApiClient.getPurchases() }.getOrElse { purchases }
                     }
-                    3 -> {
+                    4 -> {
                         loadProductsCatalog(force, bypassCache = bypassCache)
                         sales = runCatching { ApiClient.getSales() }.getOrElse { sales }
                     }
-                    4 -> {
+                    5 -> {
                         movements = runCatching { ApiClient.getStockMovements() }.getOrElse { movements }
                     }
-                    5 -> {
+                    6 -> {
                         users = runCatching { ApiClient.getUsers() }.getOrElse { users }
                     }
                 }
@@ -197,8 +211,33 @@ fun OwnerDashboardScreen(
             }
 
             when (selectedTab) {
-                0 -> OverviewTab(summary, lowStock)
-                1 -> ProductsTab(
+                0 -> OverviewTab(
+                    summary = summary,
+                    lowStock = lowStock,
+                    orders = orders,
+                    onOpenOrders = { selectedTab = 1 }
+                )
+                1 -> OrdersTab(
+                    orders = orders,
+                    onUpdateStatus = { orderId, nextStatus ->
+                        scope.launch {
+                            try {
+                                ApiClient.updateOrderStatus(orderId, nextStatus)
+                                orders = orders.map { ord ->
+                                    if (ord.Order_ID == orderId || ord.Order_No == orderId) {
+                                        ord.copy(Status = nextStatus)
+                                    } else {
+                                        ord
+                                    }
+                                }
+                                message = "Order marked $nextStatus"
+                            } catch (e: Exception) {
+                                message = e.message ?: "Unable to update order status"
+                            }
+                        }
+                    }
+                )
+                2 -> ProductsTab(
                     products = products,
                     onSave = { prod ->
                         scope.launch {
@@ -241,7 +280,7 @@ fun OwnerDashboardScreen(
                         }
                     }
                 )
-                2 -> PurchasesTab(
+                3 -> PurchasesTab(
                     products = products,
                     purchases = purchases,
                     onRecordPurchase = { pid, qty, price, supplier, inv ->
@@ -256,7 +295,7 @@ fun OwnerDashboardScreen(
                         }
                     }
                 )
-                3 -> SalesTab(
+                4 -> SalesTab(
                     products = products,
                     sales = sales,
                     onRecordSale = { buyerType, buyerName, paymentMode, items ->
@@ -271,8 +310,8 @@ fun OwnerDashboardScreen(
                         }
                     }
                 )
-                4 -> ReportsTab(summary, lowStock, movements)
-                5 -> UsersTab(
+                5 -> ReportsTab(summary, lowStock, movements)
+                6 -> UsersTab(
                     users = users,
                     onCreateMechanic = { uname, fname, phone, pass ->
                         scope.launch {
@@ -292,7 +331,13 @@ fun OwnerDashboardScreen(
 }
 
 @Composable
-private fun OverviewTab(summary: DashboardSummary, lowStock: List<OwnerProduct>) {
+private fun OverviewTab(
+    summary: DashboardSummary,
+    lowStock: List<OwnerProduct>,
+    orders: List<OrderRecord>,
+    onOpenOrders: () -> Unit
+) {
+    val newOrders = orders.filter { it.Status.equals("NEW", ignoreCase = true) }
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -306,7 +351,37 @@ private fun OverviewTab(summary: DashboardSummary, lowStock: List<OwnerProduct>)
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 StatCard("Today Sales", "₹${String.format(Locale.US, "%.0f", summary.dailySales)}", Modifier.weight(1f))
-                StatCard("Low Stock", "${summary.lowStockCount}", Modifier.weight(1f))
+                StatCard("New Orders", "${newOrders.size}", Modifier.weight(1f))
+            }
+        }
+        if (newOrders.isNotEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("New Incoming Orders (${newOrders.size})", fontWeight = FontWeight.Bold)
+                            TextButton(onClick = onOpenOrders) {
+                                Text("View All")
+                            }
+                        }
+                        newOrders.take(4).forEach { ord ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${ord.Order_No.ifBlank { ord.Order_ID }} · ${ord.Buyer_Name}", fontWeight = FontWeight.SemiBold)
+                                    Text("${ord.Buyer_Type} · ${ord.Contact_Phone}", style = MaterialTheme.typography.bodySmall)
+                                }
+                                Text("₹${formatInr(ord.Total_Amount)}", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         }
         item {
@@ -330,6 +405,100 @@ private fun OverviewTab(summary: DashboardSummary, lowStock: List<OwnerProduct>)
                             color = MaterialTheme.colorScheme.error,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrdersTab(
+    orders: List<OrderRecord>,
+    onUpdateStatus: (orderId: String, status: String) -> Unit
+) {
+    var statusFilter by remember { mutableStateOf("ALL") }
+    val filtered = remember(orders, statusFilter) {
+        if (statusFilter == "ALL") orders
+        else orders.filter { it.Status.equals(statusFilter, ignoreCase = true) }
+    }
+
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("ALL", "NEW", "CONFIRMED", "COMPLETED").forEach { st ->
+                    FilterChip(
+                        selected = statusFilter == st,
+                        onClick = { statusFilter = st },
+                        label = { Text(st) }
+                    )
+                }
+            }
+        }
+        if (filtered.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "No incoming customer or mechanic orders in this filter.",
+                        modifier = Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(filtered, key = { index, ord -> "${ord.Order_ID.ifBlank { ord.Order_No }}_$index" }) { _, ord ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "${ord.Order_No.ifBlank { ord.Order_ID }} · ${ord.Buyer_Name}",
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "${ord.Buyer_Type} · ${ord.Contact_Phone.ifBlank { "No phone" }} · ${ord.Status}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Text(
+                                "₹${formatInr(ord.Total_Amount)}",
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (ord.Items.isNotEmpty()) {
+                            ord.Items.forEach { it ->
+                                Text(
+                                    "• ${it.Product_Name} (${it.SKU}) · ${it.Quantity} × ₹${formatInr(it.Unit_Price)}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        } else if (ord.Items_Summary.isNotBlank()) {
+                            Text(ord.Items_Summary, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (ord.Notes.isNotBlank()) {
+                            Text("Note: ${ord.Notes}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (ord.Status != "CONFIRMED" && ord.Status != "COMPLETED") {
+                                OutlinedButton(onClick = { onUpdateStatus(ord.Order_ID.ifBlank { ord.Order_No }, "CONFIRMED") }) {
+                                    Text("Confirm")
+                                }
+                            }
+                            if (ord.Status != "COMPLETED") {
+                                Button(onClick = { onUpdateStatus(ord.Order_ID.ifBlank { ord.Order_No }, "COMPLETED") }) {
+                                    Text("Complete")
+                                }
+                            }
+                            if (ord.Status != "CANCELLED" && ord.Status != "COMPLETED") {
+                                TextButton(onClick = { onUpdateStatus(ord.Order_ID.ifBlank { ord.Order_No }, "CANCELLED") }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        }
                     }
                 }
             }

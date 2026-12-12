@@ -37,7 +37,9 @@
     "mechanicPointsPer100": 2,
     "pointValueInr": 1,
     "updatedAt": "2026-12-07T08:28:55.469Z",
-    "settingsVersion": 1
+    "settingsVersion": 1,
+    "zohoClientId": "1000.RQ5H3O5CT5FJDC76TOMH7QXILGUBOA",
+    "zohoRegion": "in"
   },
   "ORDERS": [],
   "CUSTOMER_SEARCHES": [],

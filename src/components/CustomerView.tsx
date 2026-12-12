@@ -1,8 +1,6 @@
 import {
   AlertTriangle,
   ArrowLeft,
-  Award,
-  Calculator,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -25,8 +23,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { CustomerLedgerResponse, CustomerProduct, UserSession } from '../types';
+import { CustomerProductDetailModal } from './CustomerProductDetailModal';
 import { ProductThumb } from './ProductThumb';
-import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface CustomerViewProps {
   onBack: () => void;
@@ -51,7 +50,6 @@ export function CustomerView({
   const [products, setProducts] = useState<CustomerProduct[]>([]);
   const [catalogMap, setCatalogMap] = useState<Record<string, CustomerProduct>>({});
   const [selectedQty, setSelectedQty] = useState<Record<string, number>>({});
-  const [pointsRules, setPointsRules] = useState({ customerPointsPer100: 1, pointValueInr: 1 });
   const [showBreakdown, setShowBreakdown] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
@@ -86,6 +84,7 @@ export function CustomerView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
+  const [detailProduct, setDetailProduct] = useState<CustomerProduct | null>(null);
   const forceRefreshRef = useRef(false);
 
   useEffect(() => {
@@ -118,12 +117,6 @@ export function CustomerView({
         const list: CustomerProduct[] = Array.isArray(data.products) ? data.products : [];
         setProducts(list);
         setCategories(Array.isArray(data.categories) ? data.categories : []);
-        if (data.pointsRules) {
-          setPointsRules({
-            customerPointsPer100: Number(data.pointsRules.customerPointsPer100 ?? 1),
-            pointValueInr: Number(data.pointsRules.pointValueInr ?? 1),
-          });
-        }
         setCatalogMap(() => {
           const next: Record<string, CustomerProduct> = {};
           for (const p of list) {
@@ -402,8 +395,8 @@ export function CustomerView({
 
       const o = data.order;
       const summaryText =
-        o.totalAmount > 0
-          ? `Order ${o.orderNo} sent to KMS Auto Traders (₹${Number(o.totalAmount).toFixed(2)} · +${o.estimatedPoints} pts). We will call ${contactPhone.trim()} shortly.`
+        o.itemsCount > 0 || items.length > 0
+          ? `Order ${o.orderNo} sent to KMS Auto Traders. We will call ${contactPhone.trim()} shortly.`
           : `Part enquiry ${o.orderNo} sent to KMS Auto Traders. We will contact ${contactPhone.trim()} shortly.`;
 
       setOrderResult({ type: 'ok', text: summaryText });
@@ -436,35 +429,22 @@ export function CustomerView({
   }
 
   const selection = useMemo(() => {
-    const lines: Array<{ product: CustomerProduct; qty: number; lineTotal: number }> = [];
+    const lines: Array<{ product: CustomerProduct; qty: number }> = [];
     let totalUnits = 0;
-    let totalValue = 0;
-    let totalMrp = 0;
 
     for (const [productId, qty] of Object.entries(selectedQty)) {
       const product = catalogMap[productId];
       if (!product || qty <= 0) continue;
-      const lineTotal = product.retailPrice * qty;
-      lines.push({ product, qty, lineTotal });
+      lines.push({ product, qty });
       totalUnits += qty;
-      totalValue += lineTotal;
-      totalMrp += product.mrp * qty;
     }
-
-    const estimatedPoints = Math.floor((totalValue * pointsRules.customerPointsPer100) / 100);
-    const rewardValueInr = Number((estimatedPoints * pointsRules.pointValueInr).toFixed(2));
-    const mrpSavings = Math.max(0, totalMrp - totalValue);
 
     return {
       lines,
       itemCount: lines.length,
       totalUnits,
-      totalValue,
-      estimatedPoints,
-      rewardValueInr,
-      mrpSavings,
     };
-  }, [selectedQty, catalogMap, pointsRules]);
+  }, [selectedQty, catalogMap]);
 
   const filteredLedgerTxs = useMemo(() => {
     const txs = ledgerData?.transactions || [];
@@ -533,7 +513,6 @@ export function CustomerView({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        <PWAInstallBanner portalLabel="Customer App" />
         {/* Regular Customer ID Banner / Sign-In */}
         {customerProfile ? (
           <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5">
@@ -948,151 +927,121 @@ export function CustomerView({
           </div>
         ) : (
         <>
-        {/* Product Value & Customer Points Calculator */}
-        <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Calculator className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-              <div>
-                <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Product Select Value &amp; Customer Points Calculator
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-zinc-400">
-                  Select spare parts below to calculate total retail value and customer points ({pointsRules.customerPointsPer100} pts per ₹100 · 1 pt = ₹{pointsRules.pointValueInr}).
-                </p>
-              </div>
-            </div>
-            {selection.itemCount > 0 && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowBreakdown((v) => !v)}
-                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  {showBreakdown ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                  {showBreakdown ? 'Hide Items' : `View Selected (${selection.itemCount})`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedQty({});
-                    setShowBreakdown(false);
-                  }}
-                  className="min-h-[40px] px-3 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear
-                </button>
+        {(orderResult || selection.itemCount > 0) && (
+          <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4">
+            {orderResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-3 ${
+                  orderResult.type === 'ok'
+                    ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                    : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+                }`}
+              >
+                <span>{orderResult.text}</span>
+                <div className="flex items-center gap-3 shrink-0">
+                  {orderResult.type === 'ok' && (
+                    <a
+                      href={`https://wa.me/916374381183?text=${encodeURIComponent(
+                        `*KMS Auto Traders Order*\nName: ${customerName}\nPhone: ${contactPhone}\nNotes: ${orderNotes || 'None'}`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-bold text-emerald-800 dark:text-emerald-200 cursor-pointer"
+                    >
+                      Send on WhatsApp →
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setOrderResult(null)}
+                    className="underline shrink-0 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             )}
-          </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-zinc-800 p-3.5">
-              <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">Selected Parts</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums mt-0.5">
-                {selection.itemCount} <span className="text-xs font-semibold text-slate-500">({selection.totalUnits} qty)</span>
-              </div>
-            </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-zinc-800 p-3.5">
-              <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">Selected Value</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
-                ₹{selection.totalValue.toFixed(2)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 p-3.5">
-              <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
-                <Award className="w-3.5 h-3.5" />
-                Customer Points
-              </div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
-                +{selection.estimatedPoints} pts
-              </div>
-            </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-zinc-800 p-3.5">
-              <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">Points Reward / Savings</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums mt-0.5">
-                ₹{selection.rewardValueInr.toFixed(0)}
-                {selection.mrpSavings > 0 && (
-                  <span className="text-[11px] font-normal text-slate-500 ml-1.5">
-                    (+₹{selection.mrpSavings.toFixed(0)} off MRP)
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {showBreakdown && selection.lines.length > 0 && (
-            <div className="border-t border-slate-200 dark:border-zinc-800 pt-3 space-y-2">
-              {selection.lines.map(({ product, qty, lineTotal }) => (
-                <div key={product.productId} className="flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0">
-                    <span className="font-bold text-slate-900 dark:text-white">{product.productName}</span>
-                    <span className="text-slate-500 dark:text-zinc-400 font-mono ml-2">
-                      {qty} × ₹{product.retailPrice.toFixed(2)}
-                    </span>
+            {selection.itemCount > 0 && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-sm font-bold text-slate-900 dark:text-white">
+                    Selected Parts: {selection.itemCount} ({selection.totalUnits} qty)
                   </div>
-                  <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums font-bold">
-                    <span>₹{lineTotal.toFixed(2)}</span>
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => updateQty(product, 0)}
-                      className="text-red-600 dark:text-red-400 hover:underline font-sans font-semibold cursor-pointer"
+                      onClick={() => setShowBreakdown((v) => !v)}
+                      className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
-                      Remove
+                      {showBreakdown ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      {showBreakdown ? 'Hide Items' : `View Selected (${selection.itemCount})`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedQty({});
+                        setShowBreakdown(false);
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Clear
                     </button>
                   </div>
                 </div>
-              ))}
-            </div>
-          )}
-          {orderResult && (
-            <div
-              className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
-                orderResult.type === 'ok'
-                  ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                  : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
-              }`}
-            >
-              <span>{orderResult.text}</span>
-              <button
-                type="button"
-                onClick={() => setOrderResult(null)}
-                className="underline shrink-0 cursor-pointer"
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
 
-          {selection.itemCount > 0 && (
-            <div className="border-t border-slate-200 dark:border-zinc-800 pt-4 space-y-3">
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <input
-                  type="text"
-                  value={orderNotes}
-                  onChange={(e) => setOrderNotes(e.target.value)}
-                  placeholder="Optional bike model or pickup note (e.g. Splendor Plus, evening pickup)..."
-                  className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-                <button
-                  type="button"
-                  disabled={submittingOrder}
-                  onClick={() => handleSendOrder()}
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  {submittingOrder ? 'Sending...' : 'Send Order Message to Owner'}
-                </button>
+                {showBreakdown && selection.lines.length > 0 && (
+                  <div className="border-t border-slate-200 dark:border-zinc-800 pt-3 space-y-2">
+                    {selection.lines.map(({ product, qty }) => (
+                      <div key={product.productId} className="flex items-center justify-between gap-3 text-xs">
+                        <div className="min-w-0">
+                          <span className="font-bold text-slate-900 dark:text-white">{product.productName}</span>
+                          <span className="text-slate-500 dark:text-zinc-400 font-mono ml-2">
+                            Qty: {qty}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => updateQty(product, 0)}
+                          className="text-red-600 dark:text-red-400 hover:underline font-semibold shrink-0 cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="border-t border-slate-200 dark:border-zinc-800 pt-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      value={orderNotes}
+                      onChange={(e) => setOrderNotes(e.target.value)}
+                      placeholder="Optional bike model or pickup note (e.g. Splendor Plus, evening pickup)..."
+                      className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      disabled={submittingOrder}
+                      onClick={() => handleSendOrder()}
+                      className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {submittingOrder ? 'Sending...' : 'Send Order Message to Owner'}
+                    </button>
+                  </div>
+                  {(!customerName.trim() || contactPhone.replace(/\D/g, '').length < 7) && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
+                      Enter your Name &amp; Mobile No. in the contact row below so KMS Auto Traders can receive your order.
+                    </p>
+                  )}
+                </div>
               </div>
-              {(!customerName.trim() || contactPhone.replace(/\D/g, '').length < 7) && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
-                  Enter your Name &amp; Mobile No. in the contact row below so KMS Auto Traders can receive your order.
-                </p>
-              )}
-            </div>
-          )}
-        </section>
+            )}
+          </section>
+        )}
 
         {/* Customer Contact & Search Controls */}
         <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4">
@@ -1279,11 +1228,20 @@ export function CustomerView({
               const isOut = item.availabilityStatus === 'Out of Stock' || item.availableQty <= 0;
               const isLow = item.availabilityStatus === 'Low Stock';
               const qty = selectedQty[item.productId] || 0;
-              const lineValue = qty * item.retailPrice;
               return (
                 <article
                   key={item.productId}
-                  className={`bg-white dark:bg-zinc-900 border rounded-2xl p-5 space-y-4 transition-colors ${
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View details for ${item.productName}`}
+                  onClick={() => setDetailProduct(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDetailProduct(item);
+                    }
+                  }}
+                  className={`bg-white dark:bg-zinc-900 border rounded-2xl p-5 space-y-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#065295] ${
                     qty > 0
                       ? 'border-emerald-600 dark:border-emerald-500'
                       : 'border-slate-200 dark:border-zinc-800'
@@ -1332,8 +1290,12 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* Quantity Select & Value Row */}
-                  <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+                  {/* Quantity Select Row */}
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    className="pt-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3"
+                  >
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1367,14 +1329,14 @@ export function CustomerView({
 
                     <div className="text-right text-xs font-mono tabular-nums">
                       {qty > 0 ? (
-                        <div className="font-bold text-slate-900 dark:text-white">
-                          Value: <span className="text-emerald-700 dark:text-emerald-400">₹{lineValue.toFixed(2)}</span>
-                        </div>
-                      ) : (
-                        <span className="text-slate-400 dark:text-zinc-500 font-sans">
-                          {isOut ? 'Unavailable' : 'Select qty to calculate'}
+                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                          Selected: {qty}
                         </span>
-                      )}
+                      ) : isOut ? (
+                        <span className="text-slate-400 dark:text-zinc-500 font-sans">
+                          Unavailable
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                 </article>
@@ -1385,6 +1347,13 @@ export function CustomerView({
         </>
         )}
       </main>
+
+      <CustomerProductDetailModal
+        product={detailProduct}
+        qty={detailProduct ? selectedQty[detailProduct.productId] || 0 : 0}
+        onUpdateQty={updateQty}
+        onClose={() => setDetailProduct(null)}
+      />
     </div>
   );
 }

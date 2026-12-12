@@ -63,7 +63,9 @@ var HEADERS = {
   ],
   ORDERS: [
     'Order_ID', 'Date', 'Customer_Name', 'Customer_Phone', 'Vehicle_Model',
-    'Items_Summary', 'Total_Amount', 'Status', 'Notes', 'Entered_By'
+    'Items_Summary', 'Total_Amount', 'Status', 'Notes', 'Entered_By',
+    'Order_No', 'Buyer_Type', 'Buyer_User_ID', 'Customer_Code',
+    'Request_Kind', 'Search_Query', 'Estimated_Points', 'Items_JSON'
   ],
   SETTINGS: ['Key', 'Value']
 };
@@ -74,6 +76,8 @@ var READ_ONLY_POST_ACTIONS = {
   testConnection: true,
   authStatus: true,
   login: true,
+  mechanicLogin: true,
+  verifySession: true,
   products: true,
   search: true,
   getCustomerProducts: true,
@@ -85,6 +89,7 @@ var READ_ONLY_POST_ACTIONS = {
   getStockMovements: true,
   getUsers: true,
   getSettings: true,
+  getOrders: true,
   getCustomerLedger: true,
   getMechanicLedger: true
 };
@@ -728,6 +733,9 @@ function doGet(e) {
     if (action === 'getCustomerProducts') {
       return sendJson(handleCustomerProducts(params));
     }
+    if (action === 'getOrders') {
+      return sendJson(handleGetOrders(String(params.token || '').trim()));
+    }
     if (action === 'search' || (page === 'api' && action === 'search')) {
       if (typeof handleApiProducts === 'function') {
         return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
@@ -839,6 +847,10 @@ function doPost(e) {
         return jsonResponse(handleClaimOwner(body));
       case 'login':
         return jsonResponse(handleLogin(body));
+      case 'mechanicLogin':
+        return jsonResponse(handleMechanicLogin(body));
+      case 'verifySession':
+        return jsonResponse(handleVerifySession(token, body));
       case 'products':
         if (token) {
           var postAuthPayload = verifyToken(token, ['OWNER', 'MECHANIC']);
@@ -897,6 +909,12 @@ function doPost(e) {
         return jsonResponse(handleGetSettings(token));
       case 'saveSettings':
         return jsonResponse(handleSaveSettings(token, body));
+      case 'saveOrder':
+        return jsonResponse(handleSaveOrder(token, body));
+      case 'getOrders':
+        return jsonResponse(handleGetOrders(token));
+      case 'updateOrderStatus':
+        return jsonResponse(handleUpdateOrderStatus(token, body));
       default:
         return jsonResponse(attachTimingMeta_({ ok: false, error: 'Invalid API action: ' + action }));
     }
@@ -944,6 +962,23 @@ function signToken(user) {
   return payloadB64 + '.' + sigB64;
 }
 
+function constantTimeEqual_(a, b) {
+  var sa = String(a || '');
+  var sb = String(b || '');
+  if (sa.length !== sb.length) return false;
+  var diff = 0;
+  for (var i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function isSheetUserActive_(activeVal) {
+  if (activeVal === true) return true;
+  var norm = String(activeVal === undefined || activeVal === null ? '' : activeVal).trim().toUpperCase();
+  return norm === 'TRUE' || norm === '1' || norm === 'YES' || norm === 'ACTIVE';
+}
+
 function verifyToken(token, allowedRoles) {
   if (!token || token.indexOf('.') === -1) {
     throw new Error('Authentication required');
@@ -953,7 +988,7 @@ function verifyToken(token, allowedRoles) {
   var sigB64 = parts[1];
   var expectedBytes = Utilities.computeHmacSha256Signature(payloadB64, getSecret());
   var expectedB64 = Utilities.base64EncodeWebSafe(expectedBytes);
-  if (sigB64 !== expectedB64) {
+  if (!constantTimeEqual_(sigB64, expectedB64)) {
     throw new Error('Invalid session token');
   }
   var payloadJson = Utilities.newBlob(Utilities.base64DecodeWebSafe(payloadB64)).getDataAsString();
@@ -961,8 +996,9 @@ function verifyToken(token, allowedRoles) {
   if (!payload.exp || Date.now() > payload.exp) {
     throw new Error('Session expired. Please login again.');
   }
-  if (allowedRoles && allowedRoles.indexOf(payload.role) === -1) {
-    throw new Error('Access denied for role: ' + payload.role);
+  var tokenRole = String(payload.role || '').trim().toUpperCase();
+  if (allowedRoles && allowedRoles.indexOf(tokenRole) === -1) {
+    throw new Error('Access denied for role: ' + tokenRole);
   }
   return payload;
 }
@@ -1024,40 +1060,139 @@ function handleClaimOwner(body) {
 
 function handleLogin(body) {
   var mon = createExecMonitor_('login');
-  var username = String(body.username || '').trim().toLowerCase();
-  var password = String(body.password || '');
-  var expectedRole = String(body.expectedRole || '').trim().toUpperCase();
+  var username = String((body && body.username) || '').trim().toLowerCase();
+  var password = String((body && body.password) || '');
+  var expectedRole = String((body && body.expectedRole) || '').trim().toUpperCase();
   if (!username || !password) {
-    return attachTimingMeta_({ ok: false, error: 'Username and password are required.' }, mon);
+    return attachTimingMeta_({ ok: false, success: false, error: 'Username and password are required.' }, mon);
   }
   var users = readSheetDataBundle_(SHEETS.USERS).objects;
-  var found = null;
+  var inputDigits = username.replace(/\D/g, '');
+  var candidates = [];
   for (var i = 0; i < users.length; i++) {
-    if (String(users[i].Username).trim().toLowerCase() === username) {
-      found = users[i];
+    var rowUser = String(users[i].Username || '').trim().toLowerCase();
+    var rowPhoneDigits = String(users[i].Phone || '').replace(/\D/g, '');
+    if (rowUser === username) {
+      candidates.push(users[i]);
+    } else if (
+      inputDigits.length >= 7 &&
+      rowPhoneDigits.length >= 7 &&
+      rowPhoneDigits.slice(-10) === inputDigits.slice(-10)
+    ) {
+      candidates.push(users[i]);
+    }
+  }
+  if (candidates.length === 0) {
+    return attachTimingMeta_({ ok: false, success: false, error: 'Invalid username or password.' }, mon);
+  }
+
+  var found = null;
+  var inactiveMatch = false;
+  var roleMismatchFound = null;
+  for (var c = 0; c < candidates.length; c++) {
+    var cand = candidates[c];
+    var salt = String(cand.Salt || '').trim();
+    var storedHash = String(cand.Password_Hash || '').trim();
+    if (!salt || !storedHash) continue;
+    var computed = hashPassword(password, salt);
+    if (constantTimeEqual_(computed, storedHash)) {
+      if (!isSheetUserActive_(cand.Active)) {
+        inactiveMatch = true;
+        continue;
+      }
+      var candRole = String(cand.Role || '').trim().toUpperCase();
+      if (expectedRole && candRole !== expectedRole) {
+        if (!roleMismatchFound) roleMismatchFound = candRole;
+        continue;
+      }
+      found = cand;
       break;
     }
   }
-  if (!found || String(found.Active).toUpperCase() === 'FALSE') {
-    return attachTimingMeta_({ ok: false, error: 'Invalid credentials or inactive account.' }, mon);
+
+  if (!found) {
+    if (inactiveMatch) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        error: 'This account is inactive (Active must be TRUE in USERS sheet). Contact the store Owner.'
+      }, mon);
+    }
+    if (roleMismatchFound) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        error: 'Please use the ' + roleMismatchFound + ' login portal (this account is not ' + expectedRole + ').'
+      }, mon);
+    }
+    return attachTimingMeta_({ ok: false, success: false, error: 'Invalid username or password.' }, mon);
   }
-  var computed = hashPassword(password, String(found.Salt));
-  if (computed !== String(found.Password_Hash)) {
-    return attachTimingMeta_({ ok: false, error: 'Invalid username or password.' }, mon);
-  }
-  var role = String(found.Role).toUpperCase();
-  if (expectedRole && role !== expectedRole) {
-    return attachTimingMeta_({ ok: false, error: 'Please use the ' + role + ' login portal.' }, mon);
-  }
+
+  var role = String(found.Role || '').trim().toUpperCase();
   var token = signToken(found);
   return attachTimingMeta_({
     ok: true,
+    success: true,
     token: token,
+    sessionToken: token,
     user: {
       userId: found.User_ID,
-      username: found.Username,
+      username: String(found.Username || '').trim().toLowerCase(),
       fullName: found.Full_Name,
+      phone: found.Phone || '',
       role: role
+    }
+  }, mon);
+}
+
+function handleMechanicLogin(body) {
+  var req = {};
+  if (body && typeof body === 'object') {
+    for (var k in body) {
+      if (Object.prototype.hasOwnProperty.call(body, k)) {
+        req[k] = body[k];
+      }
+    }
+  }
+  req.expectedRole = 'MECHANIC';
+  return handleLogin(req);
+}
+
+function handleVerifySession(token, body) {
+  var mon = createExecMonitor_('verifySession');
+  var expectedRole = String((body && body.expectedRole) || '').trim().toUpperCase();
+  var allowed = expectedRole ? [expectedRole] : ['OWNER', 'MECHANIC'];
+  var payload = verifyToken(token, allowed);
+  var users = readSheetDataBundle_(SHEETS.USERS).objects;
+  var tokenUsername = String(payload.username || '').trim().toLowerCase();
+  var tokenUserId = String(payload.userId || '').trim();
+  var activeMatch = null;
+  for (var i = 0; i < users.length; i++) {
+    var u = users[i];
+    var uName = String(u.Username || '').trim().toLowerCase();
+    var uId = String(u.User_ID || '').trim();
+    if ((tokenUserId && uId === tokenUserId) || (tokenUsername && uName === tokenUsername)) {
+      activeMatch = u;
+      break;
+    }
+  }
+  if (!activeMatch || !isSheetUserActive_(activeMatch.Active)) {
+    return attachTimingMeta_({ ok: false, success: false, valid: false, error: 'Account is inactive or removed in USERS sheet.' }, mon);
+  }
+  var sheetRole = String(activeMatch.Role || '').trim().toUpperCase();
+  if (sheetRole !== String(payload.role || '').trim().toUpperCase() || (expectedRole && sheetRole !== expectedRole)) {
+    return attachTimingMeta_({ ok: false, success: false, valid: false, error: 'Account role mismatch in USERS sheet.' }, mon);
+  }
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    valid: true,
+    user: {
+      userId: activeMatch.User_ID,
+      username: String(activeMatch.Username || '').trim().toLowerCase(),
+      fullName: activeMatch.Full_Name,
+      role: sheetRole,
+      exp: payload.exp
     }
   }, mon);
 }
@@ -1846,6 +1981,172 @@ function handleGetStockMovements(token) {
   return attachTimingMeta_({ ok: true, movements: readSheetObjects(SHEETS.STOCK_MOVEMENTS).reverse() }, mon);
 }
 
+function handleSaveOrder(token, body) {
+  var mon = createExecMonitor_('handleSaveOrder');
+  var src = (body && body.order && typeof body.order === 'object') ? body.order : (body || {});
+  var buyerType = String(src.Buyer_Type || src.buyerType || 'CUSTOMER').trim().toUpperCase();
+  if (buyerType !== 'MECHANIC') buyerType = 'CUSTOMER';
+
+  var authUser = null;
+  if (token) {
+    try {
+      authUser = verifyToken(token, ['OWNER', 'MECHANIC', 'CUSTOMER']);
+    } catch (_) {
+      authUser = null;
+    }
+  }
+
+  var nowMs = Date.now();
+  var orderId = String(src.Order_ID || src.orderId || ('ORD-' + nowMs)).trim();
+  var orderNo = String(src.Order_No || src.orderNo || ('KMS-ORD-' + String(nowMs).slice(-6))).trim();
+  var dateStr = String(src.Date || src.date || new Date(nowMs).toISOString()).trim();
+  var buyerName = String(
+    src.Buyer_Name || src.buyerName || src.Customer_Name || src.customerName ||
+    (authUser && authUser.fullName) || (buyerType === 'MECHANIC' ? 'Mechanic' : '')
+  ).trim();
+  var contactPhone = String(
+    src.Contact_Phone || src.contactPhone || src.Customer_Phone || src.customerPhone || ''
+  ).trim();
+  var buyerUserId = String(src.Buyer_User_ID || src.buyerUserId || (authUser && authUser.userId) || '').trim();
+  var customerCode = String(src.Customer_Code || src.customerCode || '').trim();
+  var notes = String(src.Notes || src.notes || '').trim();
+  var searchQuery = String(src.Search_Query || src.searchQuery || '').trim();
+  var vehicleModel = String(src.Vehicle_Model || src.vehicleModel || '').trim();
+  var rawItems = Array.isArray(src.Items || src.items) ? (src.Items || src.items) : [];
+
+  var cleanItems = [];
+  var summaryParts = [];
+  var calcTotal = 0;
+  for (var i = 0; i < rawItems.length; i++) {
+    var it = rawItems[i] || {};
+    var pid = String(it.Product_ID || it.productId || '').trim();
+    var pname = String(it.Product_Name || it.productName || pid).trim();
+    var sku = String(it.SKU || it.sku || '').trim();
+    var qty = Math.max(1, Math.floor(Number(it.Quantity || it.quantity || 1)));
+    var unitPrice = Math.max(0, Number(it.Unit_Price !== undefined ? it.Unit_Price : (it.unitPrice || 0)) || 0);
+    var lineTotal = Math.max(0, Number(it.Line_Total !== undefined ? it.Line_Total : (it.lineTotal || (unitPrice * qty))) || 0);
+    if (!pid && !pname) continue;
+    cleanItems.push({
+      Product_ID: pid,
+      Product_Name: pname,
+      SKU: sku,
+      Quantity: qty,
+      Unit_Price: unitPrice,
+      Line_Total: lineTotal
+    });
+    summaryParts.push(pname + (sku ? ' (' + sku + ')' : '') + ' x ' + qty);
+    calcTotal += lineTotal;
+  }
+
+  var totalAmount = Number(src.Total_Amount !== undefined ? src.Total_Amount : (src.totalAmount !== undefined ? src.totalAmount : calcTotal)) || 0;
+  var estimatedPoints = Math.max(0, Math.floor(Number(src.Estimated_Points !== undefined ? src.Estimated_Points : (src.estimatedPoints || 0)) || 0));
+  var requestKind = String(src.Request_Kind || src.requestKind || (cleanItems.length > 0 ? 'ORDER' : 'SEARCH_ENQUIRY')).trim().toUpperCase();
+  var status = String(src.Status || src.status || 'NEW').trim().toUpperCase();
+  if (['NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].indexOf(status) === -1) status = 'NEW';
+  var itemsSummary = String(src.Items_Summary || src.itemsSummary || summaryParts.join(', ') || searchQuery || notes || 'Enquiry').trim();
+
+  var existingOrders = readSheetObjects(SHEETS.ORDERS, { bypassCache: true });
+  for (var eIdx = 0; eIdx < existingOrders.length; eIdx++) {
+    var ex = existingOrders[eIdx];
+    if ((orderId && String(ex.Order_ID || '').trim() === orderId) ||
+        (orderNo && String(ex.Order_No || '').trim() === orderNo)) {
+      return attachTimingMeta_({ ok: true, deduplicated: true, orderId: ex.Order_ID, orderNo: ex.Order_No || orderNo }, mon);
+    }
+  }
+
+  var rowObj = {
+    Order_ID: orderId,
+    Date: dateStr,
+    Customer_Name: buyerName,
+    Customer_Phone: contactPhone,
+    Vehicle_Model: vehicleModel,
+    Items_Summary: itemsSummary,
+    Total_Amount: totalAmount,
+    Status: status,
+    Notes: notes,
+    Entered_By: (authUser && authUser.username) || buyerType,
+    Order_No: orderNo,
+    Buyer_Type: buyerType,
+    Buyer_User_ID: buyerUserId,
+    Customer_Code: customerCode,
+    Request_Kind: requestKind,
+    Search_Query: searchQuery,
+    Estimated_Points: estimatedPoints,
+    Items_JSON: JSON.stringify(cleanItems)
+  };
+
+  appendRowObject(SHEETS.ORDERS, rowObj);
+  return attachTimingMeta_({ ok: true, orderId: orderId, orderNo: orderNo, status: status }, mon);
+}
+
+function handleGetOrders(token) {
+  var mon = createExecMonitor_('handleGetOrders');
+  verifyToken(token, ['OWNER']);
+  var rawOrders = readSheetObjects(SHEETS.ORDERS, { bypassCache: true }).reverse();
+  var orders = rawOrders.map(function (r) {
+    var items = [];
+    var rawJson = String(r.Items_JSON || '').trim();
+    if (rawJson) {
+      try {
+        var parsed = JSON.parse(rawJson);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch (_) {}
+    }
+    var ordId = String(r.Order_ID || '').trim();
+    var ordNo = String(r.Order_No || ordId || '').trim();
+    var buyerType = String(r.Buyer_Type || 'CUSTOMER').trim().toUpperCase();
+    if (buyerType !== 'MECHANIC') buyerType = 'CUSTOMER';
+    return {
+      Order_ID: ordId,
+      Order_No: ordNo,
+      Date: String(r.Date || '').trim(),
+      Buyer_Type: buyerType,
+      Buyer_Name: String(r.Customer_Name || r.Buyer_Name || '').trim(),
+      Contact_Phone: String(r.Customer_Phone || r.Contact_Phone || '').trim(),
+      Buyer_User_ID: String(r.Buyer_User_ID || '').trim(),
+      Customer_Code: String(r.Customer_Code || '').trim(),
+      Request_Kind: String(r.Request_Kind || (items.length > 0 ? 'ORDER' : 'SEARCH_ENQUIRY')).trim(),
+      Search_Query: String(r.Search_Query || '').trim(),
+      Notes: String(r.Notes || '').trim(),
+      Items_Summary: String(r.Items_Summary || '').trim(),
+      Items: items,
+      Total_Amount: Number(r.Total_Amount || 0) || 0,
+      Estimated_Points: Math.max(0, Math.floor(Number(r.Estimated_Points || 0) || 0)),
+      Status: String(r.Status || 'NEW').trim().toUpperCase()
+    };
+  });
+  return attachTimingMeta_({ ok: true, orders: orders }, mon);
+}
+
+function handleUpdateOrderStatus(token, body) {
+  var mon = createExecMonitor_('handleUpdateOrderStatus');
+  verifyToken(token, ['OWNER']);
+  var targetId = String((body && (body.orderId || body.Order_ID || body.orderNo || body.Order_No)) || '').trim();
+  var nextStatus = String((body && (body.status || body.Status)) || '').trim().toUpperCase();
+  if (!targetId) {
+    return attachTimingMeta_({ ok: false, error: 'Order ID is required.' }, mon);
+  }
+  if (['NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].indexOf(nextStatus) === -1) {
+    return attachTimingMeta_({ ok: false, error: 'Invalid order status.' }, mon);
+  }
+
+  var bundle = readSheetDataBundle_(SHEETS.ORDERS, { bypassCache: true });
+  var statusCol = findHeaderColNumber_(bundle.headers, 'Status');
+  if (statusCol <= 0) {
+    return attachTimingMeta_({ ok: false, error: 'Status column missing in ORDERS sheet.' }, mon);
+  }
+  for (var i = 0; i < bundle.objects.length; i++) {
+    var row = bundle.objects[i];
+    if (String(row.Order_ID || '').trim() === targetId || String(row.Order_No || '').trim() === targetId) {
+      bundle.sheet.getRange(row._rowNumber, statusCol).setValue(nextStatus);
+      getExecutionContext_().sheetWrites++;
+      invalidateSheetCache_(SHEETS.ORDERS);
+      return attachTimingMeta_({ ok: true, orderId: String(row.Order_ID || targetId), status: nextStatus }, mon);
+    }
+  }
+  return attachTimingMeta_({ ok: false, error: 'Order not found in Google Sheets ORDERS.' }, mon);
+}
+
 function handleOwnerDashboard(token, req) {
   var mon = createExecMonitor_('handleOwnerDashboard');
   verifyToken(token, ['OWNER']);
@@ -2213,7 +2514,7 @@ function sanitizeImageUrl(rawUrl) {
   if (u.indexOf('https://') === 0 || u.indexOf('http://') === 0) {
     return u;
   }
-  if (u.indexOf('/uploads/') === 0 || u.indexOf('/src/assets/images/') === 0 || u.indexOf('/api/products/zoho-image/') === 0) {
+  if (u.indexOf('/uploads/') === 0 || u.indexOf('/src/assets/images/') === 0) {
     return u;
   }
   return '';

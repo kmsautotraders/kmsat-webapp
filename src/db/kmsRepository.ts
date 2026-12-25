@@ -1,3 +1,4 @@
+import { desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   products,
@@ -19,6 +20,9 @@ import {
   mechanicInvoiceDiscounts,
   mechanicRewardLedger,
   mechanicRewardSettlements,
+  expenses,
+  securityAuditLogs,
+  backupLogs,
 } from './schema.ts';
 import type { PricingSettingsConfig } from '../../automaticPricing.ts';
 import type {
@@ -731,6 +735,288 @@ export async function mirrorRewardSettlementToPostgres(
       .onConflictDoNothing();
   } catch (error) {
     console.error('Mirror reward settlement to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export interface ExpenseRecordInput {
+  expenseId: string;
+  idempotencyKey: string;
+  expenseDate: string;
+  category: string;
+  paymentMode: 'CASH' | 'UPI' | 'BANK' | 'CARD';
+  amount: number;
+  vendorName?: string;
+  referenceNo?: string;
+  notes?: string;
+  status: 'RECORDED' | 'VOIDED';
+  createdBy: string;
+}
+
+export async function mirrorExpenseToPostgres(rec: ExpenseRecordInput): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(expenses)
+      .values({
+        expenseId: rec.expenseId,
+        idempotencyKey: rec.idempotencyKey,
+        expenseDate: rec.expenseDate,
+        category: rec.category,
+        paymentMode: rec.paymentMode,
+        amount: rec.amount.toFixed(2),
+        vendorName: rec.vendorName || '',
+        referenceNo: rec.referenceNo || '',
+        notes: rec.notes || '',
+        status: rec.status,
+        createdBy: rec.createdBy,
+      })
+      .onConflictDoUpdate({
+        target: expenses.expenseId,
+        set: {
+          status: rec.status,
+          notes: rec.notes || '',
+          updatedAt: new Date(),
+        },
+      });
+  } catch (error) {
+    console.error('Mirror expense to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function findExpenseByIdempotencyKey(key: string): Promise<boolean> {
+  if (!hasPostgresEnv() || !key) return false;
+  try {
+    const rows = await db
+      .select({ expenseId: expenses.expenseId })
+      .from(expenses)
+      .where(eq(expenses.idempotencyKey, key))
+      .limit(1);
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function listExpensesFromPostgres(): Promise<
+  Array<{
+    expenseId: string;
+    idempotencyKey: string;
+    expenseDate: string;
+    category: string;
+    paymentMode: 'CASH' | 'UPI' | 'BANK' | 'CARD';
+    amount: number;
+    vendorName: string;
+    referenceNo: string;
+    notes: string;
+    status: 'RECORDED' | 'VOIDED';
+    createdBy: string;
+    createdAt: string;
+  }>
+> {
+  if (!hasPostgresEnv()) return [];
+  try {
+    const rows = await db.select().from(expenses).orderBy(desc(expenses.createdAt)).limit(500);
+    return rows.map((r) => ({
+      expenseId: r.expenseId,
+      idempotencyKey: r.idempotencyKey,
+      expenseDate: r.expenseDate,
+      category: r.category,
+      paymentMode: (['CASH', 'UPI', 'BANK', 'CARD'].includes(r.paymentMode) ? r.paymentMode : 'CASH') as
+        | 'CASH'
+        | 'UPI'
+        | 'BANK'
+        | 'CARD',
+      amount: Number(r.amount || 0),
+      vendorName: r.vendorName || '',
+      referenceNo: r.referenceNo || '',
+      notes: r.notes || '',
+      status: r.status === 'VOIDED' ? 'VOIDED' : 'RECORDED',
+      createdBy: r.createdBy || '',
+      createdAt: r.createdAt ? r.createdAt.toISOString() : '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+const SENSITIVE_DETAIL_KEY_RE = /(pass|pwd|secret|token|hash|salt|key|cookie|auth|credential)/i;
+
+function sanitizeAuditDetails(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (SENSITIVE_DETAIL_KEY_RE.test(k)) continue;
+    if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      clean[k] = typeof v === 'string' ? v.slice(0, 240) : v;
+    }
+  }
+  return clean;
+}
+
+export interface SecurityAuditLogInput {
+  logId: string;
+  eventType: string;
+  severity?: 'INFO' | 'WARN' | 'CRITICAL';
+  actorUserId?: string;
+  actorUsername?: string;
+  actorRole?: string;
+  ipAddress?: string;
+  endpoint?: string;
+  outcome: 'ALLOWED' | 'BLOCKED' | 'FAILED' | 'SUCCESS';
+  reasonCode?: string;
+  details?: Record<string, unknown>;
+}
+
+export async function recordSecurityAuditLog(entry: SecurityAuditLogInput): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(securityAuditLogs)
+      .values({
+        logId: entry.logId,
+        eventType: entry.eventType,
+        severity: entry.severity || 'INFO',
+        actorUserId: (entry.actorUserId || '').slice(0, 80),
+        actorUsername: (entry.actorUsername || '').slice(0, 80),
+        actorRole: (entry.actorRole || '').slice(0, 24),
+        ipAddress: (entry.ipAddress || '').slice(0, 64),
+        endpoint: (entry.endpoint || '').slice(0, 160),
+        outcome: entry.outcome,
+        reasonCode: (entry.reasonCode || '').slice(0, 80),
+        details: sanitizeAuditDetails(entry.details),
+      })
+      .onConflictDoNothing();
+  } catch (error) {
+    console.error('Security audit log insert skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function listSecurityAuditLogs(limit = 100): Promise<
+  Array<{
+    logId: string;
+    eventType: string;
+    severity: string;
+    actorUserId: string;
+    actorUsername: string;
+    actorRole: string;
+    ipAddress: string;
+    endpoint: string;
+    outcome: string;
+    reasonCode: string;
+    details: Record<string, unknown>;
+    createdAt: string;
+  }>
+> {
+  if (!hasPostgresEnv()) return [];
+  const safeLimit = Math.max(1, Math.min(300, Math.floor(limit || 100)));
+  try {
+    const rows = await db
+      .select()
+      .from(securityAuditLogs)
+      .orderBy(desc(securityAuditLogs.createdAt))
+      .limit(safeLimit);
+    return rows.map((r) => ({
+      logId: r.logId,
+      eventType: r.eventType,
+      severity: r.severity,
+      actorUserId: r.actorUserId || '',
+      actorUsername: r.actorUsername || '',
+      actorRole: r.actorRole || '',
+      ipAddress: r.ipAddress || '',
+      endpoint: r.endpoint || '',
+      outcome: r.outcome,
+      reasonCode: r.reasonCode || '',
+      details: sanitizeAuditDetails(r.details),
+      createdAt: r.createdAt ? r.createdAt.toISOString() : '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export interface BackupLogInput {
+  backupId: string;
+  action: 'BACKUP_CREATED' | 'VERIFY_PASSED' | 'VERIFY_FAILED' | 'RETENTION_PRUNED';
+  databaseName: string;
+  tableCount: number;
+  totalRows: number;
+  encryptedByteSize: number;
+  encryptedSha256: string;
+  primaryPath: string;
+  verifiedOk: boolean;
+  performedBy: string;
+  details?: Record<string, unknown>;
+}
+
+export async function recordBackupLog(entry: BackupLogInput): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(backupLogs)
+      .values({
+        backupId: entry.backupId,
+        action: entry.action,
+        databaseName: entry.databaseName,
+        tableCount: entry.tableCount,
+        totalRows: entry.totalRows,
+        encryptedByteSize: entry.encryptedByteSize,
+        encryptedSha256: entry.encryptedSha256,
+        primaryPath: entry.primaryPath,
+        verifiedOk: entry.verifiedOk,
+        performedBy: entry.performedBy,
+        details: sanitizeAuditDetails(entry.details),
+      })
+      .onConflictDoUpdate({
+        target: backupLogs.backupId,
+        set: {
+          action: entry.action,
+          verifiedOk: entry.verifiedOk,
+          details: sanitizeAuditDetails(entry.details),
+        },
+      });
+  } catch (error) {
+    console.error('Backup log insert skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function listBackupLogs(limit = 50): Promise<
+  Array<{
+    backupId: string;
+    action: string;
+    databaseName: string;
+    tableCount: number;
+    totalRows: number;
+    encryptedByteSize: number;
+    encryptedSha256: string;
+    verifiedOk: boolean;
+    performedBy: string;
+    details: Record<string, unknown>;
+    createdAt: string;
+  }>
+> {
+  if (!hasPostgresEnv()) return [];
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+  try {
+    const rows = await db
+      .select()
+      .from(backupLogs)
+      .orderBy(desc(backupLogs.createdAt))
+      .limit(safeLimit);
+    return rows.map((r) => ({
+      backupId: r.backupId,
+      action: r.action,
+      databaseName: r.databaseName,
+      tableCount: r.tableCount,
+      totalRows: r.totalRows,
+      encryptedByteSize: r.encryptedByteSize,
+      encryptedSha256: r.encryptedSha256 || '',
+      verifiedOk: r.verifiedOk,
+      performedBy: r.performedBy,
+      details: sanitizeAuditDetails(r.details),
+      createdAt: r.createdAt ? r.createdAt.toISOString() : '',
+    }));
+  } catch {
+    return [];
   }
 }
 

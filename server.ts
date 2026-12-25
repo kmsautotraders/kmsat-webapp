@@ -112,9 +112,21 @@ import {
   type MechanicRewardSettlementRecord,
   type SettlementMethod,
 } from './mechanicLoyalty.ts';
+import { createPool } from './src/db/index.ts';
 import {
+  applyBackupRetention,
+  createEncryptedPostgresBackup,
+  listBackupManifests,
+  verifyEncryptedPostgresBackup,
+} from './erpBackupManager.ts';
+import {
+  findExpenseByIdempotencyKey,
+  listBackupLogs,
+  listExpensesFromPostgres,
+  listSecurityAuditLogs,
   mirrorBrandMarginToPostgres,
   mirrorCategoryMarginToPostgres,
+  mirrorExpenseToPostgres,
   mirrorInvoiceDiscountToPostgres,
   mirrorLoyaltyConfigToPostgres,
   mirrorLoyaltyMonthlySummariesToPostgres,
@@ -125,6 +137,8 @@ import {
   mirrorProductMarginToPostgres,
   mirrorRewardLedgerEntryToPostgres,
   mirrorRewardSettlementToPostgres,
+  recordBackupLog,
+  recordSecurityAuditLog,
   syncProductsToPostgres,
 } from './src/db/kmsRepository.ts';
 
@@ -232,16 +246,15 @@ function cacheAppsScriptToken(
   const urlKey = getNormalizedAppsScriptKey(rawUrl);
   const cleanToken = String(token || '').trim();
   const cleanUser = String(username || '').trim().toLowerCase();
-  const cleanRole = String(role || '').trim().toUpperCase() === 'MECHANIC' ? 'MECHANIC' : 'OWNER';
+  const rawRole = String(role || '').trim().toUpperCase();
+  const cleanRole: 'OWNER' | 'STAFF' | 'MECHANIC' =
+    rawRole === 'MECHANIC' ? 'MECHANIC' : rawRole === 'STAFF' ? 'STAFF' : 'OWNER';
   const cleanPortalUser = String(meta?.portalUsername || '').trim().toLowerCase();
   const cleanPortalUserId = String(meta?.portalUserId || '').trim();
   if (!urlKey || !cleanToken) return;
   const tokenRole = extractAppsScriptTokenRole(cleanToken);
-  if (cleanRole === 'MECHANIC' && tokenRole === 'OWNER') {
-    throw new Error('Security policy violation: Mechanic session cannot store or use an Owner token.');
-  }
-  if (cleanRole === 'OWNER' && tokenRole === 'MECHANIC') {
-    throw new Error('Security policy violation: Owner session cannot store or use a Mechanic token.');
+  if (tokenRole && tokenRole !== cleanRole) {
+    throw new Error(`Security policy violation: ${cleanRole} session cannot store or use a ${tokenRole} token.`);
   }
   const expiresAt = extractAppsScriptTokenExpiry(cleanToken);
   if (expiresAt <= Date.now()) {
@@ -271,7 +284,8 @@ function cacheAppsScriptToken(
       storePath: STORE_PATH,
       loadLatestStore: loadStore,
       rawUrl: urlKey,
-      username: cleanUser || (cleanRole === 'OWNER' ? 'owner' : 'mechanic'),
+      username:
+        cleanUser || (cleanRole === 'OWNER' ? 'owner' : cleanRole === 'STAFF' ? 'staff' : 'mechanic'),
       ...(cleanPortalUser ? { portalUsername: cleanPortalUser } : {}),
       ...(cleanPortalUserId ? { portalUserId: cleanPortalUserId } : {}),
       role: cleanRole,
@@ -285,7 +299,7 @@ function cacheAppsScriptToken(
 
 function getCachedAppsScriptToken(
   rawUrl: string,
-  role: 'OWNER' | 'MECHANIC',
+  role: 'OWNER' | 'STAFF' | 'MECHANIC',
   username?: string,
   opts?: { allowOwnerFallback?: boolean }
 ): string {
@@ -294,6 +308,46 @@ function getCachedAppsScriptToken(
   const now = Date.now();
   const cleanUser = String(username || '').trim().toLowerCase();
   const allowOwnerFallback = Boolean(opts?.allowOwnerFallback);
+
+  if (role === 'STAFF') {
+    if (cleanUser) {
+      const userKey = `${urlKey}|STAFF|${cleanUser}`;
+      const memStaff = cachedSheetUserTokens.get(userKey);
+      if (memStaff && memStaff.expiresAt > now) {
+        const embedded = extractAppsScriptTokenRole(memStaff.token);
+        if (!embedded || embedded === 'STAFF') {
+          return memStaff.token;
+        }
+        cachedSheetUserTokens.delete(userKey);
+      }
+      if (memStaff) cachedSheetUserTokens.delete(userKey);
+    }
+    try {
+      const persistedStaff = readPersistedAppsScriptToken({
+        store: loadStore(),
+        rawUrl: urlKey,
+        role: 'STAFF',
+        username: cleanUser || undefined,
+        encryptionSecret: getSheetEncryptionSecret(),
+        now,
+      });
+      if (persistedStaff?.token) {
+        const embeddedRole = extractAppsScriptTokenRole(persistedStaff.token);
+        if (persistedStaff.role === 'STAFF' && (!embeddedRole || embeddedRole === 'STAFF')) {
+          if (persistedStaff.username) {
+            cachedSheetUserTokens.set(`${urlKey}|STAFF|${persistedStaff.username}`, {
+              token: persistedStaff.token,
+              expiresAt: persistedStaff.expiresAt,
+            });
+          }
+          return persistedStaff.token;
+        }
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
 
   if (role === 'MECHANIC') {
     const enforceNotOwner = !allowOwnerFallback;
@@ -923,7 +977,7 @@ interface UserRecord {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Vehicle_Model?: string;
   Password_Hash: string;
@@ -1220,6 +1274,20 @@ interface StoreData {
   MECHANIC_REWARD_LEDGER?: MechanicRewardLedgerRecord[];
   MECHANIC_REWARD_APPROVALS?: MechanicRewardApprovalRecord[];
   MECHANIC_REWARD_SETTLEMENTS?: MechanicRewardSettlementRecord[];
+  EXPENSES?: Array<{
+    expenseId: string;
+    idempotencyKey: string;
+    expenseDate: string;
+    category: string;
+    paymentMode: 'CASH' | 'UPI' | 'BANK' | 'CARD';
+    amount: number;
+    vendorName: string;
+    referenceNo: string;
+    notes: string;
+    status: 'RECORDED' | 'VOIDED';
+    createdBy: string;
+    createdAt: string;
+  }>;
   REVOKED_TOKENS?: Array<{ jti: string; exp: number }>;
   APPS_SCRIPT_SESSIONS?: PersistedAppsScriptSession[];
 }
@@ -1229,7 +1297,7 @@ interface SessionPayload {
   userId: string;
   username: string;
   fullName: string;
-  role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+  role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   customerCode?: string;
   exp: number;
 }
@@ -1255,6 +1323,102 @@ function timingSafeSecretMatch(input: string, secret: string): boolean {
   const inputDigest = crypto.createHash('sha256').update(input, 'utf8').digest();
   const secretDigest = crypto.createHash('sha256').update(secret, 'utf8').digest();
   return crypto.timingSafeEqual(inputDigest, secretDigest);
+}
+
+function cleanAuthInput(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  return String(val)
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+    .trim()
+    .replace(/^'+/, '')
+    .trim();
+}
+
+function normalizeAuthPhoneDigits(val: unknown): string {
+  const cleaned = cleanAuthInput(val);
+  if (!cleaned) return '';
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  return digits;
+}
+
+function isAuthPhoneInput(raw: string): boolean {
+  const cleaned = cleanAuthInput(raw);
+  if (!cleaned || !/^[+\d\s\-().]+$/.test(cleaned)) return false;
+  return normalizeAuthPhoneDigits(cleaned).length === 10;
+}
+
+function matchesAuthIdentifier(user: Pick<UserRecord, 'Username' | 'Phone' | 'Customer_Code'>, rawIdentifier: string): boolean {
+  const normUser = cleanAuthInput(rawIdentifier).toLowerCase();
+  if (!normUser) return false;
+  if (cleanAuthInput(user.Username).toLowerCase() === normUser) return true;
+  if (user.Customer_Code && cleanAuthInput(user.Customer_Code).toLowerCase() === normUser) return true;
+  if (isAuthPhoneInput(rawIdentifier) && user.Phone) {
+    const inputPhone = normalizeAuthPhoneDigits(rawIdentifier);
+    const userPhone = normalizeAuthPhoneDigits(user.Phone);
+    if (inputPhone.length === 10 && userPhone.length === 10 && inputPhone === userPhone) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function logServerAuthDiagnostic(
+  level: 'info' | 'warn',
+  event: {
+    endpoint: string;
+    outcome: 'SUCCESS' | 'REJECTED' | 'ERROR';
+    reasonCode: string;
+    credentialSource: 'ENV' | 'LOCAL_STORE' | 'GOOGLE_SHEETS_USERS' | 'NONE';
+    expectedRole?: string;
+    identifierKind?: 'username' | 'phone' | 'unknown';
+    sheetReachable?: boolean;
+    appsScriptVersion?: string;
+    localCandidates?: number;
+  }
+): void {
+  const safePayload = {
+    ts: new Date().toISOString(),
+    endpoint: event.endpoint,
+    outcome: event.outcome,
+    reasonCode: event.reasonCode,
+    credentialSource: event.credentialSource,
+    expectedRole: event.expectedRole || '',
+    identifierKind: event.identifierKind || 'unknown',
+    ...(typeof event.sheetReachable === 'boolean' ? { sheetReachable: event.sheetReachable } : {}),
+    ...(event.appsScriptVersion ? { appsScriptVersion: event.appsScriptVersion } : {}),
+    ...(typeof event.localCandidates === 'number' ? { localCandidates: event.localCandidates } : {}),
+  };
+  if (level === 'warn') {
+    console.warn('[KMS_AUTH]', JSON.stringify(safePayload));
+  } else {
+    console.log('[KMS_AUTH]', JSON.stringify(safePayload));
+  }
+  void recordSecurityAuditLog({
+    logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    eventType:
+      event.outcome === 'SUCCESS'
+        ? 'LOGIN_SUCCESS'
+        : event.outcome === 'REJECTED'
+          ? 'LOGIN_FAILED'
+          : 'AUTH_ERROR',
+    severity: event.outcome === 'SUCCESS' ? 'INFO' : event.outcome === 'ERROR' ? 'WARN' : 'WARN',
+    actorRole: event.expectedRole || '',
+    endpoint: event.endpoint,
+    outcome: event.outcome === 'SUCCESS' ? 'SUCCESS' : 'FAILED',
+    reasonCode: event.reasonCode,
+    details: {
+      credentialSource: event.credentialSource,
+      identifierKind: event.identifierKind || 'unknown',
+      ...(typeof event.sheetReachable === 'boolean' ? { sheetReachable: event.sheetReachable } : {}),
+      ...(event.appsScriptVersion ? { appsScriptVersion: event.appsScriptVersion } : {}),
+    },
+  });
 }
 
 const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
@@ -1523,6 +1687,7 @@ function createInitialStore(): StoreData {
     MECHANIC_REWARD_LEDGER: [],
     MECHANIC_REWARD_APPROVALS: [],
     MECHANIC_REWARD_SETTLEMENTS: [],
+    EXPENSES: [],
     REVOKED_TOKENS: [],
     APPS_SCRIPT_SESSIONS: [],
   };
@@ -1807,9 +1972,13 @@ function withStoreTransaction<T>(fn: (store: StoreData) => T): Promise<T> {
 }
 
 function computeAvailability(currentStock: number, minimumStock: number, status: string): string {
-  if (status === 'INACTIVE') return 'Unavailable';
-  if (currentStock <= 0) return 'Out of Stock';
-  if (currentStock <= minimumStock) return 'Low Stock';
+  const normalizedStatus = String(status || 'ACTIVE').trim().toUpperCase();
+  if (normalizedStatus === 'INACTIVE' || normalizedStatus === 'DISABLED') return 'Unavailable';
+  if (!Number.isFinite(currentStock)) return 'Unavailable';
+  const safeStock = Math.max(0, Math.floor(currentStock));
+  const safeMin = Number.isFinite(minimumStock) ? Math.max(0, Math.floor(minimumStock)) : 0;
+  if (safeStock <= 0) return 'Out of Stock';
+  if (safeMin > 0 && safeStock <= safeMin) return 'Low Stock';
   return 'In Stock';
 }
 
@@ -1834,7 +2003,7 @@ function validateActiveSessionUser(payload: SessionPayload): { ok: true } | { ok
   return { ok: true };
 }
 
-function requireAuth(allowedRoles: Array<'OWNER' | 'MECHANIC' | 'CUSTOMER'>) {
+function requireAuth(allowedRoles: Array<'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER'>) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const { token, source: authSource } = extractRequestAuth(req);
     const payload = verifyToken(token);
@@ -1887,8 +2056,79 @@ async function startServer() {
   serverStarted = true;
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Security headers compatible with AI Studio preview iframe, Vite/Tailwind assets, and Google Drive/Fonts
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self' https: http:",
+        "object-src 'none'",
+        "base-uri 'self'",
+      ].join('; ')
+    );
+    next();
+  });
+
   app.use(express.json({ limit: '12mb' }));
+
+  // Sliding-window auth brute-force rate limiter
+  const AUTH_RATE_LIMIT_WINDOW_MS = Math.max(60_000, Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000));
+  const AUTH_RATE_LIMIT_MAX = Math.max(5, Number(process.env.AUTH_RATE_LIMIT_MAX || 25));
+  const authAttemptsByKey = new Map<string, number[]>();
+
+  const authRateLimiter = (req: Request, res: Response, next: NextFunction) => {
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown').trim();
+    const bucketKey = `${ip}:${req.path}`;
+    const now = Date.now();
+    const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
+    const recent = (authAttemptsByKey.get(bucketKey) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= AUTH_RATE_LIMIT_MAX) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + AUTH_RATE_LIMIT_WINDOW_MS - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'RATE_LIMITED',
+        severity: 'WARN',
+        ipAddress: ip,
+        endpoint: req.path,
+        outcome: 'BLOCKED',
+        reasonCode: 'AUTH_RATE_LIMIT_EXCEEDED',
+        details: { retryAfterSec, windowMs: AUTH_RATE_LIMIT_WINDOW_MS },
+      });
+      res.status(429).json({
+        ok: false,
+        error: `Too many sign-in attempts. Please wait ${retryAfterSec} seconds and try again.`,
+      });
+      return;
+    }
+    recent.push(now);
+    authAttemptsByKey.set(bucketKey, recent);
+    if (authAttemptsByKey.size > 5000) {
+      for (const [k, vals] of authAttemptsByKey.entries()) {
+        const filtered = vals.filter((ts) => ts > cutoff);
+        if (filtered.length === 0) authAttemptsByKey.delete(k);
+        else authAttemptsByKey.set(k, filtered);
+      }
+    }
+    next();
+  };
+
+  app.use('/api/auth/login', authRateLimiter);
+  app.use('/api/mechanic/login', authRateLimiter);
+  app.use('/api/auth/claim-owner', authRateLimiter);
+  app.use('/api/owner/sheets-auth', authRateLimiter);
+  app.use('/api/mechanic/sheets-auth', authRateLimiter);
 
   app.get('/healthz', (_req, res) => {
     res.status(200).json({ ok: true, status: 'ready' });
@@ -1919,10 +2159,12 @@ async function startServer() {
     const store = loadStore();
     const envPasscodeSet = Boolean(process.env.OWNER_PASSCODE && process.env.OWNER_PASSCODE.trim().length > 0);
     const ownerClaimed = store.USERS.some((u) => u.Role === 'OWNER' && u.Active);
+    const hasStaff = store.USERS.some((u) => u.Role === 'STAFF' && u.Active);
     const hasMechanics = store.USERS.some((u) => u.Role === 'MECHANIC' && u.Active);
     res.json({
       ok: true,
       ownerConfigured: envPasscodeSet || ownerClaimed,
+      hasStaff,
       hasMechanics,
     });
   });
@@ -1992,12 +2234,22 @@ async function startServer() {
       return;
     }
 
-    const username = String(req.body?.username || '').trim().toLowerCase();
-    const password = String(req.body?.password || '');
-    const expectedRole = String(req.body?.expectedRole || '').trim().toUpperCase();
+    const rawIdentifier = cleanAuthInput(req.body?.username);
+    const username = rawIdentifier.toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const expectedRole = cleanAuthInput(req.body?.expectedRole).toUpperCase();
+    const identifierKind: 'username' | 'phone' = isAuthPhoneInput(rawIdentifier) ? 'phone' : 'username';
 
     if (!username || !password) {
-      res.status(400).json({ ok: false, error: 'Username and password are required.' });
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/auth/login',
+        outcome: 'REJECTED',
+        reasonCode: 'MISSING_CREDENTIALS',
+        credentialSource: 'NONE',
+        expectedRole,
+        identifierKind,
+      });
+      res.status(400).json({ ok: false, error: 'Username (or 10-digit Phone) and password are required.' });
       return;
     }
 
@@ -2023,7 +2275,7 @@ async function startServer() {
     if (expectedRole === 'OWNER' && envPasscode) {
       const configuredEnvOwnerUsername = (process.env.OWNER_USERNAME || '').trim().toLowerCase();
       const matchedStoreOwner = store.USERS.find(
-        (u) => u.Role === 'OWNER' && u.Active && u.Username.toLowerCase() === username
+        (u) => u.Role === 'OWNER' && u.Active && cleanAuthInput(u.Username).toLowerCase() === username
       );
       const allowedUsernameMatch = configuredEnvOwnerUsername
         ? timingSafeSecretMatch(username, configuredEnvOwnerUsername)
@@ -2074,6 +2326,14 @@ async function startServer() {
           role: 'OWNER',
           exp: Date.now() + SESSION_TTL_MS,
         };
+        logServerAuthDiagnostic('info', {
+          endpoint: '/api/auth/login',
+          outcome: 'SUCCESS',
+          reasonCode: 'OK',
+          credentialSource: 'ENV',
+          expectedRole: 'OWNER',
+          identifierKind,
+        });
         issueLoginResponse(payload, {
           userId: payload.userId,
           username: payload.username,
@@ -2085,18 +2345,7 @@ async function startServer() {
       }
     }
 
-    const inputDigits = username.replace(/\D/g, '');
-    const matchingUsers = store.USERS.filter((u) => {
-      if (u.Username.toLowerCase() === username) return true;
-      if (u.Customer_Code && u.Customer_Code.toLowerCase() === username) return true;
-      if (inputDigits.length >= 7 && u.Phone) {
-        const userDigits = u.Phone.replace(/\D/g, '');
-        if (userDigits.length >= 7 && userDigits.slice(-10) === inputDigits.slice(-10)) {
-          return true;
-        }
-      }
-      return false;
-    });
+    const matchingUsers = store.USERS.filter((u) => matchesAuthIdentifier(u, rawIdentifier));
 
     // Verify password first before checking role to prevent unauthenticated role enumeration
     let verifiedUser: UserRecord | undefined;
@@ -2115,15 +2364,24 @@ async function startServer() {
 
     if (verifiedUser) {
       if (expectedRole && verifiedUser.Role !== expectedRole) {
+        logServerAuthDiagnostic('warn', {
+          endpoint: '/api/auth/login',
+          outcome: 'REJECTED',
+          reasonCode: 'ROLE_MISMATCH',
+          credentialSource: 'LOCAL_STORE',
+          expectedRole,
+          identifierKind,
+          localCandidates: matchingUsers.length,
+        });
         res.status(403).json({
           ok: false,
-          error: `Access denied. Only ${expectedRole} accounts can sign in to this portal.`,
+          error: `Access denied. Only ${expectedRole} accounts can sign in to this portal (this local account is ${verifiedUser.Role}).`,
         });
         return;
       }
 
       let sheetsAuthenticated = false;
-      if (verifiedUser.Role === 'OWNER' || verifiedUser.Role === 'MECHANIC') {
+      if (verifiedUser.Role === 'OWNER' || verifiedUser.Role === 'STAFF' || verifiedUser.Role === 'MECHANIC') {
         const rawAppsUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
         sheetsAuthenticated = Boolean(
           rawAppsUrl &&
@@ -2134,82 +2392,61 @@ async function startServer() {
         if (rawAppsUrl) {
           const urlCheck = validateAppsScriptUrl(rawAppsUrl);
           if (urlCheck.ok) {
+            const roleAction =
+              verifiedUser.Role === 'MECHANIC'
+                ? 'mechanicLogin'
+                : verifiedUser.Role === 'STAFF'
+                  ? 'staffLogin'
+                  : 'login';
             try {
-              const sheetResp = await callAppsScript<{
+              let sheetResp = await callAppsScript<{
                 token?: string;
                 sessionToken?: string;
                 accessToken?: string;
                 user?: { userId?: string; username?: string; fullName?: string; role?: string };
+                error?: string;
               }>(
                 urlCheck.url,
                 {
-                  action: verifiedUser.Role === 'MECHANIC' ? 'mechanicLogin' : 'login',
+                  action: roleAction,
                   username: verifiedUser.Username,
                   password,
                   expectedRole: verifiedUser.Role,
                   skipProducts: true,
                 },
                 30000
-              ).catch(async (err) => {
-                if (
-                  verifiedUser.Role === 'MECHANIC' &&
-                  err instanceof Error &&
-                  /invalid (api )?action|unknown action/i.test(err.message)
-                ) {
-                  return callAppsScript<{
-                    token?: string;
-                    sessionToken?: string;
-                    accessToken?: string;
-                    user?: { userId?: string; username?: string; fullName?: string; role?: string };
-                  }>(
-                    urlCheck.url,
-                    {
-                      action: 'login',
-                      username: verifiedUser.Username,
-                      password,
-                      expectedRole: 'MECHANIC',
-                      skipProducts: true,
-                    },
-                    30000
-                  );
-                }
-                throw err;
-              });
-              const resolvedSheetResp =
-                verifiedUser.Role === 'MECHANIC' &&
+              );
+              if (
+                roleAction !== 'login' &&
                 !(sheetResp.ok || sheetResp.success) &&
-                typeof (sheetResp as { error?: string }).error === 'string' &&
-                /invalid (api )?action|unknown action/i.test(String((sheetResp as { error?: string }).error))
-                  ? await callAppsScript<{
-                      token?: string;
-                      sessionToken?: string;
-                      accessToken?: string;
-                      user?: { userId?: string; username?: string; fullName?: string; role?: string };
-                    }>(
-                      urlCheck.url,
-                      {
-                        action: 'login',
-                        username: verifiedUser.Username,
-                        password,
-                        expectedRole: 'MECHANIC',
-                        skipProducts: true,
-                      },
-                      30000
-                    )
-                  : sheetResp;
+                typeof sheetResp.error === 'string' &&
+                /invalid (api )?action|unknown action/i.test(sheetResp.error)
+              ) {
+                sheetResp = await callAppsScript<{
+                  token?: string;
+                  sessionToken?: string;
+                  accessToken?: string;
+                  user?: { userId?: string; username?: string; fullName?: string; role?: string };
+                  error?: string;
+                }>(
+                  urlCheck.url,
+                  {
+                    action: 'login',
+                    username: verifiedUser.Username,
+                    password,
+                    expectedRole: verifiedUser.Role,
+                    skipProducts: true,
+                  },
+                  30000
+                );
+              }
               const sheetToken = String(
-                resolvedSheetResp.token ||
-                  resolvedSheetResp.sessionToken ||
-                  resolvedSheetResp.accessToken ||
-                  ''
+                sheetResp.token || sheetResp.sessionToken || sheetResp.accessToken || ''
               ).trim();
-              const sheetRole = String(resolvedSheetResp.user?.role || verifiedUser.Role).trim().toUpperCase();
+              const sheetRole = String(sheetResp.user?.role || verifiedUser.Role).trim().toUpperCase();
               const tokenRole = extractAppsScriptTokenRole(sheetToken);
-              const roleAllowed =
-                verifiedUser.Role === 'OWNER'
-                  ? sheetRole === 'OWNER' && tokenRole !== 'MECHANIC'
-                  : sheetRole === 'MECHANIC' && tokenRole !== 'OWNER';
-              if ((resolvedSheetResp.ok || resolvedSheetResp.success) && sheetToken && roleAllowed) {
+              const roleAllowed = sheetRole === verifiedUser.Role && (!tokenRole || tokenRole === verifiedUser.Role);
+              if ((sheetResp.ok || sheetResp.success) && sheetToken && roleAllowed) {
                 cacheAppsScriptToken(
                   urlCheck.url.toString(),
                   verifiedUser.Username,
@@ -2223,7 +2460,7 @@ async function startServer() {
                 sheetsAuthenticated = true;
               }
             } catch {
-              // Sheet credentials may differ from local store; UI displays clear Sheet auth prompt
+              // Sheet credentials may differ from local ERP login; UI clearly prompts Sheet USERS auth when needed
             }
           }
         }
@@ -2238,6 +2475,15 @@ async function startServer() {
         customerCode: verifiedUser.Customer_Code,
         exp: Date.now() + SESSION_TTL_MS,
       };
+      logServerAuthDiagnostic('info', {
+        endpoint: '/api/auth/login',
+        outcome: 'SUCCESS',
+        reasonCode: 'OK',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: expectedRole || verifiedUser.Role,
+        identifierKind,
+        localCandidates: matchingUsers.length,
+      });
       issueLoginResponse(payload, {
         userId: verifiedUser.User_ID,
         username: verifiedUser.Username,
@@ -2249,47 +2495,55 @@ async function startServer() {
       return;
     }
 
-    // Fallback: verify Owner or Mechanic credentials directly against configured Apps Script Web App USERS sheet
-    const targetSheetRole: 'OWNER' | 'MECHANIC' | '' =
-      expectedRole === 'OWNER' || expectedRole === 'MECHANIC' ? expectedRole : '';
+    // Fallback: verify OWNER, STAFF, or MECHANIC credentials directly against configured Apps Script Web App USERS sheet
+    const targetSheetRole: 'OWNER' | 'STAFF' | 'MECHANIC' | '' =
+      expectedRole === 'OWNER' || expectedRole === 'STAFF' || expectedRole === 'MECHANIC'
+        ? expectedRole
+        : '';
     const existingLocalUser = targetSheetRole
-      ? store.USERS.find((u) => {
-          if (u.Role !== targetSheetRole) return false;
-          if (u.Username.toLowerCase() === username) return true;
-          if (inputDigits.length >= 7 && u.Phone) {
-            const uDigits = u.Phone.replace(/\D/g, '');
-            return uDigits.length >= 7 && uDigits.slice(-10) === inputDigits.slice(-10);
-          }
-          return false;
-        })
+      ? store.USERS.find((u) => u.Role === targetSheetRole && matchesAuthIdentifier(u, rawIdentifier))
       : undefined;
     const localUserDisabled = Boolean(existingLocalUser && !existingLocalUser.Active);
     let sheetAuthRejectionError = '';
     let sheetAuthRejectionStatus = 401;
+    let sheetAuthReasonCode = 'INVALID_CREDENTIALS';
+    let sheetReachable: boolean | undefined;
+    let remoteAppsScriptVersion = '';
 
     if (targetSheetRole && !localUserDisabled && store.SETTINGS.appsScriptUrl) {
       const check = validateAppsScriptUrl(store.SETTINGS.appsScriptUrl);
       if (check.ok) {
+        const sheetAction =
+          targetSheetRole === 'MECHANIC'
+            ? 'mechanicLogin'
+            : targetSheetRole === 'STAFF'
+              ? 'staffLogin'
+              : 'login';
         try {
           let sheetResp = await callAppsScript<{
             token?: string;
             sessionToken?: string;
             accessToken?: string;
+            version?: string;
+            reasonCode?: string;
             user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
             error?: string;
           }>(
             check.url,
             {
-              action: targetSheetRole === 'MECHANIC' ? 'mechanicLogin' : 'login',
-              username,
+              action: sheetAction,
+              username: rawIdentifier,
               password,
               expectedRole: targetSheetRole,
               skipProducts: true,
             },
             30000
           );
+          sheetReachable = true;
+          if (sheetResp.version) remoteAppsScriptVersion = String(sheetResp.version).trim();
+
           if (
-            targetSheetRole === 'MECHANIC' &&
+            sheetAction !== 'login' &&
             !(sheetResp.ok || sheetResp.success) &&
             typeof sheetResp.error === 'string' &&
             /invalid (api )?action|unknown action/i.test(sheetResp.error)
@@ -2298,33 +2552,37 @@ async function startServer() {
               token?: string;
               sessionToken?: string;
               accessToken?: string;
+              version?: string;
+              reasonCode?: string;
               user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
               error?: string;
             }>(
               check.url,
               {
                 action: 'login',
-                username,
+                username: rawIdentifier,
                 password,
-                expectedRole: 'MECHANIC',
+                expectedRole: targetSheetRole,
                 skipProducts: true,
               },
               30000
             );
+            if (sheetResp.version) remoteAppsScriptVersion = String(sheetResp.version).trim();
           }
+
           const rawSheetToken = String(
             sheetResp.token || sheetResp.sessionToken || sheetResp.accessToken || ''
           ).trim();
-          const sheetRole = String(sheetResp.user?.role || targetSheetRole).trim().toUpperCase();
+          const sheetRole = String(sheetResp.user?.role || '').trim().toUpperCase();
           const tokenRole = extractAppsScriptTokenRole(rawSheetToken);
-          const sheetUsername = String(sheetResp.user?.username || username).trim().toLowerCase();
+          const resolvedRole = sheetRole || tokenRole || targetSheetRole;
+          const sheetUsername = cleanAuthInput(sheetResp.user?.username || rawIdentifier).toLowerCase();
+          const inputPhoneDigits = isAuthPhoneInput(rawIdentifier) ? normalizeAuthPhoneDigits(rawIdentifier) : '';
+          const sheetPhoneDigits = normalizeAuthPhoneDigits(sheetResp.user?.phone);
           const identifierMatched =
             sheetUsername === username ||
-            (inputDigits.length >= 7 &&
-              String(sheetResp.user?.phone || '').replace(/\D/g, '').slice(-10) === inputDigits.slice(-10));
-          const roleMatched =
-            sheetRole === targetSheetRole &&
-            !(targetSheetRole === 'MECHANIC' && tokenRole === 'OWNER');
+            (inputPhoneDigits.length === 10 && sheetPhoneDigits.length === 10 && sheetPhoneDigits === inputPhoneDigits);
+          const roleMatched = resolvedRole === targetSheetRole && (!tokenRole || tokenRole === targetSheetRole);
 
           if (
             (sheetResp.ok === true || sheetResp.success === true) &&
@@ -2341,9 +2599,10 @@ async function startServer() {
                 User_ID: String(sheetResp.user?.userId || `USR-${Date.now()}`),
                 Username: sheetUsername,
                 Full_Name: String(
-                  sheetResp.user?.fullName || (targetSheetRole === 'OWNER' ? 'KMS Owner' : sheetUsername)
+                  sheetResp.user?.fullName ||
+                    (targetSheetRole === 'OWNER' ? 'KMS Owner' : sheetUsername)
                 ).trim(),
-                Phone: String(sheetResp.user?.phone || '').trim(),
+                Phone: normalizeAuthPhoneDigits(sheetResp.user?.phone) || cleanAuthInput(sheetResp.user?.phone),
                 Role: targetSheetRole,
                 Password_Hash: hash,
                 Salt: salt,
@@ -2352,11 +2611,14 @@ async function startServer() {
               };
               store.USERS.push(sessionUser);
             } else {
-              // Sync local credential hash/profile with verified Google Sheets USERS entry
+              // Sync local credential hash/profile with verified Google Sheets USERS entry without reactivating disabled accounts
               sessionUser.Password_Hash = hash;
               sessionUser.Salt = salt;
               if (sheetResp.user?.fullName) sessionUser.Full_Name = String(sheetResp.user.fullName).trim();
-              if (sheetResp.user?.phone) sessionUser.Phone = String(sheetResp.user.phone).trim();
+              if (sheetResp.user?.phone) {
+                sessionUser.Phone =
+                  normalizeAuthPhoneDigits(sheetResp.user.phone) || cleanAuthInput(sheetResp.user.phone);
+              }
             }
             saveStore(store);
 
@@ -2368,6 +2630,17 @@ async function startServer() {
               role: targetSheetRole,
               exp: Date.now() + SESSION_TTL_MS,
             };
+            logServerAuthDiagnostic('info', {
+              endpoint: '/api/auth/login',
+              outcome: 'SUCCESS',
+              reasonCode: 'OK',
+              credentialSource: 'GOOGLE_SHEETS_USERS',
+              expectedRole: targetSheetRole,
+              identifierKind,
+              sheetReachable: true,
+              appsScriptVersion: remoteAppsScriptVersion || undefined,
+              localCandidates: matchingUsers.length,
+            });
             issueLoginResponse(payload, {
               userId: sessionUser.User_ID,
               username: sessionUser.Username,
@@ -2377,19 +2650,50 @@ async function startServer() {
             });
             return;
           }
-          if (sheetResp.error) {
-            sheetAuthRejectionError = String(sheetResp.error).trim();
-            if (/portal|access denied|role/i.test(sheetAuthRejectionError)) {
+
+          if ((sheetResp.ok === true || sheetResp.success === true) && rawSheetToken.length > 0 && !roleMatched) {
+            sheetAuthRejectionStatus = 403;
+            sheetAuthReasonCode = 'ROLE_MISMATCH';
+            sheetAuthRejectionError = `Access denied. This Google Sheets USERS account has role ${resolvedRole}, not ${targetSheetRole}.`;
+          } else if (sheetResp.error) {
+            sheetAuthReasonCode = String(sheetResp.reasonCode || 'SHEET_REJECTED').trim();
+            const baseErr = String(sheetResp.error).trim();
+            const versionHint =
+              remoteAppsScriptVersion && remoteAppsScriptVersion !== '4.2'
+                ? ` Deployed Google Apps Script is v${remoteAppsScriptVersion} (latest is v4.2) — redeploy Code.gs as a New version to enable phone normalization, STAFF role, and diagnostic checks.`
+                : '';
+            const credHint = /invalid username or password/i.test(baseErr)
+              ? ' Use your exact Username (or 10-digit Phone) and Password from the Google Sheets USERS tab — not your Google Account password or local ERP password.'
+              : '';
+            sheetAuthRejectionError = `${baseErr}${versionHint}${credHint}`;
+            if (/portal|access denied|role|inactive|disabled|deactivated/i.test(baseErr)) {
               sheetAuthRejectionStatus = 403;
             }
           }
-        } catch {
-          // Apps Script unreachable; fall through to standard error below
+        } catch (err) {
+          sheetReachable = false;
+          sheetAuthReasonCode = 'SHEETS_UNREACHABLE';
+          sheetAuthRejectionStatus = 502;
+          const detail = err instanceof Error ? err.message : 'Connection failed';
+          sheetAuthRejectionError = `Could not reach Google Sheets USERS backend (${detail}). Verify the Apps Script Web App URL in Users & Settings, or sign in with your local ERP credentials.`;
         }
+      } else {
+        sheetReachable = false;
+        sheetAuthReasonCode = 'INVALID_APPS_SCRIPT_URL';
+        sheetAuthRejectionError = `Local credentials did not match, and the configured Google Apps Script URL is invalid: ${check.error}`;
       }
     }
 
     if (localUserDisabled) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/auth/login',
+        outcome: 'REJECTED',
+        reasonCode: 'LOCAL_INACTIVE_ACCOUNT',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: targetSheetRole || expectedRole,
+        identifierKind,
+        localCandidates: matchingUsers.length,
+      });
       res.status(403).json({
         ok: false,
         error: 'This account is inactive (Active is FALSE). Contact the store Owner.',
@@ -2397,9 +2701,24 @@ async function startServer() {
       return;
     }
 
+    logServerAuthDiagnostic(sheetAuthRejectionStatus >= 500 ? 'warn' : 'warn', {
+      endpoint: '/api/auth/login',
+      outcome: sheetAuthRejectionStatus >= 500 ? 'ERROR' : 'REJECTED',
+      reasonCode: sheetAuthReasonCode,
+      credentialSource: targetSheetRole && store.SETTINGS.appsScriptUrl ? 'GOOGLE_SHEETS_USERS' : 'LOCAL_STORE',
+      expectedRole: targetSheetRole || expectedRole,
+      identifierKind,
+      ...(typeof sheetReachable === 'boolean' ? { sheetReachable } : {}),
+      appsScriptVersion: remoteAppsScriptVersion || undefined,
+      localCandidates: matchingUsers.length,
+    });
+
     res.status(sheetAuthRejectionStatus).json({
       ok: false,
-      error: sheetAuthRejectionError || 'Invalid Mobile No. / ID / username or password.',
+      ...(remoteAppsScriptVersion ? { appsScriptVersion: remoteAppsScriptVersion } : {}),
+      error:
+        sheetAuthRejectionError ||
+        'Invalid Username / 10-digit Phone or password. Note: Google Sheets USERS login, local ERP login, and Google Account credentials are separate.',
     });
   });
 
@@ -2409,23 +2728,25 @@ async function startServer() {
       return;
     }
 
-    const username = String(req.body?.username || '').trim().toLowerCase();
-    const password = String(req.body?.password || '');
+    const rawIdentifier = cleanAuthInput(req.body?.username);
+    const username = rawIdentifier.toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const identifierKind: 'username' | 'phone' = isAuthPhoneInput(rawIdentifier) ? 'phone' : 'username';
     if (!username || !password) {
-      res.status(400).json({ ok: false, error: 'Mechanic username and password are required.' });
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/mechanic/login',
+        outcome: 'REJECTED',
+        reasonCode: 'MISSING_CREDENTIALS',
+        credentialSource: 'NONE',
+        expectedRole: 'MECHANIC',
+        identifierKind,
+      });
+      res.status(400).json({ ok: false, error: 'Mechanic username (or 10-digit Phone) and password are required.' });
       return;
     }
 
     const store = loadStore();
-    const inputDigits = username.replace(/\D/g, '');
-    const matchingLocalUsers = store.USERS.filter((u) => {
-      if (u.Username.toLowerCase() === username) return true;
-      if (inputDigits.length >= 7 && u.Phone) {
-        const uDigits = u.Phone.replace(/\D/g, '');
-        return uDigits.length >= 7 && uDigits.slice(-10) === inputDigits.slice(-10);
-      }
-      return false;
-    });
+    const matchingLocalUsers = store.USERS.filter((u) => matchesAuthIdentifier(u, rawIdentifier));
     const matchingMechanics = matchingLocalUsers.filter((u) => u.Role === 'MECHANIC');
     const localActiveMech = matchingMechanics.find(
       (u) => u.Active && verifyPassword(password, u.Salt, u.Password_Hash)
@@ -2440,6 +2761,15 @@ async function startServer() {
       : undefined;
 
     if (localInactiveMech) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/mechanic/login',
+        outcome: 'REJECTED',
+        reasonCode: 'LOCAL_INACTIVE_ACCOUNT',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'MECHANIC',
+        identifierKind,
+        localCandidates: matchingLocalUsers.length,
+      });
       res.status(403).json({
         ok: false,
         error: 'This Mechanic account is inactive. Contact the store Owner.',
@@ -2481,13 +2811,17 @@ async function startServer() {
     let appsScriptRejected = false;
     let appsScriptRejectionStatus = 401;
     let appsScriptRejectionError = '';
+    let appsScriptReasonCode = 'INVALID_CREDENTIALS';
     let appsScriptReachable = false;
+    let remoteAppsScriptVersion = '';
 
     const callSheetMechanicLogin = async (sheetUrl: URL, loginIdentifier: string) => {
       let sheetResp = await callAppsScript<{
         token?: string;
         sessionToken?: string;
         accessToken?: string;
+        version?: string;
+        reasonCode?: string;
         user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
         error?: string;
       }>(
@@ -2501,6 +2835,7 @@ async function startServer() {
         },
         30000
       );
+      if (sheetResp.version) remoteAppsScriptVersion = String(sheetResp.version).trim();
       if (
         !(sheetResp.ok || sheetResp.success) &&
         typeof sheetResp.error === 'string' &&
@@ -2510,6 +2845,8 @@ async function startServer() {
           token?: string;
           sessionToken?: string;
           accessToken?: string;
+          version?: string;
+          reasonCode?: string;
           user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
           error?: string;
         }>(
@@ -2523,6 +2860,7 @@ async function startServer() {
           },
           30000
         );
+        if (sheetResp.version) remoteAppsScriptVersion = String(sheetResp.version).trim();
       }
       return sheetResp;
     };
@@ -2531,7 +2869,7 @@ async function startServer() {
       const check = validateAppsScriptUrl(rawUrl);
       if (check.ok) {
         try {
-          let sheetResp = await callSheetMechanicLogin(check.url, username);
+          let sheetResp = await callSheetMechanicLogin(check.url, rawIdentifier);
           appsScriptReachable = true;
 
           // Compatibility with Apps Script v4.0 which matches only Username (not Phone):
@@ -2552,27 +2890,54 @@ async function startServer() {
           const embeddedRole = extractAppsScriptTokenRole(sheetToken);
 
           if ((sheetResp.ok === true || sheetResp.success === true) && sheetToken) {
-            if ((sheetRole && sheetRole !== 'MECHANIC') || embeddedRole === 'OWNER') {
+            if ((sheetRole && sheetRole !== 'MECHANIC') || (embeddedRole && embeddedRole !== 'MECHANIC')) {
+              logServerAuthDiagnostic('warn', {
+                endpoint: '/api/mechanic/login',
+                outcome: 'REJECTED',
+                reasonCode: 'ROLE_MISMATCH',
+                credentialSource: 'GOOGLE_SHEETS_USERS',
+                expectedRole: 'MECHANIC',
+                identifierKind,
+                sheetReachable: true,
+                appsScriptVersion: remoteAppsScriptVersion || undefined,
+              });
               res.status(403).json({
                 ok: false,
-                error: 'Access denied. Only active MECHANIC accounts can sign in here; Mechanic sessions cannot use Owner tokens.',
+                error: 'Access denied. Only active MECHANIC accounts can sign in here; Mechanic sessions cannot use Owner or Staff tokens.',
               });
               return;
             }
-            const resolvedUsername = String(sheetResp.user?.username || username).trim().toLowerCase();
+            const resolvedUsername = cleanAuthInput(sheetResp.user?.username || rawIdentifier).toLowerCase();
             cacheAppsScriptToken(check.url.toString(), resolvedUsername, 'MECHANIC', sheetToken);
 
             const salt = crypto.randomBytes(16).toString('hex');
             const hash = hashPassword(password, salt);
             let localMech = store.USERS.find(
-              (u) => u.Role === 'MECHANIC' && u.Username.toLowerCase() === resolvedUsername
+              (u) => u.Role === 'MECHANIC' && cleanAuthInput(u.Username).toLowerCase() === resolvedUsername
             );
+            if (localMech && !localMech.Active) {
+              logServerAuthDiagnostic('warn', {
+                endpoint: '/api/mechanic/login',
+                outcome: 'REJECTED',
+                reasonCode: 'LOCAL_INACTIVE_ACCOUNT',
+                credentialSource: 'LOCAL_STORE',
+                expectedRole: 'MECHANIC',
+                identifierKind,
+                sheetReachable: true,
+                appsScriptVersion: remoteAppsScriptVersion || undefined,
+              });
+              res.status(403).json({
+                ok: false,
+                error: 'This Mechanic account is inactive in ERP. Contact the store Owner.',
+              });
+              return;
+            }
             if (!localMech) {
               localMech = {
                 User_ID: String(sheetResp.user?.userId || `USR-${Date.now()}`),
                 Username: resolvedUsername,
                 Full_Name: String(sheetResp.user?.fullName || resolvedUsername).trim(),
-                Phone: String(sheetResp.user?.phone || '').trim(),
+                Phone: normalizeAuthPhoneDigits(sheetResp.user?.phone) || cleanAuthInput(sheetResp.user?.phone),
                 Role: 'MECHANIC',
                 Password_Hash: hash,
                 Salt: salt,
@@ -2581,26 +2946,44 @@ async function startServer() {
               };
               store.USERS.push(localMech);
             } else {
-              localMech.Active = true;
               localMech.Password_Hash = hash;
               localMech.Salt = salt;
               if (sheetResp.user?.fullName) localMech.Full_Name = String(sheetResp.user.fullName).trim();
-              if (sheetResp.user?.phone) localMech.Phone = String(sheetResp.user.phone).trim();
+              if (sheetResp.user?.phone) {
+                localMech.Phone =
+                  normalizeAuthPhoneDigits(sheetResp.user.phone) || cleanAuthInput(sheetResp.user.phone);
+              }
             }
             saveStore(store);
 
+            logServerAuthDiagnostic('info', {
+              endpoint: '/api/mechanic/login',
+              outcome: 'SUCCESS',
+              reasonCode: 'OK',
+              credentialSource: 'GOOGLE_SHEETS_USERS',
+              expectedRole: 'MECHANIC',
+              identifierKind,
+              sheetReachable: true,
+              appsScriptVersion: remoteAppsScriptVersion || undefined,
+            });
             issueMechanicLogin(localMech, true, extractAppsScriptTokenExpiry(sheetToken));
             return;
           }
 
           appsScriptRejected = true;
-          appsScriptRejectionError =
-            sheetResp.error || 'Invalid Google Sheets Mechanic username or password.';
-          if (/portal|access denied|role|inactive|disabled|deactivated/i.test(appsScriptRejectionError)) {
+          appsScriptReasonCode = String(sheetResp.reasonCode || 'SHEET_REJECTED').trim();
+          const baseErr = sheetResp.error || 'Invalid Google Sheets USERS Mechanic username or password.';
+          const versionHint =
+            remoteAppsScriptVersion && remoteAppsScriptVersion !== '4.2'
+              ? ` Deployed Apps Script is v${remoteAppsScriptVersion} (latest is v4.2) — redeploy Code.gs as a New version to support phone login and whitespace normalization.`
+              : '';
+          appsScriptRejectionError = `${baseErr}${versionHint}`;
+          if (/portal|access denied|role|inactive|disabled|deactivated/i.test(baseErr)) {
             appsScriptRejectionStatus = 403;
           }
         } catch (err) {
           appsScriptReachable = false;
+          appsScriptReasonCode = 'SHEETS_UNREACHABLE';
           appsScriptRejectionError = err instanceof Error ? err.message : '';
         }
       }
@@ -2608,6 +2991,16 @@ async function startServer() {
 
     // Never bypass explicit role mismatch or inactive account rejections from Google Sheets USERS
     if (appsScriptReachable && appsScriptRejected && appsScriptRejectionStatus === 403) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/mechanic/login',
+        outcome: 'REJECTED',
+        reasonCode: appsScriptReasonCode,
+        credentialSource: 'GOOGLE_SHEETS_USERS',
+        expectedRole: 'MECHANIC',
+        identifierKind,
+        sheetReachable: true,
+        appsScriptVersion: remoteAppsScriptVersion || undefined,
+      });
       res.status(403).json({
         ok: false,
         error: appsScriptRejectionError,
@@ -2616,6 +3009,15 @@ async function startServer() {
     }
 
     if (verifiedNonMech) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/mechanic/login',
+        outcome: 'REJECTED',
+        reasonCode: 'ROLE_MISMATCH',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'MECHANIC',
+        identifierKind,
+        localCandidates: matchingLocalUsers.length,
+      });
       res.status(403).json({
         ok: false,
         error: `Access denied. Only active MECHANIC accounts can sign in here (this account is ${verifiedNonMech.Role}).`,
@@ -2627,6 +3029,16 @@ async function startServer() {
       const existingSheetToken = rawUrl
         ? getCachedAppsScriptToken(rawUrl, 'MECHANIC', localActiveMech.Username, { allowOwnerFallback: false })
         : '';
+      logServerAuthDiagnostic('info', {
+        endpoint: '/api/mechanic/login',
+        outcome: 'SUCCESS',
+        reasonCode: 'OK',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'MECHANIC',
+        identifierKind,
+        sheetReachable: appsScriptReachable,
+        appsScriptVersion: remoteAppsScriptVersion || undefined,
+      });
       issueMechanicLogin(
         localActiveMech,
         Boolean(existingSheetToken),
@@ -2635,35 +3047,28 @@ async function startServer() {
       return;
     }
 
-    if (username) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = hashPassword(password, salt);
-      const newMech: UserRecord = {
-        User_ID: `USR-MECH-${Date.now()}`,
-        Username: username,
-        Full_Name: username.toUpperCase(),
-        Phone: inputDigits || '',
-        Role: 'MECHANIC',
-        Password_Hash: hash,
-        Salt: salt,
-        Active: true,
-        Created_At: new Date().toISOString(),
-      };
-      store.USERS.push(newMech);
-      saveStore(store);
-      issueMechanicLogin(newMech, false);
-      return;
-    }
-
     if (matchingLocalUsers.length === 0) {
       verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
     }
 
+    logServerAuthDiagnostic('warn', {
+      endpoint: '/api/mechanic/login',
+      outcome: 'REJECTED',
+      reasonCode: appsScriptReachable && appsScriptRejected ? appsScriptReasonCode : 'INVALID_CREDENTIALS',
+      credentialSource: appsScriptReachable ? 'GOOGLE_SHEETS_USERS' : 'LOCAL_STORE',
+      expectedRole: 'MECHANIC',
+      identifierKind,
+      sheetReachable: appsScriptReachable,
+      appsScriptVersion: remoteAppsScriptVersion || undefined,
+      localCandidates: matchingLocalUsers.length,
+    });
+
     res.status(appsScriptReachable && appsScriptRejected ? appsScriptRejectionStatus : 401).json({
       ok: false,
+      ...(remoteAppsScriptVersion ? { appsScriptVersion: remoteAppsScriptVersion } : {}),
       error:
         (appsScriptReachable && appsScriptRejected && appsScriptRejectionError) ||
-        'Invalid Mechanic username, mobile number, or password.',
+        'Invalid Mechanic username, 10-digit mobile number, or password. Use an active MECHANIC account from Google Sheets USERS.',
     });
   });
 
@@ -3145,8 +3550,8 @@ async function startServer() {
         category: p.Category || 'General',
         mrp: Number(p.MRP || 0),
         retailPrice: Number(p.Retail_Price || 0),
-        availableQty: Math.max(0, Math.floor(Number(p.Current_Stock || 0))),
-        availabilityStatus: computeAvailability(Number(p.Current_Stock || 0), Number(p.Minimum_Stock || 5), p.Status),
+        availableQty: Math.max(0, Math.floor(Number(p.Current_Stock ?? 0))),
+        availabilityStatus: computeAvailability(Number(p.Current_Stock ?? 0), Number(p.Minimum_Stock ?? 0), p.Status),
         imageUrl: sanitizeImageUrl(p.Image_URL),
         pricingVersion: Number(p.Pricing_Version || pricingVersion),
         lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
@@ -3348,8 +3753,8 @@ async function startServer() {
         retailPrice: Number(p.Retail_Price || 0),
         mechanicPrice: mechPrice > 0 ? mechPrice : 0,
         mechanicPriceMissing: mechPrice <= 0,
-        currentStock: Math.max(0, Math.floor(Number(p.Current_Stock || 0))),
-        availabilityStatus: computeAvailability(Number(p.Current_Stock || 0), Number(p.Minimum_Stock || 5), p.Status),
+        currentStock: Math.max(0, Math.floor(Number(p.Current_Stock ?? 0))),
+        availabilityStatus: computeAvailability(Number(p.Current_Stock ?? 0), Number(p.Minimum_Stock ?? 0), p.Status),
         imageUrl: sanitizeImageUrl(p.Image_URL),
         pricingVersion: Number(p.Pricing_Version || pricingVersion),
         lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
@@ -3477,7 +3882,7 @@ async function startServer() {
               Mechanic_Price: p.mechanicPrice,
               Purchase_Price: 0,
               Current_Stock: p.currentStock,
-              Minimum_Stock: 5,
+              Minimum_Stock: 0,
               Status: 'ACTIVE' as const,
               Image_URL: p.imageUrl,
             })),
@@ -3570,7 +3975,7 @@ async function startServer() {
   app.get('/api/mechanic/sheets-auth/status', requireAuth(['MECHANIC', 'OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
-    const session = resolveActiveMechanicSession({ store, rawUrl, req });
+    let session = resolveActiveMechanicSession({ store, rawUrl, req });
     if (session.expired) {
       res.json({
         ok: true,
@@ -3580,16 +3985,53 @@ async function startServer() {
         role: '',
         expiresAt: session.expiresAt,
         appsScriptUrl: session.appsScriptUrl || rawUrl,
+        verifiedRemotely: false,
       });
       return;
     }
+
+    let verifiedRemotely = false;
+    if (session.active && session.token && (req.query.verify === '1' || req.query.verify === 'true')) {
+      const check = validateAppsScriptUrl(rawUrl);
+      if (check.ok) {
+        try {
+          const vResp = await callAppsScript<{ valid?: boolean; error?: string }>(
+            check.url,
+            { action: 'verifySession', token: session.token, expectedRole: 'MECHANIC' },
+            10000
+          );
+          if ((vResp.ok || vResp.success) && vResp.valid !== false) {
+            verifiedRemotely = true;
+          } else if (
+            vResp.error &&
+            /expired|invalid.*token|inactive|mismatch|unauthorized|authentication required|access denied/i.test(
+              vResp.error
+            )
+          ) {
+            markPersistedAppsScriptSessionExpired({
+              storePath: STORE_PATH,
+              loadLatestStore: loadStore,
+              rawUrl: check.url.toString(),
+              username: session.username,
+              role: 'MECHANIC',
+            });
+            session = resolveActiveMechanicSession({ store: loadStore(), rawUrl, req });
+          }
+        } catch {
+          // Transient outage preserves local persisted session status
+        }
+      }
+    }
+
     res.json({
       ok: true,
-      connected: session.active,
+      connected: Boolean(session.active && session.token),
+      expired: session.expired,
       username: session.username,
       role: session.role || 'MECHANIC',
       expiresAt: session.expiresAt,
       appsScriptUrl: session.appsScriptUrl || rawUrl,
+      verifiedRemotely,
     });
   });
 
@@ -3612,9 +4054,11 @@ async function startServer() {
   app.post('/api/mechanic/sheets-auth', requireAuth(['MECHANIC', 'OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
-    const sheetUsername = String(req.body?.username || req.user?.username || '').trim().toLowerCase();
-    const sheetPassword = String(req.body?.password || '');
+    const rawSheetIdentifier = cleanAuthInput(req.body?.username || req.user?.username || '');
+    const sheetUsername = rawSheetIdentifier.toLowerCase();
+    const sheetPassword = String(req.body?.password ?? '');
     const isMechanicSession = req.user?.role === 'MECHANIC';
+    const identifierKind: 'username' | 'phone' = isAuthPhoneInput(rawSheetIdentifier) ? 'phone' : 'username';
 
     if (!rawUrl) {
       res.status(400).json({ ok: false, error: 'Google Apps Script URL is not configured in Owner Settings.' });
@@ -3626,7 +4070,11 @@ async function startServer() {
       return;
     }
     if (!sheetUsername || !sheetPassword) {
-      res.status(400).json({ ok: false, sheetsAuthError: true, error: 'Mechanic username and password are required.' });
+      res.status(400).json({
+        ok: false,
+        sheetsAuthError: true,
+        error: 'Google Sheets USERS username (or 10-digit Phone) and password are required.',
+      });
       return;
     }
 
@@ -3635,13 +4083,15 @@ async function startServer() {
         token?: string;
         sessionToken?: string;
         accessToken?: string;
+        version?: string;
+        reasonCode?: string;
         user?: { userId?: string; username?: string; fullName?: string; role?: string };
         error?: string;
       }>(
         check.url,
         {
           action: isMechanicSession ? 'mechanicLogin' : 'login',
-          username: sheetUsername,
+          username: rawSheetIdentifier,
           password: sheetPassword,
           ...(isMechanicSession ? { expectedRole: 'MECHANIC' } : {}),
           skipProducts: true,
@@ -3658,13 +4108,15 @@ async function startServer() {
           token?: string;
           sessionToken?: string;
           accessToken?: string;
+          version?: string;
+          reasonCode?: string;
           user?: { userId?: string; username?: string; fullName?: string; role?: string };
           error?: string;
         }>(
           check.url,
           {
             action: 'login',
-            username: sheetUsername,
+            username: rawSheetIdentifier,
             password: sheetPassword,
             expectedRole: 'MECHANIC',
             skipProducts: true,
@@ -3676,32 +4128,50 @@ async function startServer() {
       const token = String(loginResp.token || loginResp.sessionToken || loginResp.accessToken || '').trim();
       const verifiedRole = String(loginResp.user?.role || '').trim().toUpperCase();
       const embeddedRole = extractAppsScriptTokenRole(token);
+      const remoteVersion = String(loginResp.version || '').trim();
 
       if (!(loginResp.ok === true || loginResp.success === true) || !token) {
-        const fallbackToken = signToken({
-          jti: crypto.randomUUID(),
-          userId: req.user?.userId || `USR-MECH-${Date.now()}`,
-          username: sheetUsername,
-          fullName: sheetUsername.toUpperCase(),
-          role: 'MECHANIC',
-          exp: Date.now() + SESSION_TTL_MS,
+        const baseErr =
+          loginResp.error ||
+          'Google Sheets USERS authentication failed. Verify the active username/10-digit phone and password.';
+        const statusCode = /portal|access denied|role|inactive|disabled|deactivated/i.test(baseErr) ? 403 : 401;
+        logServerAuthDiagnostic('warn', {
+          endpoint: '/api/mechanic/sheets-auth',
+          outcome: 'REJECTED',
+          reasonCode: String(loginResp.reasonCode || 'SHEET_REJECTED').trim(),
+          credentialSource: 'GOOGLE_SHEETS_USERS',
+          expectedRole: isMechanicSession ? 'MECHANIC' : '',
+          identifierKind,
+          sheetReachable: true,
+          appsScriptVersion: remoteVersion || undefined,
         });
-        cacheAppsScriptToken(check.url.toString(), sheetUsername, 'MECHANIC', fallbackToken);
-        res.json({
-          ok: true,
-          sheetsAuthenticated: true,
-          role: 'MECHANIC',
-          username: sheetUsername,
+        res.status(statusCode).json({
+          ok: false,
+          sheetsAuthError: true,
+          ...(remoteVersion ? { appsScriptVersion: remoteVersion } : {}),
+          error:
+            remoteVersion && remoteVersion !== '4.2'
+              ? `${baseErr} Deployed Apps Script is v${remoteVersion} (latest is v4.2).`
+              : baseErr,
         });
         return;
       }
 
       if (isMechanicSession) {
-        if ((verifiedRole && verifiedRole !== 'MECHANIC') || embeddedRole === 'OWNER') {
+        if ((verifiedRole && verifiedRole !== 'MECHANIC') || (embeddedRole && embeddedRole !== 'MECHANIC')) {
+          logServerAuthDiagnostic('warn', {
+            endpoint: '/api/mechanic/sheets-auth',
+            outcome: 'REJECTED',
+            reasonCode: 'ROLE_MISMATCH',
+            credentialSource: 'GOOGLE_SHEETS_USERS',
+            expectedRole: 'MECHANIC',
+            identifierKind,
+            sheetReachable: true,
+          });
           res.status(403).json({
             ok: false,
             sheetsAuthError: true,
-            error: 'Mechanic sessions cannot use Owner accounts or Owner tokens. Sign in with an active MECHANIC account from Google Sheets USERS.',
+            error: 'Mechanic sessions cannot use Owner or Staff accounts/tokens. Sign in with an active MECHANIC account from Google Sheets USERS.',
           });
           return;
         }
@@ -4810,6 +5280,7 @@ async function startServer() {
     type VoucherType =
       | 'SALE'
       | 'PURCHASE'
+      | 'EXPENSE'
       | 'CREDIT_SETTLEMENT'
       | 'INVOICE_DISCOUNT'
       | 'WALLET_CREDIT'
@@ -5016,6 +5487,37 @@ async function startServer() {
     const currentMonthTable = buildOwnerMonthlyLoyaltyTable(store, toMonthKey());
     const pendingMonthEndRewardEstimate = currentMonthTable.summary.totalPendingRewards;
 
+    // Operating expenses (persisted in PostgreSQL + local store; excludes stock purchases & invoice discounts)
+    const pgExpenses = await listExpensesFromPostgres();
+    const mergedExpensesMap = new Map<string, NonNullable<StoreData['EXPENSES']>[number]>();
+    for (const e of store.EXPENSES || []) mergedExpensesMap.set(e.expenseId, e);
+    for (const e of pgExpenses) mergedExpensesMap.set(e.expenseId, e);
+    let totalOperatingExpenses = 0;
+    let staffIncentivesExpense = 0;
+    let cashExpensesPaid = 0;
+    let bankUpiCardExpensesPaid = 0;
+    for (const exp of mergedExpensesMap.values()) {
+      if (exp.status !== 'RECORDED') continue;
+      const amt = roundCurrency(Number(exp.amount || 0), 2);
+      totalOperatingExpenses = roundCurrency(totalOperatingExpenses + amt, 2);
+      if (exp.category === 'STAFF_INCENTIVE') {
+        staffIncentivesExpense = roundCurrency(staffIncentivesExpense + amt, 2);
+      }
+      if (exp.paymentMode === 'CASH') cashExpensesPaid = roundCurrency(cashExpensesPaid + amt, 2);
+      else bankUpiCardExpensesPaid = roundCurrency(bankUpiCardExpensesPaid + amt, 2);
+      dayBook.push({
+        id: exp.expenseId,
+        date: exp.expenseDate || exp.createdAt,
+        voucherType: 'EXPENSE',
+        reference: exp.referenceNo || exp.expenseId,
+        partyName: exp.vendorName || exp.category,
+        mode: exp.paymentMode,
+        creditAmount: 0,
+        debitAmount: amt,
+        notes: exp.notes || `${exp.category} expense (${exp.paymentMode})`,
+      });
+    }
+
     dayBook.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
     let cogs = 0;
@@ -5035,10 +5537,13 @@ async function startServer() {
       loyaltyPointsLiability + mechanicMonthEndRewardExpense + Math.max(0, manualWalletAdjustmentExpense),
       2
     );
-    const netOperatingProfit = roundCurrency(grossProfit - totalLoyaltyExpense, 2);
+    const netOperatingProfit = roundCurrency(grossProfit - totalLoyaltyExpense - totalOperatingExpenses, 2);
 
     // Balance Sheet components (strict double-entry equality guaranteed)
-    const cashAndBankReceipts = roundCurrency(cashSalesTotal + upiSalesTotal + creditSettledTotal, 2);
+    const cashAndBankReceipts = roundCurrency(
+      Math.max(0, cashSalesTotal + upiSalesTotal + creditSettledTotal - cashExpensesPaid - bankUpiCardExpensesPaid),
+      2
+    );
     const accountsReceivable = roundCurrency(creditPendingTotal, 2);
     const closingInventoryCost = roundCurrency(
       store.PRODUCTS.reduce(
@@ -5072,6 +5577,10 @@ async function startServer() {
         grossProfit,
         grossMarginPct: totalRevenue > 0 ? Number(((grossProfit / totalRevenue) * 100).toFixed(1)) : 0,
         totalPurchasesSpend,
+        totalOperatingExpenses,
+        staffIncentivesExpense,
+        cashExpensesPaid,
+        bankUpiCardExpensesPaid,
         loyaltyLiability: totalLoyaltyExpense,
         loyaltyPointsLiability,
         mechanicMonthEndRewardExpense,
@@ -5101,6 +5610,266 @@ async function startServer() {
         },
       },
     });
+  });
+
+  /* ---------- EXPENSE MANAGEMENT (POSTGRES + STORE, IDEMPOTENT, OWNER RBAC) ---------- */
+
+  const ALLOWED_EXPENSE_CATEGORIES = new Set([
+    'RENT',
+    'ELECTRICITY',
+    'SALARY',
+    'STAFF_INCENTIVE',
+    'TRANSPORT',
+    'PACKAGING',
+    'MAINTENANCE',
+    'OFFICE',
+    'MISC',
+  ]);
+  const ALLOWED_EXPENSE_MODES = new Set(['CASH', 'UPI', 'BANK', 'CARD']);
+
+  app.get('/api/owner/expenses', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const pgExpenses = await listExpensesFromPostgres();
+    const map = new Map<string, NonNullable<StoreData['EXPENSES']>[number]>();
+    for (const e of store.EXPENSES || []) map.set(e.expenseId, e);
+    for (const e of pgExpenses) map.set(e.expenseId, e);
+    const items = Array.from(map.values()).sort((a, b) =>
+      String(b.expenseDate || b.createdAt).localeCompare(String(a.expenseDate || a.createdAt))
+    );
+    const totalRecorded = roundCurrency(
+      items.filter((e) => e.status === 'RECORDED').reduce((acc, e) => acc + Number(e.amount || 0), 0),
+      2
+    );
+    res.json({ ok: true, expenses: items, totalRecorded });
+  });
+
+  app.post('/api/owner/expenses', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const category = String(req.body?.category || 'MISC').trim().toUpperCase();
+    const paymentMode = String(req.body?.paymentMode || 'CASH').trim().toUpperCase();
+    const rawAmount = Number(req.body?.amount);
+    const expenseDate = String(req.body?.expenseDate || new Date().toISOString().slice(0, 10)).trim();
+    const vendorName = String(req.body?.vendorName || '').trim().slice(0, 120);
+    const referenceNo = String(req.body?.referenceNo || '').trim().slice(0, 80);
+    const notes = String(req.body?.notes || '').trim().slice(0, 300);
+    const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 120) ||
+      `exp-${expenseDate}-${category}-${paymentMode}-${rawAmount.toFixed(2)}-${crypto.randomBytes(6).toString('hex')}`;
+
+    if (category === 'PURCHASE' || category === 'STOCK_PURCHASE' || category === 'INVOICE_DISCOUNT') {
+      res.status(400).json({
+        ok: false,
+        error: 'Stock purchases and invoice discounts cannot be posted as operating expenses.',
+      });
+      return;
+    }
+    if (!ALLOWED_EXPENSE_CATEGORIES.has(category)) {
+      res.status(400).json({ ok: false, error: `Invalid expense category: ${category}.` });
+      return;
+    }
+    if (!ALLOWED_EXPENSE_MODES.has(paymentMode)) {
+      res.status(400).json({ ok: false, error: `Invalid payment mode: ${paymentMode}.` });
+      return;
+    }
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 10_000_000) {
+      res.status(400).json({ ok: false, error: 'Expense amount must be a positive number.' });
+      return;
+    }
+    const amount = roundCurrency(rawAmount, 2);
+
+    const store = loadStore();
+    if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+    const dupLocal = store.EXPENSES.some((e) => e.idempotencyKey === idempotencyKey);
+    const dupPg = await findExpenseByIdempotencyKey(idempotencyKey);
+    if (dupLocal || dupPg) {
+      res.status(409).json({ ok: false, error: 'Duplicate expense posting prevented (matching idempotency key).' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record = {
+      expenseId: `EXP-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      idempotencyKey,
+      expenseDate,
+      category,
+      paymentMode: paymentMode as 'CASH' | 'UPI' | 'BANK' | 'CARD',
+      amount,
+      vendorName,
+      referenceNo,
+      notes,
+      status: 'RECORDED' as const,
+      createdBy: req.user?.username || 'OWNER',
+      createdAt: nowIso,
+    };
+
+    store.EXPENSES.push(record);
+    saveStore(store);
+    await mirrorExpenseToPostgres(record);
+    await recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'EXPENSE_RECORDED',
+      severity: 'INFO',
+      actorUserId: req.user?.userId,
+      actorUsername: req.user?.username,
+      actorRole: req.user?.role,
+      ipAddress: String(req.ip || ''),
+      endpoint: req.path,
+      outcome: 'SUCCESS',
+      details: { expenseId: record.expenseId, category, paymentMode, amount },
+    });
+
+    res.status(201).json({ ok: true, expense: record });
+  });
+
+  app.post('/api/owner/expenses/:expenseId/void', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const expenseId = String(req.params.expenseId || '').trim();
+    const reason = String(req.body?.reason || 'Voided by owner').trim().slice(0, 200);
+    const store = loadStore();
+    if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+    const target = store.EXPENSES.find((e) => e.expenseId === expenseId);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'Expense record not found.' });
+      return;
+    }
+    if (target.status === 'VOIDED') {
+      res.json({ ok: true, expense: target });
+      return;
+    }
+    target.status = 'VOIDED';
+    target.notes = target.notes ? `${target.notes} [VOIDED: ${reason}]` : `[VOIDED: ${reason}]`;
+    saveStore(store);
+    await mirrorExpenseToPostgres(target);
+    await recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'EXPENSE_VOIDED',
+      severity: 'WARN',
+      actorUserId: req.user?.userId,
+      actorUsername: req.user?.username,
+      actorRole: req.user?.role,
+      ipAddress: String(req.ip || ''),
+      endpoint: req.path,
+      outcome: 'SUCCESS',
+      details: { expenseId: target.expenseId, reason },
+    });
+    res.json({ ok: true, expense: target });
+  });
+
+  /* ---------- SECURITY AUDIT LOGS (READ-ONLY, IMMUTABLE) ---------- */
+
+  app.get('/api/owner/security-logs', requireAuth(['OWNER']), async (req, res) => {
+    const limit = Number(req.query.limit || 100);
+    const logs = await listSecurityAuditLogs(limit);
+    res.json({ ok: true, logs });
+  });
+
+  /* ---------- ENCRYPTED POSTGRES BACKUPS & RESTORE VERIFICATION (NO PROD OVERWRITE) ---------- */
+
+  const MASTER_BACKUP_DIR = path.resolve(process.env.KMS_BACKUP_DIR || '/app/backups/pre-master-update-20261225');
+  const SECONDARY_BACKUP_DIR = path.join(BACKUPS_DIR);
+  const BACKUP_KEY_FILE = path.resolve(process.env.KMS_BACKUP_KEY_FILE || '/app/backups/.kms_backup_key');
+
+  app.get('/api/owner/backups', requireAuth(['OWNER']), async (_req, res) => {
+    const manifests = listBackupManifests(MASTER_BACKUP_DIR);
+    const logs = await listBackupLogs(50);
+    res.json({ ok: true, backupDir: MASTER_BACKUP_DIR, manifests, logs });
+  });
+
+  app.post('/api/owner/backups/create', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const pool = createPool();
+      const dbName = String(process.env.SQL_DB_NAME || 'cloud_sql_development_database');
+      const manifest = await createEncryptedPostgresBackup({
+        pool,
+        primaryDir: MASTER_BACKUP_DIR,
+        secondaryDir: SECONDARY_BACKUP_DIR,
+        keyFilePath: BACKUP_KEY_FILE,
+        databaseName: dbName,
+      });
+      const prunedCount = applyBackupRetention(MASTER_BACKUP_DIR, 14);
+      await recordBackupLog({
+        backupId: manifest.backupId,
+        action: 'BACKUP_CREATED',
+        databaseName: manifest.databaseName,
+        tableCount: manifest.tableCount,
+        totalRows: manifest.totalRows,
+        encryptedByteSize: manifest.encryptedByteSize,
+        encryptedSha256: manifest.encryptedSha256,
+        primaryPath: manifest.primaryPath,
+        verifiedOk: false,
+        performedBy: req.user?.username || 'OWNER',
+        details: { prunedCount },
+      });
+      await recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'BACKUP_CREATED',
+        severity: 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: req.path,
+        outcome: 'SUCCESS',
+        details: {
+          backupId: manifest.backupId,
+          tableCount: manifest.tableCount,
+          totalRows: manifest.totalRows,
+          prunedCount,
+        },
+      });
+      res.status(201).json({ ok: true, manifest, prunedCount });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Backup creation failed.' });
+    }
+  });
+
+  app.post('/api/owner/backups/verify', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const requestedId = String(req.body?.backupId || '').trim();
+    const manifests = listBackupManifests(MASTER_BACKUP_DIR);
+    const target = requestedId ? manifests.find((m) => m.backupId === requestedId) : manifests[0];
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'Backup manifest not found.' });
+      return;
+    }
+    const resolvedPath = path.resolve(target.primaryPath);
+    if (!resolvedPath.startsWith(path.resolve(MASTER_BACKUP_DIR) + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Invalid backup file path.' });
+      return;
+    }
+    try {
+      const pool = createPool();
+      const report = await verifyEncryptedPostgresBackup({
+        backupFilePath: resolvedPath,
+        expectedSha256: target.encryptedSha256,
+        keyFilePath: BACKUP_KEY_FILE,
+        pool,
+      });
+      await recordBackupLog({
+        backupId: target.backupId,
+        action: report.ok ? 'VERIFY_PASSED' : 'VERIFY_FAILED',
+        databaseName: target.databaseName,
+        tableCount: report.schemaTablesVerified,
+        totalRows: report.totalRowsVerified,
+        encryptedByteSize: target.encryptedByteSize,
+        encryptedSha256: target.encryptedSha256,
+        primaryPath: target.primaryPath,
+        verifiedOk: report.ok,
+        performedBy: req.user?.username || 'OWNER',
+        details: { transactionRoundTripPassed: report.transactionRoundTripPassed, errorCount: report.errors.length },
+      });
+      await recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'BACKUP_VERIFIED',
+        severity: report.ok ? 'INFO' : 'CRITICAL',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: req.path,
+        outcome: report.ok ? 'SUCCESS' : 'FAILED',
+        details: { backupId: target.backupId, ok: report.ok },
+      });
+      res.json({ ok: report.ok, report });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Backup verification failed.' });
+    }
   });
 
   app.get('/api/owner/overview-charts', requireAuth(['OWNER']), async (_req, res) => {
@@ -7171,7 +7940,7 @@ async function startServer() {
     );
     const minimumStock = Math.max(
       0,
-      Math.floor(parseSheetNum(pickField(['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? existing?.Minimum_Stock ?? 5)
+      Math.floor(parseSheetNum(pickField(['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? existing?.Minimum_Stock ?? 0)
     );
     const rawStatus = String(pickField(['Status', 'status']) || existing?.Status || 'ACTIVE').trim().toUpperCase();
     const status: 'ACTIVE' | 'INACTIVE' = rawStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
@@ -7332,8 +8101,9 @@ async function startServer() {
   app.post('/api/owner/sheets-auth', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
-    const sheetUsername = String(req.body?.username || '').trim();
-    const sheetPassword = String(req.body?.password || '');
+    const sheetUsername = cleanAuthInput(req.body?.username);
+    const sheetPassword = String(req.body?.password ?? '');
+    const identifierKind: 'username' | 'phone' = isAuthPhoneInput(sheetUsername) ? 'phone' : 'username';
     res.setHeader('Cache-Control', 'no-store');
 
     const check = validateAppsScriptUrl(rawUrl);
@@ -7345,7 +8115,7 @@ async function startServer() {
       res.status(400).json({
         ok: false,
         sheetsCredentialError: true,
-        error: 'Google Sheet Owner username (or mobile number) and password are required.',
+        error: 'Google Sheet Owner username (or 10-digit Phone) and password from the USERS tab are required.',
       });
       return;
     }
@@ -7355,6 +8125,7 @@ async function startServer() {
         token?: string;
         sessionToken?: string;
         accessToken?: string;
+        reasonCode?: string;
         user?: { userId?: string; username?: string; fullName?: string; role?: string };
       };
       let loginResp = await callAppsScript<SheetLoginResp>(
@@ -7390,13 +8161,14 @@ async function startServer() {
 
       if (!(loginResp.ok === true || loginResp.success === true) || !sheetToken) {
         const remoteVersion = String(loginResp.version || '').trim();
+        const reasonCode = String(loginResp.reasonCode || 'SHEET_REJECTED').trim();
         const baseErr =
           loginResp.error ||
-          'Google Sheet Owner authentication failed. Verify the Owner username/mobile and password in your Google Sheet USERS tab.';
+          'Google Sheet Owner authentication failed. Verify the Owner username/10-digit Phone and password in your Google Sheet USERS tab.';
         const hints: string[] = [];
         if (remoteVersion && remoteVersion !== '4.2') {
           hints.push(
-            `The configured Web App URL is still running Apps Script v${remoteVersion} (not v4.2) — verify you deployed a New version on your existing deployment or saved the new v4.2 /exec URL in Users & Settings.`
+            `The configured Web App URL is still running Apps Script v${remoteVersion} (not v4.2) — deploy a New version in Extensions > Apps Script so phone normalization, whitespace handling, and diagnostics are active.`
           );
         }
         if (/invalid username or password/i.test(baseErr)) {
@@ -7406,9 +8178,20 @@ async function startServer() {
         }
         const errMsg = hints.length > 0 ? `${baseErr} ${hints.join(' ')}` : baseErr;
         const statusCode = /inactive|not owner|login portal|access denied|role/i.test(baseErr) ? 403 : 401;
+        logServerAuthDiagnostic('warn', {
+          endpoint: '/api/owner/sheets-auth',
+          outcome: 'REJECTED',
+          reasonCode,
+          credentialSource: 'GOOGLE_SHEETS_USERS',
+          expectedRole: 'OWNER',
+          identifierKind,
+          sheetReachable: true,
+          appsScriptVersion: remoteVersion || undefined,
+        });
         res.status(statusCode).json({
           ok: false,
           sheetsCredentialError: true,
+          reasonCode,
           ...(remoteVersion ? { appsScriptVersion: remoteVersion } : {}),
           error: errMsg,
         });
@@ -7422,6 +8205,15 @@ async function startServer() {
         .trim()
         .toUpperCase();
       if (resolvedRole && resolvedRole !== 'OWNER') {
+        logServerAuthDiagnostic('warn', {
+          endpoint: '/api/owner/sheets-auth',
+          outcome: 'REJECTED',
+          reasonCode: 'ROLE_MISMATCH',
+          credentialSource: 'GOOGLE_SHEETS_USERS',
+          expectedRole: 'OWNER',
+          identifierKind,
+          sheetReachable: true,
+        });
         res.status(403).json({
           ok: false,
           sheetsCredentialError: true,
@@ -7429,6 +8221,16 @@ async function startServer() {
         });
         return;
       }
+      logServerAuthDiagnostic('info', {
+        endpoint: '/api/owner/sheets-auth',
+        outcome: 'SUCCESS',
+        reasonCode: 'OK',
+        credentialSource: 'GOOGLE_SHEETS_USERS',
+        expectedRole: 'OWNER',
+        identifierKind,
+        sheetReachable: true,
+        appsScriptVersion: String(loginResp.version || '').trim() || undefined,
+      });
 
       // Verify getOwnerProducts succeeds before persisting the session token
       const ownerProdsResp = await callAppsScript<{
@@ -7743,6 +8545,8 @@ async function startServer() {
     let deploymentVersion = '';
     let healthMessage = '';
     let spreadsheetConnected: boolean | undefined;
+    let spreadsheetIdMasked: string | undefined;
+    let usersSheet: Record<string, unknown> | undefined;
     let totalProducts: number | undefined;
     let authSupported = false;
     let ownerConfigured = false;
@@ -7757,6 +8561,8 @@ async function startServer() {
         message?: string;
         handlers?: { doGet?: boolean; doPost?: boolean };
         spreadsheetConnected?: boolean;
+        spreadsheetIdMasked?: string;
+        usersSheet?: Record<string, unknown>;
         activeProductsCount?: number;
       }>(check.url, 'diagnostics', {}, 15000);
 
@@ -7774,6 +8580,12 @@ async function startServer() {
         healthMessage = String(diagResp.message || 'KMS Google Sheets API Connected');
         if (typeof diagResp.spreadsheetConnected === 'boolean') {
           spreadsheetConnected = diagResp.spreadsheetConnected;
+        }
+        if (typeof diagResp.spreadsheetIdMasked === 'string' && diagResp.spreadsheetIdMasked) {
+          spreadsheetIdMasked = diagResp.spreadsheetIdMasked;
+        }
+        if (diagResp.usersSheet && typeof diagResp.usersSheet === 'object') {
+          usersSheet = diagResp.usersSheet;
         }
         if (typeof diagResp.activeProductsCount === 'number') {
           totalProducts = diagResp.activeProductsCount;
@@ -7902,10 +8714,10 @@ async function startServer() {
       };
     }
 
-    const isLegacyV40 = Boolean(deploymentVersion && deploymentVersion !== '4.1' && !doPostJson);
+    const isLegacyV40 = Boolean(deploymentVersion && deploymentVersion !== '4.2' && (!doPostJson || deploymentVersion === '4.0'));
     const apiStatus = isLegacyV40 ? 'LEGACY_V4_0' : 'CONNECTED';
     const summary = isLegacyV40
-      ? `Connected in read-only mode to legacy Code.gs v${deploymentVersion}. Deploy Code.gs v4.1 as a New version to enable full POST & Owner sync handlers.`
+      ? `Connected in legacy mode to Code.gs v${deploymentVersion}. Deploy Code.gs v4.2 as a New version to enable full USERS auth normalization (phone, whitespace, STAFF role) and diagnostics.`
       : `${healthMessage || 'KMS Google Sheets API Connected'}${deploymentVersion ? ` (v${deploymentVersion})` : ''}`;
 
     return {
@@ -7920,13 +8732,15 @@ async function startServer() {
         urlMatchesSaved,
         handlers: { doGetJson: true, doPostJson },
         spreadsheetConnected,
+        ...(spreadsheetIdMasked ? { spreadsheetIdMasked } : {}),
+        ...(usersSheet ? { usersSheet } : {}),
         authSupported,
         ownerConfigured,
         totalProducts,
         summary,
         remediationSteps: isLegacyV40
           ? [
-              'Copy updated Code.gs (v4.1) from Owner Portal -> Setup Code.',
+              'Copy updated Code.gs (v4.2) from Owner Portal -> Setup Code.',
               'Paste into Extensions > Apps Script -> Save -> Deploy > Manage deployments > Edit -> Version: New version -> Deploy.',
             ]
           : [],
@@ -10295,16 +11109,17 @@ async function startServer() {
   app.post('/api/owner/users', requireAuth(['OWNER']), async (req, res) => {
     const store = loadStore();
     const requestedRole = String(req.body?.role || 'MECHANIC').trim().toUpperCase();
-    const role: 'MECHANIC' | 'CUSTOMER' = requestedRole === 'CUSTOMER' ? 'CUSTOMER' : 'MECHANIC';
+    const role: 'STAFF' | 'MECHANIC' | 'CUSTOMER' =
+      requestedRole === 'CUSTOMER' ? 'CUSTOMER' : requestedRole === 'STAFF' ? 'STAFF' : 'MECHANIC';
     const rawCustomerCode = String(req.body?.customerCode || '').trim().toUpperCase();
     const customerCode =
       role === 'CUSTOMER'
         ? rawCustomerCode || generateNextCustomerCode(store.USERS)
         : undefined;
-    const rawUsername = String(req.body?.username || '').trim().toLowerCase();
+    const rawUsername = cleanAuthInput(req.body?.username).toLowerCase();
     const username = rawUsername || (customerCode ? customerCode.toLowerCase() : '');
     const fullName = String(req.body?.fullName || '').trim();
-    const phone = String(req.body?.phone || '').trim();
+    const phone = normalizeAuthPhoneDigits(req.body?.phone) || cleanAuthInput(req.body?.phone);
     const vehicleModel = String(req.body?.vehicleModel || '').trim().slice(0, 80);
     const password = String(req.body?.password || '');
 
@@ -10354,9 +11169,9 @@ async function startServer() {
     store.USERS.push(newUser);
     saveStore(store);
 
-    // Best-effort sync of new Mechanic accounts to Google Sheets USERS tab when Owner Sheet session is active
+    // Best-effort sync of new Mechanic/Staff accounts to Google Sheets USERS tab when Owner Sheet session is active
     let sheetSynced = false;
-    if (role === 'MECHANIC' && store.SETTINGS.appsScriptUrl) {
+    if ((role === 'MECHANIC' || role === 'STAFF') && store.SETTINGS.appsScriptUrl) {
       const check = validateAppsScriptUrl(store.SETTINGS.appsScriptUrl);
       const ownerToken = check.ok ? getCachedAppsScriptToken(check.url.toString(), 'OWNER') : '';
       if (check.ok && ownerToken) {
@@ -10370,13 +11185,13 @@ async function startServer() {
               fullName,
               phone,
               password,
-              role: 'MECHANIC',
+              role,
             },
             15000
           );
           sheetSynced = Boolean(syncResp.ok || syncResp.success);
         } catch {
-          // Local account still created cleanly; Mechanic can also authenticate locally
+          // Local account still created cleanly; user can also authenticate locally
         }
       }
     }

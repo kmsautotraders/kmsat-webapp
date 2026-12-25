@@ -124,6 +124,17 @@
       "City": "",
       "Is_Returning": true,
       "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    },
+    {
+      "Event_ID": "EV-1798187119104-nt0d",
+      "Timestamp": "2026-12-25T08:25:19.104Z",
+      "Path": "/",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
     }
   ],
   "VISITOR_LEADS": [],
@@ -135,9 +146,82 @@
     "autoCalcEnabled": true,
     "ownerApprovalRequired": true,
     "currencyPrecision": 2,
+    "roundOffMode": "NONE",
+    "categoryMargins": [],
     "brandMargins": [],
     "productMargins": []
   },
   "PRICE_UPDATE_BATCHES": [],
-  "PRICE_HISTORY_AUDIT": []
+  "PRICE_HISTORY_AUDIT": [],
+  "PRICING_VERSION": 1,
+  "LAST_PRICE_UPDATED_AT": "2026-12-25T08:25:19.102Z",
+  "PRICING_VERSIONS": [],
+  "MECHANIC_LOYALTY_CONFIG": {
+    "enabled": true,
+    "allowWalletWithInvoiceDiscount": true,
+    "requireMinMarginProtection": true,
+    "minMarginFloorPct": 2,
+    "defaultRewardExpiryDays": 90,
+    "slabs": [
+      {
+        "slabId": "SLAB-1",
+        "label": "Silver Trade (₹5,000 – ₹9,999)",
+        "minPurchase": 5000,
+        "maxPurchase": 9999,
+        "invoiceDiscountPct": 1,
+        "monthEndRewardPct": 0.5,
+        "effectiveDate": "2025-01-01",
+        "rewardExpiryDays": 90,
+        "enabled": true
+      },
+      {
+        "slabId": "SLAB-2",
+        "label": "Gold Trade (₹10,000 – ₹19,999)",
+        "minPurchase": 10000,
+        "maxPurchase": 19999,
+        "invoiceDiscountPct": 2,
+        "monthEndRewardPct": 1,
+        "effectiveDate": "2025-01-01",
+        "rewardExpiryDays": 90,
+        "enabled": true
+      },
+      {
+        "slabId": "SLAB-3",
+        "label": "Platinum Trade (₹20,000 – ₹34,999)",
+        "minPurchase": 20000,
+        "maxPurchase": 34999,
+        "invoiceDiscountPct": 3,
+        "monthEndRewardPct": 1.5,
+        "effectiveDate": "2025-01-01",
+        "rewardExpiryDays": 90,
+        "enabled": true
+      },
+      {
+        "slabId": "SLAB-4",
+        "label": "Diamond Trade (₹35,000 – ₹59,999)",
+        "minPurchase": 35000,
+        "maxPurchase": 59999,
+        "invoiceDiscountPct": 4,
+        "monthEndRewardPct": 2,
+        "effectiveDate": "2025-01-01",
+        "rewardExpiryDays": 90,
+        "enabled": true
+      },
+      {
+        "slabId": "SLAB-5",
+        "label": "Titanium Partner (₹60,000+)",
+        "minPurchase": 60000,
+        "maxPurchase": null,
+        "invoiceDiscountPct": 5,
+        "monthEndRewardPct": 2.5,
+        "effectiveDate": "2025-01-01",
+        "rewardExpiryDays": 90,
+        "enabled": true
+      }
+    ]
+  },
+  "MECHANIC_INVOICE_DISCOUNTS": [],
+  "MECHANIC_REWARD_LEDGER": [],
+  "MECHANIC_REWARD_APPROVALS": [],
+  "MECHANIC_REWARD_SETTLEMENTS": []
 }

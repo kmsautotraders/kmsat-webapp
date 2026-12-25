@@ -1,4 +1,4 @@
-import { ArrowRight, Moon, Settings, ShoppingBag, Sun, Wrench } from 'lucide-react';
+import { ArrowRight, Moon, Settings, ShieldCheck, ShoppingBag, Sun, Wrench } from 'lucide-react';
 import { useState } from 'react';
 import { CustomerEnquiryModal } from './CustomerEnquiryModal';
 import { EmailLeadPopup } from './EmailLeadPopup';
@@ -10,6 +10,7 @@ interface HomeViewProps {
   onToggleTheme: () => void;
   onCustomerClick: () => void;
   onMechanicLoginClick: () => void;
+  onOwnerLoginClick: () => void;
 }
 
 export function HomeView({
@@ -17,6 +18,7 @@ export function HomeView({
   onToggleTheme,
   onCustomerClick,
   onMechanicLoginClick,
+  onOwnerLoginClick,
 }: HomeViewProps) {
   useVisitorTracker('/');
   const [logoError, setLogoError] = useState(false);
@@ -45,6 +47,13 @@ export function HomeView({
               className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               MECHANIC LOGIN
+            </button>
+            <button
+              type="button"
+              onClick={onOwnerLoginClick}
+              className="hover:text-[#12345A] dark:hover:text-[#5EA8EC] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              OWNER / ADMIN
             </button>
           </nav>
 
@@ -167,7 +176,7 @@ export function HomeView({
             </div>
           </section>
 
-          {/* Right Action Launcher (Customer Login & Mechanic Login only) */}
+          {/* Right Action Launcher (Customer, Mechanic & Owner/Admin) */}
           <section className="lg:col-span-6">
             <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 sm:p-8 space-y-4">
               <div className="mb-2">
@@ -215,6 +224,26 @@ export function HomeView({
                   </div>
                 </div>
                 <ArrowRight className="w-5 h-5 text-slate-400 shrink-0" />
+              </button>
+
+              {/* 3. ADMIN / OWNER LOGIN */}
+              <button
+                type="button"
+                onClick={onOwnerLoginClick}
+                className="w-full min-h-[80px] px-5 py-4 rounded-xl bg-[#12345A] hover:bg-[#0D2847] active:scale-[0.99] text-white border border-[#12345A] flex items-center justify-between gap-4 transition-all text-left cursor-pointer"
+              >
+                <div className="flex items-center gap-4">
+                  <div className="w-11 h-11 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5 text-white" />
+                  </div>
+                  <div>
+                    <div className="text-base font-bold tracking-tight">OWNER / ADMIN LOGIN</div>
+                    <div className="text-xs text-slate-200">
+                      Manage inventory, auto pricing, invoices, accounting &amp; security
+                    </div>
+                  </div>
+                </div>
+                <ArrowRight className="w-5 h-5 text-slate-200 shrink-0" />
               </button>
             </div>
           </section>

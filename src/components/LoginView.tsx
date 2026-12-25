@@ -5,7 +5,7 @@ import type { UserSession } from '../types';
 import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 
 interface LoginViewProps {
-  expectedRole: 'MECHANIC' | 'OWNER';
+  expectedRole: 'MECHANIC' | 'STAFF' | 'OWNER';
   initialUsername?: string;
   onBack: () => void;
   onAuthenticated: (session: UserSession) => void;
@@ -58,16 +58,17 @@ export function LoginView({
     setSubmitting(true);
     setError(null);
     try {
+      const cleanUsername = username.replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').trim();
       const endpoint = isFirstOwnerSetup
         ? '/api/auth/claim-owner'
         : expectedRole === 'MECHANIC'
           ? '/api/mechanic/login'
           : '/api/auth/login';
       const body = isFirstOwnerSetup
-        ? { username, fullName: fullName || 'Owner', phone, password }
+        ? { username: cleanUsername, fullName: fullName.trim() || 'Owner', phone: phone.trim(), password }
         : expectedRole === 'MECHANIC'
-          ? { username, password }
-          : { username, password, expectedRole };
+          ? { username: cleanUsername, password }
+          : { username: cleanUsername, password, expectedRole };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -85,7 +86,7 @@ export function LoginView({
         error?: string;
         token?: string;
         csrfToken?: string;
-        user?: { userId: string; username: string; fullName: string; role: 'OWNER' | 'MECHANIC' | 'CUSTOMER' };
+        user?: { userId: string; username: string; fullName: string; role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER' };
       };
       if (!res.ok || !data.ok || !data.user) {
         throw new Error(data.error || 'Authentication failed');
@@ -177,28 +178,32 @@ export function LoginView({
                   ? 'First-Time Owner Setup'
                   : expectedRole === 'OWNER'
                     ? 'Private Owner Login'
-                    : 'Mechanic Login'}
+                    : expectedRole === 'STAFF'
+                      ? 'Staff Login'
+                      : 'Mechanic Login'}
               </h1>
               <p className="text-xs text-slate-500 dark:text-zinc-400">
                 {isFirstOwnerSetup
                   ? 'Claim and secure your business Owner account'
                   : expectedRole === 'OWNER'
-                    ? 'Server-verified owner authentication required'
-                    : 'Access special mechanic trade rates'}
+                    ? 'Sign in with your Owner username or 10-digit mobile'
+                    : expectedRole === 'STAFF'
+                      ? 'Sign in with your active USERS sheet Staff account'
+                      : 'Access special mechanic trade rates'}
               </p>
             </div>
           </div>
 
           {expectedRole === 'MECHANIC' && !checking && !hasMechanics && (
             <div className="p-3.5 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-              Sign in with your active Google Sheets USERS Mechanic username or mobile number and password.
+              Sign in with your active Google Sheets USERS Mechanic username or 10-digit mobile number and password (not your Google Account password).
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1.5">
-                {expectedRole === 'MECHANIC' ? 'Username or Mobile No.' : 'Owner Username'}
+                {expectedRole === 'OWNER' ? 'Owner Username or 10-digit Mobile No.' : 'Username or 10-digit Mobile No.'}
               </label>
               <input
                 type="text"
@@ -207,7 +212,13 @@ export function LoginView({
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder={expectedRole === 'OWNER' ? 'Enter owner username' : 'e.g. suresh_mech or 9876500001'}
+                placeholder={
+                  expectedRole === 'OWNER'
+                    ? 'Enter owner username or 10-digit mobile'
+                    : expectedRole === 'STAFF'
+                      ? 'e.g. staff_user or 9876543210'
+                      : 'e.g. suresh_mech or 9876500001'
+                }
                 className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
               />
             </div>

@@ -49,7 +49,7 @@ export interface TxUserRecord {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Active: boolean;
 }

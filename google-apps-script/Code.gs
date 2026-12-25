@@ -81,6 +81,7 @@ var READ_ONLY_POST_ACTIONS = {
   checkOwnerPasswordStatus: true,
   login: true,
   mechanicLogin: true,
+  staffLogin: true,
   verifySession: true,
   products: true,
   getProducts: true,
@@ -110,6 +111,36 @@ var READ_ONLY_POST_ACTIONS = {
   getCustomerLedger: true,
   getMechanicLedger: true,
   productImage: true
+};
+
+var CANONICAL_USER_HEADER_ALIASES = {
+  userid: 'User_ID',
+  uid: 'User_ID',
+  id: 'User_ID',
+  username: 'Username',
+  user: 'Username',
+  loginid: 'Username',
+  login: 'Username',
+  fullname: 'Full_Name',
+  name: 'Full_Name',
+  displayname: 'Full_Name',
+  phone: 'Phone',
+  mobile: 'Phone',
+  mobilenumber: 'Phone',
+  mobileno: 'Phone',
+  phonenumber: 'Phone',
+  phoneno: 'Phone',
+  contact: 'Phone',
+  role: 'Role',
+  userrole: 'Role',
+  passwordhash: 'Password_Hash',
+  hash: 'Password_Hash',
+  salt: 'Salt',
+  active: 'Active',
+  isactive: 'Active',
+  enabled: 'Active',
+  status: 'Active',
+  createdat: 'Created_At'
 };
 
 var CANONICAL_PRODUCT_HEADER_ALIASES = {
@@ -468,6 +499,114 @@ function normalizeHeaderKey_(headerName) {
   return String(headerName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function resolveCanonicalUserHeader_(headerName) {
+  var raw = String(headerName || '').replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').trim();
+  if (!raw) return '';
+  var norm = normalizeHeaderKey_(raw);
+  if (CANONICAL_USER_HEADER_ALIASES[norm]) {
+    return CANONICAL_USER_HEADER_ALIASES[norm];
+  }
+  return '';
+}
+
+function findSheetCaseInsensitive_(ss, sheetName) {
+  if (!ss) return null;
+  var exact = ss.getSheetByName(sheetName);
+  if (exact) return exact;
+  if (typeof ss.getSheets !== 'function') return null;
+  var targetNorm = String(sheetName || '').replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').trim().toUpperCase();
+  var allSheets = ss.getSheets();
+  for (var i = 0; i < allSheets.length; i++) {
+    var candidateName = String(allSheets[i].getName() || '').replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').trim().toUpperCase();
+    if (candidateName === targetNorm) {
+      return allSheets[i];
+    }
+  }
+  return null;
+}
+
+function cleanInvisibleAndTrim_(val) {
+  if (val === undefined || val === null) return '';
+  return String(val)
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+    .trim()
+    .replace(/^'+/, '')
+    .trim();
+}
+
+function normalizeUserIdentifier_(val) {
+  return cleanInvisibleAndTrim_(val).toLowerCase();
+}
+
+function normalizePhoneDigits_(val) {
+  if (val === undefined || val === null || val === '') return '';
+  var str;
+  if (typeof val === 'number') {
+    str = isFinite(val) ? String(Math.round(val)) : '';
+  } else {
+    str = cleanInvisibleAndTrim_(val);
+    if (/^\d+(\.\d+)?e[+-]?\d+$/i.test(str)) {
+      var asNum = Number(str);
+      if (isFinite(asNum)) str = String(Math.round(asNum));
+    }
+  }
+  var digits = str.replace(/\D/g, '');
+  if (digits.length === 12 && digits.slice(0, 2) === '91') {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.charAt(0) === '0') {
+    return digits.slice(1);
+  }
+  return digits;
+}
+
+function isPhoneLookupInput_(rawInput) {
+  var cleaned = cleanInvisibleAndTrim_(rawInput);
+  if (!cleaned) return false;
+  if (!/^[+\d\s\-().]+$/.test(cleaned)) return false;
+  var digits = normalizePhoneDigits_(cleaned);
+  return digits.length === 10;
+}
+
+function getMaskedSpreadsheetId_(ss) {
+  try {
+    if (!ss || typeof ss.getId !== 'function') return '';
+    var id = String(ss.getId() || '').trim();
+    if (!id) return '';
+    if (id.length <= 10) return '****';
+    return id.slice(0, 4) + '…' + id.slice(-6);
+  } catch (_) {
+    return '';
+  }
+}
+
+function logAuthDiagnostic_(level, event) {
+  try {
+    if (typeof console === 'undefined') return;
+    var safe = {
+      ts: new Date().toISOString(),
+      apiVersion: API_VERSION,
+      action: event.action || 'login',
+      outcome: event.outcome || 'UNKNOWN',
+      reasonCode: event.reasonCode || '',
+      identifierKind: event.identifierKind || 'unknown',
+      expectedRole: event.expectedRole || '',
+      usersSheetFound: Boolean(event.usersSheetFound),
+      usersSheetName: event.usersSheetName || '',
+      rowCount: Number(event.rowCount || 0),
+      candidateCount: Number(event.candidateCount || 0),
+      hasMissingAuthFields: Boolean(event.hasMissingAuthFields),
+      activeCheck: event.activeCheck || 'SKIPPED',
+      roleCheck: event.roleCheck || 'SKIPPED'
+    };
+    if (level === 'warn' && console.warn) {
+      console.warn('[KMS_AUTH]', JSON.stringify(safe));
+    } else if (console.log) {
+      console.log('[KMS_AUTH]', JSON.stringify(safe));
+    }
+  } catch (_) {}
+}
+
 function resolveCanonicalProductHeader_(headerName) {
   var raw = String(headerName || '').trim();
   if (!raw) return '';
@@ -629,7 +768,7 @@ function ensureSheet(name) {
     return ctx.sheets[name];
   }
   var ss = getSpreadsheet_();
-  var sheet = ctx.sheets[name] || ss.getSheetByName(name);
+  var sheet = ctx.sheets[name] || findSheetCaseInsensitive_(ss, name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
   }
@@ -973,6 +1112,8 @@ function doPost(e) {
         return jsonResponse(handleLogin(body));
       case 'mechanicLogin':
         return jsonResponse(handleMechanicLogin(body));
+      case 'staffLogin':
+        return jsonResponse(handleStaffLogin(body));
       case 'verifySession':
         return jsonResponse(handleVerifySession(token, body));
       case 'products':
@@ -1115,7 +1256,8 @@ function constantTimeEqual_(a, b) {
 
 function isSheetUserActive_(activeVal) {
   if (activeVal === true) return true;
-  var norm = String(activeVal === undefined || activeVal === null ? '' : activeVal).trim().toUpperCase();
+  if (activeVal === false) return false;
+  var norm = cleanInvisibleAndTrim_(activeVal).toUpperCase();
   return norm === 'TRUE' || norm === '1' || norm === 'YES' || norm === 'ACTIVE';
 }
 
@@ -1146,13 +1288,23 @@ function verifyToken(token, allowedRoles) {
 function handleDiagnostics() {
   var mon = createExecMonitor_('diagnostics');
   var spreadsheetConnected = false;
+  var spreadsheetIdMasked = '';
   var sheetsPresent = [];
   var activeProductsCount = 0;
   var sheetError = '';
+  var usersSheetInfo = {
+    found: false,
+    sheetName: '',
+    rowCount: 0,
+    headersMatched: [],
+    activeByRole: { OWNER: 0, STAFF: 0, MECHANIC: 0 },
+    missingAuthFieldsCount: 0
+  };
 
   try {
     var ss = getSpreadsheet_();
     spreadsheetConnected = Boolean(ss);
+    spreadsheetIdMasked = getMaskedSpreadsheetId_(ss);
     if (ss && typeof ss.getSheets === 'function') {
       var allSheets = ss.getSheets();
       for (var i = 0; i < allSheets.length; i++) {
@@ -1165,6 +1317,43 @@ function handleDiagnostics() {
         activeProductsCount++;
       }
     }
+    var usersSheet = findSheetCaseInsensitive_(ss, SHEETS.USERS);
+    if (usersSheet) {
+      usersSheetInfo.found = true;
+      usersSheetInfo.sheetName = String(usersSheet.getName() || SHEETS.USERS);
+      var uBundle = readSheetDataBundle_(SHEETS.USERS, { bypassCache: true });
+      var uHeaders = uBundle.headers || [];
+      var requiredUserHeaders = ['User_ID', 'Username', 'Full_Name', 'Phone', 'Role', 'Password_Hash', 'Salt', 'Active'];
+      var matchedHeaders = [];
+      for (var h = 0; h < requiredUserHeaders.length; h++) {
+        var reqH = requiredUserHeaders[h];
+        var foundH = false;
+        for (var k = 0; k < uHeaders.length; k++) {
+          var uh = String(uHeaders[k] || '').trim();
+          if (uh === reqH || resolveCanonicalUserHeader_(uh) === reqH) {
+            foundH = true;
+            break;
+          }
+        }
+        if (foundH) matchedHeaders.push(reqH);
+      }
+      usersSheetInfo.headersMatched = matchedHeaders;
+      usersSheetInfo.rowCount = (uBundle.objects || []).length;
+      for (var uIdx = 0; uIdx < (uBundle.objects || []).length; uIdx++) {
+        var uRow = uBundle.objects[uIdx];
+        var rUpper = cleanInvisibleAndTrim_(uRow.Role).toUpperCase();
+        var hasSalt = Boolean(cleanInvisibleAndTrim_(uRow.Salt));
+        var hasHash = Boolean(cleanInvisibleAndTrim_(uRow.Password_Hash));
+        if (!hasSalt || !hasHash) {
+          usersSheetInfo.missingAuthFieldsCount++;
+        }
+        if (isSheetUserActive_(uRow.Active)) {
+          if (rUpper === 'OWNER' || rUpper === 'STAFF' || rUpper === 'MECHANIC') {
+            usersSheetInfo.activeByRole[rUpper]++;
+          }
+        }
+      }
+    }
   } catch (err) {
     sheetError = err && err.message ? err.message : String(err);
   }
@@ -1174,19 +1363,26 @@ function handleDiagnostics() {
     success: true,
     message: 'KMS Google Sheets API Connected',
     apiStatus: spreadsheetConnected ? 'ONLINE' : 'SPREADSHEET_UNAVAILABLE',
-    version: typeof API_VERSION !== 'undefined' ? API_VERSION : '4.1',
+    version: typeof API_VERSION !== 'undefined' ? API_VERSION : '4.2',
     handlers: {
       doGet: true,
       doPost: true
     },
     spreadsheetConnected: spreadsheetConnected,
+    spreadsheetIdMasked: spreadsheetIdMasked || undefined,
     sheetsPresent: sheetsPresent,
+    usersSheet: usersSheetInfo,
     activeProductsCount: activeProductsCount,
     sheetError: sheetError || undefined,
     endpoints: [
       'health',
       'ping',
       'diagnostics',
+      'authStatus',
+      'login',
+      'mechanicLogin',
+      'staffLogin',
+      'verifySession',
       'products',
       'getAllProducts',
       'product',
@@ -1203,16 +1399,28 @@ function handleDiagnostics() {
 
 function handleAuthStatus() {
   var mon = createExecMonitor_('authStatus');
-  ensureSheet(SHEETS.USERS);
-  var users = readSheetObjects(SHEETS.USERS);
-  var ownerExists = users.some(function (u) {
-    return String(u.Role).toUpperCase() === 'OWNER' && String(u.Active).toUpperCase() !== 'FALSE';
-  });
+  var ss = getSpreadsheet_();
+  var usersSheet = findSheetCaseInsensitive_(ss, SHEETS.USERS);
+  var users = usersSheet ? readSheetDataBundle_(SHEETS.USERS, { bypassCache: true }).objects : [];
+  var ownerExists = false;
+  var hasStaff = false;
+  var hasMechanics = false;
+  for (var i = 0; i < users.length; i++) {
+    if (!isSheetUserActive_(users[i].Active)) continue;
+    var r = cleanInvisibleAndTrim_(users[i].Role).toUpperCase();
+    if (r === 'OWNER') ownerExists = true;
+    else if (r === 'STAFF') hasStaff = true;
+    else if (r === 'MECHANIC') hasMechanics = true;
+  }
   return attachTimingMeta_({
     ok: true,
     success: true,
+    version: API_VERSION,
+    usersSheetFound: Boolean(usersSheet),
     ownerConfigured: ownerExists,
-    ownerExists: ownerExists
+    ownerExists: ownerExists,
+    hasStaff: hasStaff,
+    hasMechanics: hasMechanics
   }, mon);
 }
 
@@ -1258,47 +1466,110 @@ function handleClaimOwner(body) {
 
 function handleLogin(body) {
   var mon = createExecMonitor_('login');
-  var username = String((body && body.username) || '').trim().toLowerCase();
-  var password = String((body && body.password) || '');
-  var expectedRole = String((body && body.expectedRole) || '').trim().toUpperCase();
+  var rawUsername = cleanInvisibleAndTrim_(body && body.username);
+  var username = rawUsername.toLowerCase();
+  var password = String((body && body.password) !== undefined && (body && body.password) !== null ? body.password : '');
+  var expectedRole = cleanInvisibleAndTrim_(body && body.expectedRole).toUpperCase();
+  var isPhoneInput = isPhoneLookupInput_(rawUsername);
+  var inputPhoneDigits = isPhoneInput ? normalizePhoneDigits_(rawUsername) : '';
+  var identifierKind = isPhoneInput ? 'phone' : 'username';
+  var allowedPortalRoles = ['OWNER', 'STAFF', 'MECHANIC'];
+
   if (!username || !password) {
-    return attachTimingMeta_({ ok: false, success: false, error: 'Username and password are required.' }, mon);
+    logAuthDiagnostic_('warn', {
+      action: 'login',
+      outcome: 'REJECTED',
+      reasonCode: 'MISSING_CREDENTIALS',
+      identifierKind: identifierKind,
+      expectedRole: expectedRole
+    });
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      reasonCode: 'MISSING_CREDENTIALS',
+      error: 'Username (or 10-digit Phone) and password are required.'
+    }, mon);
   }
-  var users = readSheetDataBundle_(SHEETS.USERS).objects;
-  var inputDigits = username.replace(/\D/g, '');
+
+  var ss = getSpreadsheet_();
+  var usersSheet = findSheetCaseInsensitive_(ss, SHEETS.USERS);
+  if (!usersSheet) {
+    logAuthDiagnostic_('warn', {
+      action: 'login',
+      outcome: 'REJECTED',
+      reasonCode: 'USERS_SHEET_MISSING',
+      identifierKind: identifierKind,
+      expectedRole: expectedRole,
+      usersSheetFound: false
+    });
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      reasonCode: 'USERS_SHEET_MISSING',
+      error: 'USERS worksheet was not found in the connected Google Sheet.'
+    }, mon);
+  }
+
+  var actualSheetName = String(usersSheet.getName() || SHEETS.USERS);
+  var users = readSheetDataBundle_(SHEETS.USERS, { bypassCache: true }).objects;
   var candidates = [];
   for (var i = 0; i < users.length; i++) {
-    var rowUser = String(users[i].Username || '').trim().toLowerCase();
-    var rowPhoneDigits = String(users[i].Phone || '').replace(/\D/g, '');
-    if (rowUser === username) {
+    var rowUser = normalizeUserIdentifier_(users[i].Username);
+    var rowPhoneDigits = normalizePhoneDigits_(users[i].Phone);
+    if (rowUser && rowUser === username) {
       candidates.push(users[i]);
     } else if (
-      inputDigits.length >= 7 &&
-      rowPhoneDigits.length >= 7 &&
-      rowPhoneDigits.slice(-10) === inputDigits.slice(-10)
+      inputPhoneDigits.length === 10 &&
+      rowPhoneDigits.length === 10 &&
+      rowPhoneDigits === inputPhoneDigits
     ) {
       candidates.push(users[i]);
     }
   }
   if (candidates.length === 0) {
-    return attachTimingMeta_({ ok: false, success: false, error: 'Invalid username or password.' }, mon);
+    logAuthDiagnostic_('warn', {
+      action: 'login',
+      outcome: 'REJECTED',
+      reasonCode: 'USER_NOT_FOUND',
+      identifierKind: identifierKind,
+      expectedRole: expectedRole,
+      usersSheetFound: true,
+      usersSheetName: actualSheetName,
+      rowCount: users.length,
+      candidateCount: 0
+    });
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      reasonCode: 'USER_NOT_FOUND',
+      error: 'Invalid username or password.'
+    }, mon);
   }
 
   var found = null;
   var inactiveMatch = false;
   var roleMismatchFound = null;
+  var missingAuthFields = false;
+  var unsupportedRoleFound = null;
   for (var c = 0; c < candidates.length; c++) {
     var cand = candidates[c];
-    var salt = String(cand.Salt || '').trim();
-    var storedHash = String(cand.Password_Hash || '').trim();
-    if (!salt || !storedHash) continue;
+    var salt = cleanInvisibleAndTrim_(cand.Salt);
+    var storedHash = cleanInvisibleAndTrim_(cand.Password_Hash);
+    if (!salt || !storedHash) {
+      missingAuthFields = true;
+      continue;
+    }
     var computed = hashPassword(password, salt);
     if (constantTimeEqual_(computed, storedHash)) {
       if (!isSheetUserActive_(cand.Active)) {
         inactiveMatch = true;
         continue;
       }
-      var candRole = String(cand.Role || '').trim().toUpperCase();
+      var candRole = cleanInvisibleAndTrim_(cand.Role).toUpperCase();
+      if (allowedPortalRoles.indexOf(candRole) === -1) {
+        if (!unsupportedRoleFound) unsupportedRoleFound = candRole || 'UNKNOWN';
+        continue;
+      }
       if (expectedRole && candRole !== expectedRole) {
         if (!roleMismatchFound) roleMismatchFound = candRole;
         continue;
@@ -1310,34 +1581,125 @@ function handleLogin(body) {
 
   if (!found) {
     if (inactiveMatch) {
+      logAuthDiagnostic_('warn', {
+        action: 'login',
+        outcome: 'REJECTED',
+        reasonCode: 'INACTIVE_ACCOUNT',
+        identifierKind: identifierKind,
+        expectedRole: expectedRole,
+        usersSheetFound: true,
+        usersSheetName: actualSheetName,
+        rowCount: users.length,
+        candidateCount: candidates.length,
+        hasMissingAuthFields: missingAuthFields,
+        activeCheck: 'FALSE'
+      });
       return attachTimingMeta_({
         ok: false,
         success: false,
+        reasonCode: 'INACTIVE_ACCOUNT',
         error: 'This account is inactive (Active must be TRUE in USERS sheet). Contact the store Owner.'
       }, mon);
     }
     if (roleMismatchFound) {
+      logAuthDiagnostic_('warn', {
+        action: 'login',
+        outcome: 'REJECTED',
+        reasonCode: 'ROLE_MISMATCH',
+        identifierKind: identifierKind,
+        expectedRole: expectedRole,
+        usersSheetFound: true,
+        usersSheetName: actualSheetName,
+        rowCount: users.length,
+        candidateCount: candidates.length,
+        hasMissingAuthFields: missingAuthFields,
+        activeCheck: 'TRUE',
+        roleCheck: 'MISMATCH'
+      });
       return attachTimingMeta_({
         ok: false,
         success: false,
+        reasonCode: 'ROLE_MISMATCH',
         error: 'Please use the ' + roleMismatchFound + ' login portal (this account is not ' + expectedRole + ').'
       }, mon);
     }
-    return attachTimingMeta_({ ok: false, success: false, error: 'Invalid username or password.' }, mon);
+    if (unsupportedRoleFound) {
+      logAuthDiagnostic_('warn', {
+        action: 'login',
+        outcome: 'REJECTED',
+        reasonCode: 'UNSUPPORTED_ROLE',
+        identifierKind: identifierKind,
+        expectedRole: expectedRole,
+        usersSheetFound: true,
+        usersSheetName: actualSheetName,
+        rowCount: users.length,
+        candidateCount: candidates.length,
+        activeCheck: 'TRUE',
+        roleCheck: 'UNSUPPORTED'
+      });
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        reasonCode: 'UNSUPPORTED_ROLE',
+        error: 'This account role (' + unsupportedRoleFound + ') cannot sign in to this portal.'
+      }, mon);
+    }
+    var failReason = missingAuthFields ? 'MISSING_PASSWORD_HASH' : 'INVALID_PASSWORD';
+    logAuthDiagnostic_('warn', {
+      action: 'login',
+      outcome: 'REJECTED',
+      reasonCode: failReason,
+      identifierKind: identifierKind,
+      expectedRole: expectedRole,
+      usersSheetFound: true,
+      usersSheetName: actualSheetName,
+      rowCount: users.length,
+      candidateCount: candidates.length,
+      hasMissingAuthFields: missingAuthFields
+    });
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      reasonCode: failReason,
+      error: missingAuthFields
+        ? 'Invalid username or password. Note: matching USERS row is missing Password_Hash or Salt.'
+        : 'Invalid username or password.'
+    }, mon);
   }
 
-  var role = String(found.Role || '').trim().toUpperCase();
-  var token = signToken(found);
+  var role = cleanInvisibleAndTrim_(found.Role).toUpperCase();
+  var normalizedFound = {
+    User_ID: cleanInvisibleAndTrim_(found.User_ID),
+    Username: normalizeUserIdentifier_(found.Username),
+    Full_Name: cleanInvisibleAndTrim_(found.Full_Name),
+    Phone: normalizePhoneDigits_(found.Phone) || cleanInvisibleAndTrim_(found.Phone),
+    Role: role
+  };
+  var token = signToken(normalizedFound);
+  logAuthDiagnostic_('info', {
+    action: 'login',
+    outcome: 'SUCCESS',
+    reasonCode: 'OK',
+    identifierKind: identifierKind,
+    expectedRole: expectedRole || role,
+    usersSheetFound: true,
+    usersSheetName: actualSheetName,
+    rowCount: users.length,
+    candidateCount: candidates.length,
+    activeCheck: 'TRUE',
+    roleCheck: 'MATCHED'
+  });
   return attachTimingMeta_({
     ok: true,
     success: true,
+    version: API_VERSION,
     token: token,
     sessionToken: token,
     user: {
-      userId: found.User_ID,
-      username: String(found.Username || '').trim().toLowerCase(),
-      fullName: found.Full_Name,
-      phone: found.Phone || '',
+      userId: normalizedFound.User_ID,
+      username: normalizedFound.Username,
+      fullName: normalizedFound.Full_Name,
+      phone: normalizedFound.Phone,
       role: role
     }
   }, mon);
@@ -1356,19 +1718,32 @@ function handleMechanicLogin(body) {
   return handleLogin(req);
 }
 
+function handleStaffLogin(body) {
+  var req = {};
+  if (body && typeof body === 'object') {
+    for (var k in body) {
+      if (Object.prototype.hasOwnProperty.call(body, k)) {
+        req[k] = body[k];
+      }
+    }
+  }
+  req.expectedRole = 'STAFF';
+  return handleLogin(req);
+}
+
 function handleVerifySession(token, body) {
   var mon = createExecMonitor_('verifySession');
-  var expectedRole = String((body && body.expectedRole) || '').trim().toUpperCase();
-  var allowed = expectedRole ? [expectedRole] : ['OWNER', 'MECHANIC'];
+  var expectedRole = cleanInvisibleAndTrim_(body && body.expectedRole).toUpperCase();
+  var allowed = expectedRole ? [expectedRole] : ['OWNER', 'STAFF', 'MECHANIC'];
   var payload = verifyToken(token, allowed);
-  var users = readSheetDataBundle_(SHEETS.USERS).objects;
-  var tokenUsername = String(payload.username || '').trim().toLowerCase();
-  var tokenUserId = String(payload.userId || '').trim();
+  var users = readSheetDataBundle_(SHEETS.USERS, { bypassCache: true }).objects;
+  var tokenUsername = normalizeUserIdentifier_(payload.username);
+  var tokenUserId = cleanInvisibleAndTrim_(payload.userId);
   var activeMatch = null;
   for (var i = 0; i < users.length; i++) {
     var u = users[i];
-    var uName = String(u.Username || '').trim().toLowerCase();
-    var uId = String(u.User_ID || '').trim();
+    var uName = normalizeUserIdentifier_(u.Username);
+    var uId = cleanInvisibleAndTrim_(u.User_ID);
     if ((tokenUserId && uId === tokenUserId) || (tokenUsername && uName === tokenUsername)) {
       activeMatch = u;
       break;
@@ -1377,8 +1752,8 @@ function handleVerifySession(token, body) {
   if (!activeMatch || !isSheetUserActive_(activeMatch.Active)) {
     return attachTimingMeta_({ ok: false, success: false, valid: false, error: 'Account is inactive or removed in USERS sheet.' }, mon);
   }
-  var sheetRole = String(activeMatch.Role || '').trim().toUpperCase();
-  if (sheetRole !== String(payload.role || '').trim().toUpperCase() || (expectedRole && sheetRole !== expectedRole)) {
+  var sheetRole = cleanInvisibleAndTrim_(activeMatch.Role).toUpperCase();
+  if (sheetRole !== cleanInvisibleAndTrim_(payload.role).toUpperCase() || (expectedRole && sheetRole !== expectedRole)) {
     return attachTimingMeta_({ ok: false, success: false, valid: false, error: 'Account role mismatch in USERS sheet.' }, mon);
   }
   return attachTimingMeta_({
@@ -1386,9 +1761,9 @@ function handleVerifySession(token, body) {
     success: true,
     valid: true,
     user: {
-      userId: activeMatch.User_ID,
-      username: String(activeMatch.Username || '').trim().toLowerCase(),
-      fullName: activeMatch.Full_Name,
+      userId: cleanInvisibleAndTrim_(activeMatch.User_ID),
+      username: normalizeUserIdentifier_(activeMatch.Username),
+      fullName: cleanInvisibleAndTrim_(activeMatch.Full_Name),
       role: sheetRole,
       exp: payload.exp
     }
@@ -3033,7 +3408,7 @@ function handleSaveUser(token, body) {
     Username: username,
     Full_Name: fullName,
     Phone: phone,
-    Role: role === 'OWNER' ? 'OWNER' : 'MECHANIC',
+    Role: role === 'OWNER' ? 'OWNER' : role === 'STAFF' ? 'STAFF' : 'MECHANIC',
     Password_Hash: hash,
     Salt: salt,
     Active: 'TRUE',
@@ -3069,13 +3444,20 @@ function handleSaveSettings(token, body) {
 
 function parseGridToObjects_(sheetName, values) {
   if (!values || values.length <= 1) return [];
-  var headers = values[0].map(function (h) { return String(h || '').trim(); });
+  var headers = values[0].map(function (h) { return cleanInvisibleAndTrim_(h); });
   var isProductsSheet = sheetName === SHEETS.PRODUCTS;
+  var isUsersSheet = sheetName === SHEETS.USERS;
   var canonicalByCol = null;
-  if (isProductsSheet) {
+  if (isProductsSheet || isUsersSheet) {
     canonicalByCol = [];
     for (var hc = 0; hc < headers.length; hc++) {
-      canonicalByCol.push(headers[hc] ? resolveCanonicalProductHeader_(headers[hc]) : '');
+      canonicalByCol.push(
+        headers[hc]
+          ? isProductsSheet
+            ? resolveCanonicalProductHeader_(headers[hc])
+            : resolveCanonicalUserHeader_(headers[hc])
+          : ''
+      );
     }
   }
 
@@ -3088,7 +3470,7 @@ function parseGridToObjects_(sheetName, values) {
       var rawHeader = headers[c];
       if (!rawHeader) continue;
       obj[rawHeader] = row[c];
-      if (isProductsSheet) {
+      if (isProductsSheet || isUsersSheet) {
         var canonical = canonicalByCol[c];
         if (canonical) {
           if (rawHeader === canonical || obj[canonical] === undefined || obj[canonical] === '') {
@@ -3106,7 +3488,7 @@ function readSheetDataBundle_(sheetName, opts) {
   var ctx = getExecutionContext_();
   var bypassCache = Boolean(opts && opts.bypassCache);
   var ss = getSpreadsheet_();
-  var sheet = ctx.sheets[sheetName] || ss.getSheetByName(sheetName);
+  var sheet = ctx.sheets[sheetName] || findSheetCaseInsensitive_(ss, sheetName);
   if (!sheet) {
     sheet = ensureSheet(sheetName);
   } else {
@@ -3170,7 +3552,7 @@ function readSheetObjects(sheetName, opts) {
   }
 
   var ss = getSpreadsheet_();
-  var sheet = ctx.sheets[sheetName] || ss.getSheetByName(sheetName);
+  var sheet = ctx.sheets[sheetName] || findSheetCaseInsensitive_(ss, sheetName);
   if (!sheet) return [];
   ctx.sheets[sheetName] = sheet;
 

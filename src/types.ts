@@ -14,7 +14,7 @@ export interface UserSession {
   userId: string;
   username: string;
   fullName: string;
-  role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+  role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   customerCode?: string;
 }
 
@@ -266,7 +266,7 @@ export interface SafeUser {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Vehicle_Model?: string;
   Active: boolean;

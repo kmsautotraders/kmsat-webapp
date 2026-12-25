@@ -497,6 +497,13 @@ export default function App() {
           setScreen('login-mechanic');
         }
       }}
+      onOwnerLoginClick={() => {
+        if (session?.role === 'OWNER' && ownerVerified) {
+          setScreen('owner');
+        } else {
+          setScreen('login-owner');
+        }
+      }}
     />
   );
 

@@ -416,4 +416,50 @@ export const mechanicRewardSettlements = pgTable('mechanic_reward_settlements', 
   notes: text('notes').default(''),
 });
 
+export const expenses = pgTable('expenses', {
+  expenseId: text('expense_id').primaryKey(),
+  idempotencyKey: text('idempotency_key').notNull().unique(),
+  expenseDate: text('expense_date').notNull(),
+  category: text('category').notNull(),
+  paymentMode: text('payment_mode').notNull().default('CASH'),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  vendorName: text('vendor_name').default(''),
+  referenceNo: text('reference_no').default(''),
+  notes: text('notes').default(''),
+  status: text('status').notNull().default('RECORDED'),
+  createdBy: text('created_by').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const securityAuditLogs = pgTable('security_audit_logs', {
+  logId: text('log_id').primaryKey(),
+  eventType: text('event_type').notNull(),
+  severity: text('severity').notNull().default('INFO'),
+  actorUserId: text('actor_user_id').default(''),
+  actorUsername: text('actor_username').default(''),
+  actorRole: text('actor_role').default(''),
+  ipAddress: text('ip_address').default(''),
+  endpoint: text('endpoint').default(''),
+  outcome: text('outcome').notNull(),
+  reasonCode: text('reason_code').default(''),
+  details: jsonb('details'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const backupLogs = pgTable('backup_logs', {
+  backupId: text('backup_id').primaryKey(),
+  action: text('action').notNull(),
+  databaseName: text('database_name').notNull(),
+  tableCount: integer('table_count').notNull().default(0),
+  totalRows: integer('total_rows').notNull().default(0),
+  encryptedByteSize: integer('encrypted_byte_size').notNull().default(0),
+  encryptedSha256: text('encrypted_sha256').default(''),
+  primaryPath: text('primary_path').default(''),
+  verifiedOk: boolean('verified_ok').notNull().default(false),
+  performedBy: text('performed_by').notNull().default('SYSTEM'),
+  details: jsonb('details'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 

@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { atomicWriteJsonFile, validateAndNormalizeAppsScriptUrl } from './appsScriptSettings.ts';
 
-export type AppsScriptAuthRole = 'OWNER' | 'MECHANIC';
+export type AppsScriptAuthRole = 'OWNER' | 'STAFF' | 'MECHANIC';
 export type AppsScriptSessionStatus = 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED';
 
 export interface PersistedAppsScriptSession {
@@ -73,7 +73,7 @@ export function extractAppsScriptTokenRole(token: string): AppsScriptAuthRole | 
     const jsonStr = Buffer.from(clean.slice(0, dotIdx), 'base64url').toString('utf8');
     const parsed = JSON.parse(jsonStr) as { role?: unknown; r?: unknown };
     const rawRole = String(parsed?.role ?? parsed?.r ?? '').trim().toUpperCase();
-    if (rawRole === 'OWNER' || rawRole === 'MECHANIC') {
+    if (rawRole === 'OWNER' || rawRole === 'STAFF' || rawRole === 'MECHANIC') {
       return rawRole;
     }
   } catch {
@@ -145,16 +145,15 @@ export function persistAppsScriptSessionToken<T extends StoreWithAppsScriptSessi
 }): PersistedAppsScriptSession | null {
   const urlKey = getNormalizedAppsScriptKey(opts.rawUrl);
   const cleanToken = String(opts.token || '').trim();
-  const cleanUser = String(opts.username || '').trim().toLowerCase() || (opts.role === 'OWNER' ? 'owner' : 'mechanic');
+  const cleanUser =
+    String(opts.username || '').trim().toLowerCase() ||
+    (opts.role === 'OWNER' ? 'owner' : opts.role === 'STAFF' ? 'staff' : 'mechanic');
   const cleanPortalUser = String(opts.portalUsername || '').trim().toLowerCase();
   const cleanPortalUserId = String(opts.portalUserId || '').trim();
   if (!urlKey || !cleanToken) return null;
   const embeddedRole = extractAppsScriptTokenRole(cleanToken);
-  if (opts.role === 'MECHANIC' && embeddedRole === 'OWNER') {
-    throw new Error('Security policy violation: Mechanic session cannot store an Owner token.');
-  }
-  if (opts.role === 'OWNER' && embeddedRole === 'MECHANIC') {
-    throw new Error('Security policy violation: Owner session cannot store a Mechanic token.');
+  if (embeddedRole && embeddedRole !== opts.role) {
+    throw new Error(`Security policy violation: ${opts.role} session cannot store a ${embeddedRole} token.`);
   }
 
   const now = opts.now ?? Date.now();
@@ -227,7 +226,8 @@ export function markPersistedAppsScriptSessionExpired<T extends StoreWithAppsScr
     next.unshift({
       urlKey,
       role: opts.role,
-      username: cleanUser || (opts.role === 'OWNER' ? 'owner' : 'mechanic'),
+      username:
+        cleanUser || (opts.role === 'OWNER' ? 'owner' : opts.role === 'STAFF' ? 'staff' : 'mechanic'),
       tokenCipher: '',
       issuedAt: new Date(now).toISOString(),
       expiresAt: now,
@@ -275,7 +275,13 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
     if (enforceNotOwner && embeddedRole === 'OWNER') {
       return null;
     }
-    if (opts.role === 'OWNER' && embeddedRole === 'MECHANIC') {
+    if (opts.role === 'OWNER' && embeddedRole && embeddedRole !== 'OWNER') {
+      return null;
+    }
+    if (opts.role === 'STAFF' && embeddedRole && embeddedRole !== 'STAFF') {
+      return null;
+    }
+    if (opts.role === 'MECHANIC' && embeddedRole && embeddedRole !== 'MECHANIC') {
       return null;
     }
     return {
@@ -287,6 +293,23 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
       expiresAt: candidate.expiresAt,
     };
   };
+
+  if (opts.role === 'STAFF') {
+    if (cleanUser) {
+      const exactStaff = tryDecrypt(
+        list.find((s) => s.urlKey === urlKey && s.role === 'STAFF' && s.username.toLowerCase() === cleanUser)
+      );
+      if (exactStaff) return exactStaff;
+    } else {
+      for (const s of list) {
+        if (s.urlKey === urlKey && s.role === 'STAFF') {
+          const ok = tryDecrypt(s);
+          if (ok) return ok;
+        }
+      }
+    }
+    return null;
+  }
 
   if (opts.role === 'MECHANIC') {
     const enforceNotOwner = !opts.allowOwnerFallback;

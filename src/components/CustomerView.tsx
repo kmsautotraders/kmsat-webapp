@@ -8,6 +8,7 @@ import {
   History,
   IdCard,
   LogOut,
+  MessageSquare,
   Minus,
   Package,
   Phone,
@@ -23,7 +24,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { CustomerLedgerResponse, CustomerProduct, UserSession } from '../types';
+import { trackVisitorEvent, useVisitorTracker } from '../utils/useVisitorTracker';
+import { subscribePriceApproval } from '../utils/pricingSync';
+import { formatInr } from '../utils/currency';
+import { CustomerEnquiryModal } from './CustomerEnquiryModal';
 import { CustomerProductDetailModal } from './CustomerProductDetailModal';
+import { EmailLeadPopup } from './EmailLeadPopup';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -45,7 +51,7 @@ export function CustomerView({
   onLogout,
 }: CustomerViewProps) {
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState('all');
+  const [category, setCategory] = useState('');
   const [categories, setCategories] = useState<string[]>([]);
   const [products, setProducts] = useState<CustomerProduct[]>([]);
   const [catalogMap, setCatalogMap] = useState<Record<string, CustomerProduct>>({});
@@ -85,16 +91,47 @@ export function CustomerView({
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
   const [detailProduct, setDetailProduct] = useState<CustomerProduct | null>(null);
+  const [showEnquiryModal, setShowEnquiryModal] = useState(false);
+  const [lastPriceUpdatedAt, setLastPriceUpdatedAt] = useState<string>('');
+  const [pricingVersion, setPricingVersion] = useState<number>(1);
+  const [isRefreshingPrices, setIsRefreshingPrices] = useState(false);
+  const [priceSyncNotice, setPriceSyncNotice] = useState<string | null>(null);
   const forceRefreshRef = useRef(false);
+  const silentRefreshRef = useRef(false);
+  const lastPricingVersionRef = useRef(0);
+
+  useVisitorTracker(activeTab === 'ledger' ? '/customer/ledger' : '/customer');
 
   useEffect(() => {
+    if (!detailProduct) return;
+    trackVisitorEvent({
+      path: `/customer/product/${encodeURIComponent(detailProduct.sku || detailProduct.productId)}`,
+      productId: detailProduct.productId,
+      productName: detailProduct.productName,
+    });
+  }, [detailProduct]);
+
+  const skipFetchForCatRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (category && skipFetchForCatRef.current === category) {
+      skipFetchForCatRef.current = null;
+      return;
+    }
+
     let active = true;
-    setLoading(true);
+    const isSilent = silentRefreshRef.current;
+    silentRefreshRef.current = false;
+    if (!isSilent) {
+      setLoading(true);
+    } else {
+      setIsRefreshingPrices(true);
+    }
     setError(null);
 
     const params = new URLSearchParams();
     if (query.trim()) params.set('q', query.trim());
-    if (category !== 'all') params.set('category', category);
+    if (category) params.set('category', category);
     if (forceRefreshRef.current) {
       params.set('refresh', '1');
       forceRefreshRef.current = false;
@@ -104,22 +141,64 @@ export function CustomerView({
       .then(async (res) => {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('application/json')) {
-          throw new Error('Unable to reach Google Sheets product API (invalid server response).');
+          throw new Error('Unable to reach product API (invalid server response).');
         }
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Failed to load products from Google Sheets.');
+          throw new Error(data.error || 'Failed to load approved product catalog.');
         }
         return data;
       })
       .then((data) => {
         if (!active) return;
+        const incomingVersion = Number(data.pricingVersion || 0);
+        if (incomingVersion > 0 && incomingVersion < lastPricingVersionRef.current) {
+          // Monotonic guard: ignore older pricing snapshot
+          return;
+        }
+        if (incomingVersion > 0) {
+          if (lastPricingVersionRef.current > 0 && incomingVersion > lastPricingVersionRef.current) {
+            setPriceSyncNotice(`Latest approved prices synced (v${incomingVersion}).`);
+          }
+          lastPricingVersionRef.current = incomingVersion;
+          setPricingVersion(incomingVersion);
+        }
+        if (data.lastPriceUpdatedAt) {
+          setLastPriceUpdatedAt(String(data.lastPriceUpdatedAt));
+        }
+
         const list: CustomerProduct[] = Array.isArray(data.products) ? data.products : [];
-        setProducts(list);
-        setCategories(Array.isArray(data.categories) ? data.categories : []);
-        setCatalogMap(() => {
-          const next: Record<string, CustomerProduct> = {};
-          for (const p of list) {
+        const rawCategories: unknown[] = Array.isArray(data.categories) ? data.categories : [];
+        const seen = new Set<string>();
+        const uniqueCategories: string[] = [];
+        for (const raw of rawCategories) {
+          const cleaned = String(raw ?? '').trim();
+          const key = cleaned.toLowerCase();
+          if (cleaned && !seen.has(key)) {
+            seen.add(key);
+            uniqueCategories.push(cleaned);
+          }
+        }
+        setCategories(uniqueCategories);
+
+        const matchedSelected = category
+          ? uniqueCategories.find((c) => c.toLowerCase() === category.toLowerCase()) || ''
+          : '';
+        const effectiveCategory = matchedSelected || uniqueCategories[0] || '';
+
+        if (effectiveCategory !== category) {
+          skipFetchForCatRef.current = effectiveCategory || null;
+          setCategory(effectiveCategory);
+        }
+
+        const filteredList = effectiveCategory
+          ? list.filter((p) => (p.category || '').trim().toLowerCase() === effectiveCategory.toLowerCase())
+          : list;
+
+        setProducts(filteredList);
+        setCatalogMap((prev) => {
+          const next: Record<string, CustomerProduct> = { ...prev };
+          for (const p of filteredList) {
             next[p.productId] = p;
           }
           return next;
@@ -127,19 +206,71 @@ export function CustomerView({
       })
       .catch((err) => {
         if (!active) return;
-        setProducts([]);
-        setCategories([]);
-        setCatalogMap({});
-        setError(err instanceof Error ? err.message : 'Unable to connect to Google Sheets product API.');
+        if (!isSilent) {
+          setProducts([]);
+          setCategories([]);
+          setCatalogMap({});
+          setError(err instanceof Error ? err.message : 'Unable to connect to product API.');
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setIsRefreshingPrices(false);
+        }
       });
 
     return () => {
       active = false;
     };
   }, [query, category, retryTick]);
+
+  const checkForNewerPrices = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pricing/version', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const serverVersion = Number(data?.pricingVersion || 0);
+      if (serverVersion > lastPricingVersionRef.current) {
+        silentRefreshRef.current = true;
+        setRetryTick((t) => t + 1);
+      }
+    } catch {
+      // Ignore transient version check errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void checkForNewerPrices();
+    }, 30000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForNewerPrices();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const unsubscribe = subscribePriceApproval((payload) => {
+      if (payload.pricingVersion > lastPricingVersionRef.current) {
+        silentRefreshRef.current = true;
+        setRetryTick((t) => t + 1);
+      }
+    });
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+    };
+  }, [checkForNewerPrices]);
+
+  useEffect(() => {
+    if (customerSession) {
+      void checkForNewerPrices();
+    }
+  }, [customerSession, checkForNewerPrices]);
 
   useEffect(() => {
     const trimmedQ = query.trim();
@@ -429,20 +560,27 @@ export function CustomerView({
   }
 
   const selection = useMemo(() => {
-    const lines: Array<{ product: CustomerProduct; qty: number }> = [];
+    const lines: Array<{ product: CustomerProduct; qty: number; lineTotal: number }> = [];
     let totalUnits = 0;
+    let totalValue = 0;
+    let totalMrp = 0;
 
     for (const [productId, qty] of Object.entries(selectedQty)) {
       const product = catalogMap[productId];
       if (!product || qty <= 0) continue;
-      lines.push({ product, qty });
+      const lineTotal = product.retailPrice * qty;
+      lines.push({ product, qty, lineTotal });
       totalUnits += qty;
+      totalValue += lineTotal;
+      totalMrp += product.mrp * qty;
     }
 
     return {
       lines,
       itemCount: lines.length,
       totalUnits,
+      totalValue,
+      totalMrp,
     };
   }, [selectedQty, catalogMap]);
 
@@ -509,6 +647,15 @@ export function CustomerView({
             <History className="w-4 h-4" />
             Ledger
           </button>
+          <button
+            type="button"
+            onClick={() => setShowEnquiryModal(true)}
+            className="ml-auto min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span className="hidden sm:inline">Enquiry Form</span>
+            <span className="sm:hidden">Enquiry</span>
+          </button>
         </div>
       </header>
 
@@ -546,7 +693,7 @@ export function CustomerView({
                 <div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400">Reward Value</div>
                   <div className="text-lg font-extrabold font-mono tabular-nums">
-                    ₹{customerProfile.rewardValueInr.toFixed(0)}
+                    {formatInr(customerProfile.rewardValueInr)}
                   </div>
                 </div>
                 <div>
@@ -749,7 +896,7 @@ export function CustomerView({
                       Total Retail Spend
                     </div>
                     <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-                      ₹{ledgerData.summary.totalSpend.toFixed(2)}
+                      {formatInr(ledgerData.summary.totalSpend)}
                     </div>
                   </div>
                   <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4">
@@ -765,7 +912,7 @@ export function CustomerView({
                       Points Reward Value
                     </div>
                     <div className="text-xl font-extrabold font-mono tabular-nums mt-1">
-                      ₹{ledgerData.summary.rewardValueInr.toFixed(0)}
+                      {formatInr(ledgerData.summary.rewardValueInr)}
                     </div>
                   </div>
                 </div>
@@ -844,7 +991,7 @@ export function CustomerView({
                               <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
                                 <div className="text-left sm:text-right font-mono tabular-nums">
                                   <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
-                                    ₹{tx.totalAmount.toFixed(2)}
+                                    {formatInr(tx.totalAmount)}
                                   </div>
                                   <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
                                     +{tx.pointsEarned} pts
@@ -877,7 +1024,7 @@ export function CustomerView({
                                       <span className="font-mono text-slate-500 dark:text-zinc-400">({it.sku})</span>
                                     </span>
                                     <span className="font-mono tabular-nums shrink-0 text-slate-700 dark:text-zinc-300">
-                                      {it.quantity} × ₹{it.unitPrice.toFixed(2)} = ₹{it.lineTotal.toFixed(2)}
+                                      {it.quantity} × {formatInr(it.unitPrice)} = {formatInr(it.lineTotal)}
                                     </span>
                                   </div>
                                 ))}
@@ -911,7 +1058,7 @@ export function CustomerView({
                           </div>
                           <div className="text-right font-mono tabular-nums shrink-0">
                             <div className="font-bold">
-                              {ord.totalAmount > 0 ? `₹${ord.totalAmount.toFixed(2)}` : 'Enquiry'}
+                              {ord.totalAmount > 0 ? formatInr(ord.totalAmount) : 'Enquiry'}
                             </div>
                             <div className="text-slate-500 dark:text-zinc-400">
                               {ord.itemsCount} item{ord.itemsCount === 1 ? '' : 's'}
@@ -965,8 +1112,18 @@ export function CustomerView({
             {selection.itemCount > 0 && (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-sm font-bold text-slate-900 dark:text-white">
-                    Selected Parts: {selection.itemCount} ({selection.totalUnits} qty)
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">
+                      Selected Parts: {selection.itemCount} ({selection.totalUnits} qty)
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-bold">
+                      Retail Total: {formatInr(selection.totalValue)}
+                      {selection.totalMrp > selection.totalValue && (
+                        <span className="ml-2 font-normal text-slate-500 dark:text-zinc-400">
+                          (MRP {formatInr(selection.totalMrp)})
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -993,21 +1150,24 @@ export function CustomerView({
 
                 {showBreakdown && selection.lines.length > 0 && (
                   <div className="border-t border-slate-200 dark:border-zinc-800 pt-3 space-y-2">
-                    {selection.lines.map(({ product, qty }) => (
+                    {selection.lines.map(({ product, qty, lineTotal }) => (
                       <div key={product.productId} className="flex items-center justify-between gap-3 text-xs">
                         <div className="min-w-0">
                           <span className="font-bold text-slate-900 dark:text-white">{product.productName}</span>
                           <span className="text-slate-500 dark:text-zinc-400 font-mono ml-2">
-                            Qty: {qty}
+                            {qty} × {formatInr(product.retailPrice)} · MRP {formatInr(product.mrp)}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => updateQty(product, 0)}
-                          className="text-red-600 dark:text-red-400 hover:underline font-semibold shrink-0 cursor-pointer"
-                        >
-                          Remove
-                        </button>
+                        <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums font-bold">
+                          <span className="text-emerald-700 dark:text-emerald-400">{formatInr(lineTotal)}</span>
+                          <button
+                            type="button"
+                            onClick={() => updateQty(product, 0)}
+                            className="text-red-600 dark:text-red-400 hover:underline font-sans font-semibold shrink-0 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1101,44 +1261,78 @@ export function CustomerView({
             </div>
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || isRefreshingPrices}
               onClick={() => {
                 forceRefreshRef.current = true;
                 setRetryTick((t) => t + 1);
               }}
               className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh Photos &amp; Stock
+              <RefreshCw className={`w-3.5 h-3.5 ${(loading || isRefreshingPrices) ? 'animate-spin' : ''}`} />
+              Refresh Prices
             </button>
           </div>
 
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            <button
-              type="button"
-              onClick={() => setCategory('all')}
-              className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                category === 'all'
-                  ? 'bg-emerald-700 text-white'
-                  : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-              }`}
-            >
-              All Categories
-            </button>
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setCategory(cat)}
-                className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  category === cat
-                    ? 'bg-emerald-700 text-white'
-                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-                }`}
-              >
-                {cat}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Approved Retail Prices (v{pricingVersion})
+              </span>
+              {lastPriceUpdatedAt && (
+                <span>· Price Updated: {new Date(lastPriceUpdatedAt).toLocaleString()}</span>
+              )}
+            </div>
+            {priceSyncNotice && (
+              <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-semibold">
+                <span>{priceSyncNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setPriceSyncNotice(null)}
+                  className="underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div
+            className="flex items-center gap-2 overflow-x-auto pb-1"
+            role="tablist"
+            aria-label="Product categories"
+          >
+            {categories.length > 0 ? (
+              categories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={category === cat}
+                  onClick={() => setCategory(cat)}
+                  className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    category === cat
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))
+            ) : loading ? (
+              <div className="flex items-center gap-2" aria-label="Loading categories">
+                {[1, 2, 3, 4].map((n) => (
+                  <div
+                    key={n}
+                    className="h-[40px] w-24 rounded-lg bg-slate-100 dark:bg-zinc-800 animate-pulse shrink-0"
+                  />
+                ))}
+              </div>
+            ) : !error ? (
+              <span className="text-xs text-slate-500 dark:text-zinc-400 py-2">
+                No active product categories available.
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -1177,9 +1371,13 @@ export function CustomerView({
         ) : products.length === 0 ? (
           <div className="p-8 text-center bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl space-y-3">
             <p className="text-sm font-medium text-slate-600 dark:text-zinc-400">
-              {query.trim() || category !== 'all'
-                ? 'No spare parts matched your search in Google Sheets.'
-                : 'No products returned by Google Sheets.'}
+              {query.trim()
+                ? category
+                  ? `No spare parts matched your search in ${category}.`
+                  : 'No spare parts matched your search in Google Sheets.'
+                : category
+                  ? `No active products found in ${category}.`
+                  : 'No active products returned by Google Sheets.'}
             </p>
             {query.trim() ? (
               <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1196,21 +1394,12 @@ export function CustomerView({
                   type="button"
                   onClick={() => {
                     setQuery('');
-                    setCategory('all');
                   }}
                   className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold cursor-pointer"
                 >
                   Reset Search
                 </button>
               </div>
-            ) : category !== 'all' ? (
-              <button
-                type="button"
-                onClick={() => setCategory('all')}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold cursor-pointer"
-              >
-                Show All Categories
-              </button>
             ) : (
               <button
                 type="button"
@@ -1282,10 +1471,13 @@ export function CustomerView({
 
                     <div className="text-right shrink-0">
                       <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                        ₹{item.retailPrice.toFixed(2)}
+                        {formatInr(item.retailPrice)}
+                      </div>
+                      <div className="text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
+                        Retail Price
                       </div>
                       <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                        MRP ₹{item.mrp.toFixed(2)}
+                        MRP {formatInr(item.mrp)}
                       </div>
                     </div>
                   </div>
@@ -1330,7 +1522,7 @@ export function CustomerView({
                     <div className="text-right text-xs font-mono tabular-nums">
                       {qty > 0 ? (
                         <span className="font-bold text-emerald-700 dark:text-emerald-400">
-                          Selected: {qty}
+                          Selected: {qty} · {formatInr(qty * item.retailPrice)}
                         </span>
                       ) : isOut ? (
                         <span className="text-slate-400 dark:text-zinc-500 font-sans">
@@ -1354,6 +1546,8 @@ export function CustomerView({
         onUpdateQty={updateQty}
         onClose={() => setDetailProduct(null)}
       />
+      <EmailLeadPopup />
+      <CustomerEnquiryModal isOpen={showEnquiryModal} onClose={() => setShowEnquiryModal(false)} />
     </div>
   );
 }

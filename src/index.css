@@ -15,3 +15,29 @@
     font-variant-numeric: tabular-nums;
   }
 }
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #kms-printable-invoice,
+  #kms-printable-invoice * {
+    visibility: visible !important;
+  }
+  #kms-printable-invoice {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 16px !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
+

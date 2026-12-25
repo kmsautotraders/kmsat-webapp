@@ -2,19 +2,22 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  Loader2,
   Maximize2,
   Minus,
   Package,
   Plus,
+  RefreshCw,
   RotateCcw,
   XCircle,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { CustomerProduct } from '../types';
-import { getProductImageCandidates } from './ProductThumb';
+import { formatInr } from '../utils/currency';
+import { useProductImageLoader } from './ProductThumb';
 
 interface CustomerProductDetailModalProps {
   product: CustomerProduct | null;
@@ -33,7 +36,6 @@ export function CustomerProductDetailModal({
   onUpdateQty,
   onClose,
 }: CustomerProductDetailModalProps) {
-  const [candidateIdx, setCandidateIdx] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -41,15 +43,18 @@ export function CustomerProductDetailModal({
   const movedRef = useRef(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const candidates = useMemo(
-    () => (product ? getProductImageCandidates(product.imageUrl) : []),
-    [product]
-  );
-  const activeSrc = candidates[candidateIdx] || '';
+  const {
+    activeSrc,
+    hasSource,
+    isLoading,
+    isFailed,
+    handleLoad,
+    handleError,
+    retry,
+  } = useProductImageLoader(product?.imageUrl);
 
-  // Reset image fallback, zoom, and pan whenever the selected product changes
+  // Reset zoom and pan whenever the selected product changes
   useEffect(() => {
-    setCandidateIdx(0);
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setIsDragging(false);
@@ -209,20 +214,31 @@ export function CustomerProductDetailModal({
                 }`}
               >
                 {activeSrc ? (
-                  <img
-                    key={activeSrc}
-                    src={activeSrc}
-                    alt={product.productName}
-                    referrerPolicy="no-referrer"
-                    draggable={false}
-                    onError={() => setCandidateIdx((prev) => prev + 1)}
-                    style={{
-                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-                    }}
-                    className={`w-full h-full object-contain p-4 sm:p-6 ${
-                      isDragging ? '' : 'transition-transform duration-200 ease-out'
-                    }`}
-                  />
+                  <>
+                    <img
+                      key={activeSrc}
+                      src={activeSrc}
+                      alt={product.productName}
+                      loading="eager"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      draggable={false}
+                      onLoad={handleLoad}
+                      onError={handleError}
+                      style={{
+                        transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                      }}
+                      className={`w-full h-full object-contain p-4 sm:p-6 ${
+                        isDragging ? '' : 'transition-transform duration-200 ease-out'
+                      } ${isLoading ? 'opacity-0' : 'opacity-100'}`}
+                    />
+                    {isLoading && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs font-semibold text-slate-500 dark:text-zinc-400">
+                        <Loader2 className="w-7 h-7 animate-spin text-[#065295] dark:text-sky-400" />
+                        <span>Loading product photo...</span>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="flex flex-col items-center justify-center text-center px-6 py-12 text-slate-400 dark:text-zinc-500 space-y-3">
                     <div className="w-20 h-20 rounded-2xl bg-slate-100 dark:bg-zinc-800 flex items-center justify-center">
@@ -235,11 +251,29 @@ export function CustomerProductDetailModal({
                       <p className="text-xs font-mono text-slate-400 dark:text-zinc-500">
                         {product.sku}
                       </p>
+                      {hasSource && isFailed && (
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400 max-w-xs mx-auto pt-1">
+                          Ensure the Google Drive file permission is set to &ldquo;Anyone with the link&rdquo; or deploy the latest Apps Script template.
+                        </p>
+                      )}
                     </div>
+                    {hasSource && isFailed && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          retry();
+                        }}
+                        className="min-h-[40px] px-4 rounded-xl border border-[#065295]/30 text-[#065295] dark:text-sky-400 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Photo</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
-                {activeSrc && (
+                {activeSrc && !isLoading && (
                   <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between text-[11px] font-semibold">
                     <span className="px-2.5 py-1 rounded-lg bg-[#065295]/90 text-white shadow-sm">
                       {zoom > 1 ? 'Drag to inspect · Tap to reset' : 'Tap image to zoom 2×'}
@@ -342,7 +376,7 @@ export function CustomerProductDetailModal({
                       Retail Price
                     </div>
                     <div className="mt-1 text-3xl sm:text-4xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight">
-                      ₹{product.retailPrice.toFixed(2)}
+                      {formatInr(product.retailPrice)}
                     </div>
                   </div>
 
@@ -358,13 +392,13 @@ export function CustomerProductDetailModal({
                             : 'text-slate-800 dark:text-zinc-200'
                         }`}
                       >
-                        ₹{product.mrp.toFixed(2)}
+                        {formatInr(product.mrp)}
                       </span>
                     </div>
 
                     {hasMrpSavings && (
                       <div className="text-xs font-bold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
-                        Save ₹{savingsAmount.toFixed(2)} ({savingsPercent}% off)
+                        Save {formatInr(savingsAmount)} ({savingsPercent}% off)
                       </div>
                     )}
                   </div>
@@ -421,7 +455,7 @@ export function CustomerProductDetailModal({
                       {isOut
                         ? 'Currently unavailable for ordering'
                         : qty > 0
-                        ? `${qty} selected · ₹${(qty * product.retailPrice).toFixed(2)}`
+                        ? `${qty} selected · ${formatInr(qty * product.retailPrice)}`
                         : 'Add quantity to include in order request'}
                     </div>
                   </div>

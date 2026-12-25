@@ -2,14 +2,19 @@ import crypto from 'crypto';
 import { atomicWriteJsonFile, validateAndNormalizeAppsScriptUrl } from './appsScriptSettings.ts';
 
 export type AppsScriptAuthRole = 'OWNER' | 'MECHANIC';
+export type AppsScriptSessionStatus = 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED';
 
 export interface PersistedAppsScriptSession {
   urlKey: string;
   role: AppsScriptAuthRole;
   username: string;
+  portalUsername?: string;
+  portalUserId?: string;
   tokenCipher: string;
   issuedAt: string;
   expiresAt: number;
+  expired?: boolean;
+  expiredAt?: number;
 }
 
 export interface StoreWithAppsScriptSessions {
@@ -28,7 +33,8 @@ export function getNormalizedAppsScriptKey(rawUrl: string): string {
   }
   try {
     const parsed = new URL(trimmed);
-    return `${parsed.origin}${parsed.pathname}`;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '') || parsed.pathname;
+    return `${parsed.origin}${cleanPath}`;
   } catch {
     return trimmed;
   }
@@ -43,8 +49,14 @@ export function extractAppsScriptTokenExpiry(token: string, now = Date.now()): n
       const jsonStr = Buffer.from(payloadPart, 'base64url').toString('utf8');
       const parsed = JSON.parse(jsonStr) as { exp?: unknown };
       const expNum = Number(parsed?.exp);
-      if (Number.isFinite(expNum) && expNum > now) {
-        return Math.max(now + 60_000, expNum - EXPIRY_SAFETY_MARGIN_MS);
+      if (Number.isFinite(expNum) && expNum > 0) {
+        if (expNum <= now) {
+          return expNum;
+        }
+        if (expNum - now <= EXPIRY_SAFETY_MARGIN_MS) {
+          return expNum;
+        }
+        return expNum - EXPIRY_SAFETY_MARGIN_MS;
       }
     } catch {
       // Opaque non-JWT token format: fall back to standard session TTL
@@ -124,6 +136,8 @@ export function persistAppsScriptSessionToken<T extends StoreWithAppsScriptSessi
   loadLatestStore: () => T;
   rawUrl: string;
   username: string;
+  portalUsername?: string;
+  portalUserId?: string;
   role: AppsScriptAuthRole;
   token: string;
   encryptionSecret: string;
@@ -132,30 +146,43 @@ export function persistAppsScriptSessionToken<T extends StoreWithAppsScriptSessi
   const urlKey = getNormalizedAppsScriptKey(opts.rawUrl);
   const cleanToken = String(opts.token || '').trim();
   const cleanUser = String(opts.username || '').trim().toLowerCase() || (opts.role === 'OWNER' ? 'owner' : 'mechanic');
+  const cleanPortalUser = String(opts.portalUsername || '').trim().toLowerCase();
+  const cleanPortalUserId = String(opts.portalUserId || '').trim();
   if (!urlKey || !cleanToken) return null;
   const embeddedRole = extractAppsScriptTokenRole(cleanToken);
   if (opts.role === 'MECHANIC' && embeddedRole === 'OWNER') {
     throw new Error('Security policy violation: Mechanic session cannot store an Owner token.');
   }
+  if (opts.role === 'OWNER' && embeddedRole === 'MECHANIC') {
+    throw new Error('Security policy violation: Owner session cannot store a Mechanic token.');
+  }
 
   const now = opts.now ?? Date.now();
+  const expiresAt = extractAppsScriptTokenExpiry(cleanToken, now);
+  if (expiresAt <= now) {
+    throw new Error('Apps Script session token is already expired.');
+  }
+
   const entry: PersistedAppsScriptSession = {
     urlKey,
     role: opts.role,
     username: cleanUser,
+    ...(cleanPortalUser ? { portalUsername: cleanPortalUser } : {}),
+    ...(cleanPortalUserId ? { portalUserId: cleanPortalUserId } : {}),
     tokenCipher: sealAppsScriptToken(cleanToken, opts.encryptionSecret),
     issuedAt: new Date(now).toISOString(),
-    expiresAt: extractAppsScriptTokenExpiry(cleanToken, now),
+    expiresAt,
+    expired: false,
   };
 
   const latest = opts.loadLatestStore();
   const existing = Array.isArray(latest.APPS_SCRIPT_SESSIONS) ? latest.APPS_SCRIPT_SESSIONS : [];
   const filtered = existing.filter((item) => {
-    if (!item || Number(item.expiresAt) <= now) return false;
-    if (item.urlKey !== urlKey) return true;
+    if (!item) return false;
+    if (item.urlKey !== urlKey) return Number(item.expiresAt) > now && !item.expired;
     if (opts.role === 'OWNER' && item.role === 'OWNER') return false;
     if (item.role === opts.role && item.username.toLowerCase() === cleanUser) return false;
-    return true;
+    return Number(item.expiresAt) > now && !item.expired;
   });
 
   const nextStore: T = {
@@ -166,6 +193,56 @@ export function persistAppsScriptSessionToken<T extends StoreWithAppsScriptSessi
   return entry;
 }
 
+export function markPersistedAppsScriptSessionExpired<T extends StoreWithAppsScriptSessions>(opts: {
+  storePath: string;
+  loadLatestStore: () => T;
+  rawUrl: string;
+  role: AppsScriptAuthRole;
+  username?: string;
+  now?: number;
+}): void {
+  const urlKey = getNormalizedAppsScriptKey(opts.rawUrl);
+  if (!urlKey) return;
+  const now = opts.now ?? Date.now();
+  const cleanUser = String(opts.username || '').trim().toLowerCase();
+  const latest = opts.loadLatestStore();
+  const existing = Array.isArray(latest.APPS_SCRIPT_SESSIONS) ? latest.APPS_SCRIPT_SESSIONS : [];
+
+  let updatedAny = false;
+  const next = existing.map((item) => {
+    if (!item) return item;
+    if (item.urlKey !== urlKey || item.role !== opts.role) return item;
+    if (cleanUser && item.username.toLowerCase() !== cleanUser) return item;
+    updatedAny = true;
+    return {
+      ...item,
+      tokenCipher: '',
+      expired: true,
+      expiredAt: now,
+      expiresAt: Math.min(Number(item.expiresAt || now), now),
+    };
+  });
+
+  if (!updatedAny) {
+    next.unshift({
+      urlKey,
+      role: opts.role,
+      username: cleanUser || (opts.role === 'OWNER' ? 'owner' : 'mechanic'),
+      tokenCipher: '',
+      issuedAt: new Date(now).toISOString(),
+      expiresAt: now,
+      expired: true,
+      expiredAt: now,
+    });
+  }
+
+  const nextStore: T = {
+    ...latest,
+    APPS_SCRIPT_SESSIONS: next.slice(0, 25),
+  };
+  atomicWriteJsonFile(opts.storePath, nextStore);
+}
+
 export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessions>(opts: {
   store: T;
   rawUrl: string;
@@ -174,7 +251,14 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
   encryptionSecret: string;
   allowOwnerFallback?: boolean;
   now?: number;
-}): { token: string; username: string; role: AppsScriptAuthRole; expiresAt: number } | null {
+}): {
+  token: string;
+  username: string;
+  portalUsername?: string;
+  portalUserId?: string;
+  role: AppsScriptAuthRole;
+  expiresAt: number;
+} | null {
   const urlKey = getNormalizedAppsScriptKey(opts.rawUrl);
   if (!urlKey) return null;
 
@@ -183,16 +267,22 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
   const cleanUser = String(opts.username || '').trim().toLowerCase();
 
   const tryDecrypt = (candidate: PersistedAppsScriptSession | undefined, enforceNotOwner = false) => {
-    if (!candidate) return null;
+    if (!candidate || candidate.expired || !candidate.tokenCipher) return null;
     if (candidate.urlKey !== urlKey || Number(candidate.expiresAt) <= now) return null;
     const token = unsealAppsScriptToken(candidate.tokenCipher, opts.encryptionSecret);
     if (!token) return null;
-    if (enforceNotOwner && extractAppsScriptTokenRole(token) === 'OWNER') {
+    const embeddedRole = extractAppsScriptTokenRole(token);
+    if (enforceNotOwner && embeddedRole === 'OWNER') {
+      return null;
+    }
+    if (opts.role === 'OWNER' && embeddedRole === 'MECHANIC') {
       return null;
     }
     return {
       token,
       username: candidate.username,
+      ...(candidate.portalUsername ? { portalUsername: candidate.portalUsername } : {}),
+      ...(candidate.portalUserId ? { portalUserId: candidate.portalUserId } : {}),
       role: candidate.role,
       expiresAt: candidate.expiresAt,
     };
@@ -278,24 +368,74 @@ export function getPersistedAppsScriptSessionStatus<T extends StoreWithAppsScrip
   username?: string;
   encryptionSecret: string;
   now?: number;
-}): { active: boolean; username: string; role: AppsScriptAuthRole | ''; expiresAt: number; urlKey: string } {
+}): {
+  status: AppsScriptSessionStatus;
+  active: boolean;
+  expired: boolean;
+  username: string;
+  portalUsername: string;
+  role: AppsScriptAuthRole | '';
+  expiresAt: number;
+  expiredAt: number;
+  urlKey: string;
+} {
   const urlKey = getNormalizedAppsScriptKey(opts.rawUrl);
+  const now = opts.now ?? Date.now();
   const found = readPersistedAppsScriptToken({
     store: opts.store,
     rawUrl: opts.rawUrl,
     role: opts.role,
     username: opts.username,
     encryptionSecret: opts.encryptionSecret,
-    now: opts.now,
+    now,
   });
-  if (!found) {
-    return { active: false, username: '', role: '', expiresAt: 0, urlKey };
+  if (found) {
+    return {
+      status: 'AUTHENTICATED',
+      active: true,
+      expired: false,
+      username: found.username,
+      portalUsername: found.portalUsername || '',
+      role: found.role,
+      expiresAt: found.expiresAt,
+      expiredAt: 0,
+      urlKey,
+    };
   }
+
+  const list = Array.isArray(opts.store.APPS_SCRIPT_SESSIONS) ? opts.store.APPS_SCRIPT_SESSIONS : [];
+  const cleanUser = String(opts.username || '').trim().toLowerCase();
+  const expiredMatch = list.find(
+    (s) =>
+      s &&
+      s.urlKey === urlKey &&
+      s.role === opts.role &&
+      (!cleanUser || s.username.toLowerCase() === cleanUser) &&
+      (Boolean(s.expired) || Number(s.expiresAt) <= now)
+  );
+  if (expiredMatch) {
+    return {
+      status: 'EXPIRED',
+      active: false,
+      expired: true,
+      username: expiredMatch.username,
+      portalUsername: expiredMatch.portalUsername || '',
+      role: expiredMatch.role,
+      expiresAt: Number(expiredMatch.expiresAt || 0),
+      expiredAt: Number(expiredMatch.expiredAt || expiredMatch.expiresAt || now),
+      urlKey,
+    };
+  }
+
   return {
-    active: true,
-    username: found.username,
-    role: found.role,
-    expiresAt: found.expiresAt,
+    status: 'NOT_AUTHENTICATED',
+    active: false,
+    expired: false,
+    username: '',
+    portalUsername: '',
+    role: '',
+    expiresAt: 0,
+    expiredAt: 0,
     urlKey,
   };
 }

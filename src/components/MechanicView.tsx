@@ -6,7 +6,9 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Clock,
   FileSpreadsheet,
+  Gift,
   History,
   LogOut,
   Minus,
@@ -17,11 +19,21 @@ import {
   Search,
   Send,
   Trash2,
+  Wallet,
   X,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { MechanicLedgerOrder, MechanicLedgerResponse, MechanicProduct, UserSession } from '../types';
+import type {
+  MechanicLedgerOrder,
+  MechanicLedgerResponse,
+  MechanicPortalLoyaltyResponse,
+  MechanicProduct,
+  UserSession,
+} from '../types';
+import { subscribePriceApproval } from '../utils/pricingSync';
+import { formatInr } from '../utils/currency';
+import { MechanicProductDetailModal } from './MechanicProductDetailModal';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 
@@ -35,6 +47,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [category, setCategory] = useState('all');
   const [categories, setCategories] = useState<string[]>([]);
   const [products, setProducts] = useState<MechanicProduct[]>([]);
+  const [detailProduct, setDetailProduct] = useState<MechanicProduct | null>(null);
   const [catalogMap, setCatalogMap] = useState<Record<string, MechanicProduct>>({});
   const [selectedQty, setSelectedQty] = useState<Record<string, number>>({});
   const [pointsRules, setPointsRules] = useState({ mechanicPointsPer100: 2, pointValueInr: 1 });
@@ -49,7 +62,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [orderNotes, setOrderNotes] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [orderResult, setOrderResult] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [activeTab, setActiveTab] = useState<'catalog' | 'orders' | 'ledger'>('catalog');
+  const [activeTab, setActiveTab] = useState<'catalog' | 'orders' | 'ledger' | 'loyalty'>('catalog');
   const [myOrders, setMyOrders] = useState<MechanicLedgerOrder[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState<string | null>(null);
@@ -59,7 +72,19 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [ledgerError, setLedgerError] = useState<string | null>(null);
   const [ledgerData, setLedgerData] = useState<MechanicLedgerResponse | null>(null);
+  const [loyaltyData, setLoyaltyData] = useState<MechanicPortalLoyaltyResponse | null>(null);
+  const [loyaltyLoading, setLoyaltyLoading] = useState(false);
+  const [loyaltyError, setLoyaltyError] = useState<string | null>(null);
+  const [loyaltyMonth, setLoyaltyMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [redeemAmountInput, setRedeemAmountInput] = useState('');
+  const [redeemNotesInput, setRedeemNotesInput] = useState('');
+  const [redeemBusy, setRedeemBusy] = useState(false);
+  const [redeemNotice, setRedeemNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isRefreshingPrices, setIsRefreshingPrices] = useState(false);
+  const [pricingVersion, setPricingVersion] = useState(1);
+  const [lastPriceUpdatedAt, setLastPriceUpdatedAt] = useState('');
+  const [priceSyncNotice, setPriceSyncNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sheetsAuthRequired, setSheetsAuthRequired] = useState(false);
   const [hasActiveSheetSession, setHasActiveSheetSession] = useState(false);
@@ -70,6 +95,8 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const forceRefreshRef = useRef(false);
+  const silentRefreshRef = useRef(false);
+  const lastPricingVersionRef = useRef(0);
 
   const mechanicAuthHeaders = useCallback(
     (includeJsonContentType = false): Record<string, string> => {
@@ -84,7 +111,13 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    const isSilent = silentRefreshRef.current;
+    silentRefreshRef.current = false;
+    if (!isSilent) {
+      setLoading(true);
+    } else {
+      setIsRefreshingPrices(true);
+    }
     setError(null);
 
     const params = new URLSearchParams();
@@ -109,7 +142,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
           throw new Error(data?.error || 'Mechanic session expired. Please sign in again.');
         }
         if (!data) {
-          throw new Error('Unable to reach Google Sheets product API (invalid server response).');
+          throw new Error('Unable to reach product API (invalid server response).');
         }
         if (!res.ok || !data.ok) {
           if (active) {
@@ -117,17 +150,32 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             setSheetsAuthRequired(needsAuth);
             setHasActiveSheetSession(Boolean(data.hasActiveSheetSession) && !needsAuth);
           }
-          throw new Error(data.error || 'Failed to load mechanic catalog from Google Sheets.');
+          throw new Error(data.error || 'Failed to load mechanic catalog.');
         }
         if (active) {
-          setSheetsAuthRequired(false);
-          setHasActiveSheetSession(true);
+          setSheetsAuthRequired(Boolean(data.sheetsAuthRequired));
+          setHasActiveSheetSession(Boolean(data.hasActiveSheetSession ?? true));
           setSheetAuthError(null);
         }
         return data;
       })
       .then((data) => {
         if (!active) return;
+        const incomingVersion = Number(data.pricingVersion || 0);
+        if (incomingVersion > 0 && incomingVersion < lastPricingVersionRef.current) {
+          return;
+        }
+        if (incomingVersion > 0) {
+          if (lastPricingVersionRef.current > 0 && incomingVersion > lastPricingVersionRef.current) {
+            setPriceSyncNotice(`Latest approved Mechanic trade rates synced (v${incomingVersion}).`);
+          }
+          lastPricingVersionRef.current = incomingVersion;
+          setPricingVersion(incomingVersion);
+        }
+        if (data.lastPriceUpdatedAt) {
+          setLastPriceUpdatedAt(String(data.lastPriceUpdatedAt));
+        }
+
         const list: MechanicProduct[] = Array.isArray(data.products) ? data.products : [];
         setProducts(list);
         setCategories(Array.isArray(data.categories) ? data.categories : []);
@@ -148,8 +196,8 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         if (data.myPhone) {
           setContactPhone((prev) => prev || String(data.myPhone));
         }
-        setCatalogMap(() => {
-          const next: Record<string, MechanicProduct> = {};
+        setCatalogMap((prev) => {
+          const next: Record<string, MechanicProduct> = { ...prev };
           for (const p of list) {
             next[p.productId] = p;
           }
@@ -158,19 +206,65 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       })
       .catch((err) => {
         if (!active) return;
-        setProducts([]);
-        setCategories([]);
-        setCatalogMap({});
-        setError(err instanceof Error ? err.message : 'Unable to connect to Google Sheets product API.');
+        if (!isSilent) {
+          setProducts([]);
+          setCategories([]);
+          setCatalogMap({});
+          setError(err instanceof Error ? err.message : 'Unable to connect to product API.');
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setIsRefreshingPrices(false);
+        }
       });
 
     return () => {
       active = false;
     };
   }, [query, category, mechanicAuthHeaders, retryTick, onLogout]);
+
+  const checkForNewerPrices = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pricing/version', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const serverVersion = Number(data?.pricingVersion || 0);
+      if (serverVersion > lastPricingVersionRef.current) {
+        silentRefreshRef.current = true;
+        setRetryTick((t) => t + 1);
+      }
+    } catch {
+      // Ignore transient version check failure
+    }
+  }, []);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void checkForNewerPrices();
+    }, 30000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForNewerPrices();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const unsubscribe = subscribePriceApproval((payload) => {
+      if (payload.pricingVersion > lastPricingVersionRef.current) {
+        silentRefreshRef.current = true;
+        setRetryTick((t) => t + 1);
+      }
+    });
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+    };
+  }, [checkForNewerPrices]);
 
   const fetchMechanicOrders = useCallback(async () => {
     setOrdersLoading(true);
@@ -229,6 +323,75 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
     fetchMechanicLedger();
   }, [activeTab, fetchMechanicLedger]);
 
+  const fetchMechanicLoyalty = useCallback(async () => {
+    setLoyaltyLoading(true);
+    setLoyaltyError(null);
+    try {
+      const res = await fetch(`/api/mechanic/loyalty?month=${encodeURIComponent(loyaltyMonth)}`, {
+        headers: mechanicAuthHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = (await res.json()) as MechanicPortalLoyaltyResponse & { error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not load loyalty & reward summary.');
+      }
+      setLoyaltyData(data);
+    } catch (err) {
+      setLoyaltyError(err instanceof Error ? err.message : 'Unable to load loyalty benefits.');
+    } finally {
+      setLoyaltyLoading(false);
+    }
+  }, [loyaltyMonth, mechanicAuthHeaders, onLogout]);
+
+  useEffect(() => {
+    void fetchMechanicLoyalty();
+  }, [fetchMechanicLoyalty]);
+
+  async function handleSubmitRedeemRequest(e: FormEvent) {
+    e.preventDefault();
+    const amount = Number(redeemAmountInput);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setRedeemNotice({ type: 'err', text: 'Enter a valid wallet amount greater than ₹0.' });
+      return;
+    }
+    setRedeemBusy(true);
+    setRedeemNotice(null);
+    try {
+      const res = await fetch('/api/mechanic/wallet/redeem-request', {
+        method: 'POST',
+        headers: mechanicAuthHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          amount,
+          notes: redeemNotesInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not submit wallet redemption request.');
+      }
+      setRedeemNotice({
+        type: 'ok',
+        text: `Redemption request for ${formatInr(amount)} submitted for Owner approval.`,
+      });
+      setRedeemAmountInput('');
+      setRedeemNotesInput('');
+      void fetchMechanicLoyalty();
+    } catch (err) {
+      setRedeemNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to submit redemption request.',
+      });
+    } finally {
+      setRedeemBusy(false);
+    }
+  }
+
   async function handleSendMechanicOrder() {
     if (selection.itemCount === 0 && !orderNotes.trim()) {
       setOrderResult({ type: 'err', text: 'Please select spare parts or enter order notes first.' });
@@ -257,7 +420,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       const o = data.order;
       setOrderResult({
         type: 'ok',
-        text: `Mechanic Order ${o.orderNo} sent to Owner (Trade Total ₹${Number(o.totalAmount).toFixed(2)} · +${o.estimatedPoints} pts on billing).`,
+        text: `Mechanic Order ${o.orderNo} sent to Owner (Trade Total ${formatInr(Number(o.totalAmount))} · +${o.estimatedPoints} pts on billing).`,
       });
       setSelectedQty({});
       setShowBreakdown(false);
@@ -518,6 +681,18 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             <History className="w-4 h-4" />
             Ledger
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('loyalty')}
+            className={`min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'loyalty'
+                ? 'bg-emerald-700 text-white'
+                : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <Gift className="w-4 h-4" />
+            Monthly Rewards &amp; Loyalty Benefits
+          </button>
         </div>
       </header>
 
@@ -613,7 +788,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
 
                         <div className="text-left sm:text-right font-mono tabular-nums shrink-0">
                           <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
-                            {ord.totalAmount > 0 ? `₹${ord.totalAmount.toFixed(2)}` : 'Enquiry Note'}
+                            {ord.totalAmount > 0 ? formatInr(ord.totalAmount) : 'Enquiry Note'}
                           </div>
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
                             {ord.itemsCount} item{ord.itemsCount === 1 ? '' : 's'}
@@ -634,7 +809,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                                 <span className="font-mono text-slate-500 dark:text-zinc-400">({it.sku})</span>
                               </span>
                               <span className="font-mono tabular-nums shrink-0 text-slate-700 dark:text-zinc-300">
-                                {it.quantity} × ₹{it.unitPrice.toFixed(2)} = ₹{it.lineTotal.toFixed(2)}
+                                {it.quantity} × {formatInr(it.unitPrice)} = {formatInr(it.lineTotal)}
                               </span>
                             </div>
                           ))}
@@ -736,11 +911,11 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                       Total Trade Spend
                     </div>
                     <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-                      ₹{ledgerData.summary.totalSpend.toFixed(2)}
+                      {formatInr(ledgerData.summary.totalSpend)}
                     </div>
                     {ledgerData.summary.creditSpend > 0 && (
                       <div className="text-[11px] font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-0.5">
-                        Credit: ₹{ledgerData.summary.creditSpend.toFixed(2)}
+                        Credit: {formatInr(ledgerData.summary.creditSpend)}
                       </div>
                     )}
                   </div>
@@ -757,7 +932,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                       Points Reward Value
                     </div>
                     <div className="text-xl font-extrabold font-mono tabular-nums mt-1">
-                      ₹{ledgerData.summary.rewardValueInr.toFixed(0)}
+                      {formatInr(ledgerData.summary.rewardValueInr)}
                     </div>
                   </div>
                 </div>
@@ -859,7 +1034,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                               <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
                                 <div className="text-left sm:text-right font-mono tabular-nums">
                                   <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
-                                    ₹{tx.totalAmount.toFixed(2)}
+                                    {formatInr(tx.totalAmount)}
                                   </div>
                                   <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
                                     +{tx.pointsEarned} pts
@@ -892,7 +1067,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                                       <span className="font-mono text-slate-500 dark:text-zinc-400">({it.sku})</span>
                                     </span>
                                     <span className="font-mono tabular-nums shrink-0 text-slate-700 dark:text-zinc-300">
-                                      {it.quantity} × ₹{it.unitPrice.toFixed(2)} = ₹{it.lineTotal.toFixed(2)}
+                                      {it.quantity} × {formatInr(it.unitPrice)} = {formatInr(it.lineTotal)}
                                     </span>
                                   </div>
                                 ))}
@@ -926,7 +1101,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                           </div>
                           <div className="text-right font-mono tabular-nums shrink-0">
                             <div className="font-bold">
-                              {ord.totalAmount > 0 ? `₹${ord.totalAmount.toFixed(2)}` : 'Order Note'}
+                              {ord.totalAmount > 0 ? formatInr(ord.totalAmount) : 'Order Note'}
                             </div>
                             <div className="text-slate-500 dark:text-zinc-400">
                               {ord.itemsCount} item{ord.itemsCount === 1 ? '' : 's'}
@@ -955,7 +1130,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                   My Mechanic Loyalty Points
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                  Earned from billed KMS Auto Traders mechanic invoices ({pointsRules.mechanicPointsPer100} pts per ₹100 · 1 pt = ₹{pointsRules.pointValueInr}).
+                  Earned from billed KMS Auto Traders mechanic invoices ({pointsRules.mechanicPointsPer100} pts per ₹100.00 · 1 pt = {formatInr(pointsRules.pointValueInr)}).
                 </p>
               </div>
             </div>
@@ -970,7 +1145,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
               <div>
                 <div className="text-[11px] text-slate-500 dark:text-zinc-400">Reward Value</div>
                 <div className="text-lg font-extrabold font-mono tabular-nums">
-                  ₹{myPoints.rewardValueInr.toFixed(0)}
+                  {formatInr(myPoints.rewardValueInr)}
                 </div>
               </div>
               <div>
@@ -979,6 +1154,28 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                   {myPoints.ordersCount}
                 </div>
               </div>
+              {loyaltyData && (
+                <div className="col-span-3 pt-2 border-t border-slate-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-slate-700 dark:text-zinc-200">
+                      {loyaltyData.summary.currentSlab
+                        ? `${loyaltyData.summary.currentSlab.label} (${loyaltyData.summary.currentDiscountPct}% Auto Inv. Disc)`
+                        : 'Loyalty Slab: Qualification Pending'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                      Wallet: {formatInr(loyaltyData.summary.approvedWalletBalance)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('loyalty')}
+                    className="text-emerald-700 dark:text-emerald-400 font-bold underline cursor-pointer"
+                  >
+                    View Rewards &amp; Slabs →
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -1032,7 +1229,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-zinc-800 p-3.5">
               <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">Trade Value Total</div>
               <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
-                ₹{selection.totalValue.toFixed(2)}
+                {formatInr(selection.totalValue)}
               </div>
             </div>
             <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 p-3.5">
@@ -1047,10 +1244,10 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200/80 dark:border-zinc-800 p-3.5">
               <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">Trade Margin vs MRP</div>
               <div className="text-xl font-extrabold font-mono tabular-nums mt-0.5">
-                ₹{selection.mrpSavings.toFixed(0)}
+                {formatInr(selection.mrpSavings)}
                 {selection.rewardValueInr > 0 && (
                   <span className="text-[11px] font-normal text-emerald-700 dark:text-emerald-400 ml-1.5">
-                    (+₹{selection.rewardValueInr.toFixed(0)} pts)
+                    (+{formatInr(selection.rewardValueInr)} pts)
                   </span>
                 )}
               </div>
@@ -1064,11 +1261,11 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                   <div className="min-w-0">
                     <span className="font-bold text-slate-900 dark:text-white">{product.productName}</span>
                     <span className="text-slate-500 dark:text-zinc-400 font-mono ml-2">
-                      {qty} × ₹{product.mechanicPrice.toFixed(2)}
+                      {qty} × Mech {formatInr(product.mechanicPrice)} (Retail {formatInr(product.retailPrice)} · MRP {formatInr(product.mrp)})
                     </span>
                   </div>
                   <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums font-bold">
-                    <span>₹{lineTotal.toFixed(2)}</span>
+                    <span>{formatInr(lineTotal)}</span>
                     <button
                       type="button"
                       onClick={() => updateQty(product, 0)}
@@ -1186,16 +1383,40 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
             </div>
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || isRefreshingPrices}
               onClick={() => {
                 forceRefreshRef.current = true;
                 setRetryTick((t) => t + 1);
               }}
               className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh Photos &amp; Rates
+              <RefreshCw className={`w-3.5 h-3.5 ${(loading || isRefreshingPrices) ? 'animate-spin' : ''}`} />
+              Refresh Prices
             </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Current Pricing Version: v{pricingVersion}
+              </span>
+              {lastPriceUpdatedAt && (
+                <span>· Last Price Updated: {new Date(lastPriceUpdatedAt).toLocaleString()}</span>
+              )}
+            </div>
+            {priceSyncNotice && (
+              <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-semibold">
+                <span>{priceSyncNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setPriceSyncNotice(null)}
+                  className="underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1360,7 +1581,17 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
               return (
                 <article
                   key={item.productId}
-                  className={`bg-white dark:bg-zinc-900 border rounded-2xl p-5 space-y-4 transition-colors ${
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View details for ${item.productName}`}
+                  onClick={() => setDetailProduct(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDetailProduct(item);
+                    }
+                  }}
+                  className={`bg-white dark:bg-zinc-900 border rounded-2xl p-5 space-y-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#065295] ${
                     qty > 0
                       ? 'border-emerald-600 dark:border-emerald-500'
                       : 'border-slate-200 dark:border-zinc-800'
@@ -1412,26 +1643,28 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                       ) : (
                         <>
                           <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                            ₹{item.mechanicPrice.toFixed(2)}
+                            {formatInr(item.mechanicPrice)}
                           </div>
                           <div className="text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
-                            Special Mechanic Rate
+                            Mechanic Price
                           </div>
                         </>
                       )}
-                      {typeof item.retailPrice === 'number' && item.retailPrice > 0 && (
-                        <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-zinc-300">
-                          Retail ₹{item.retailPrice.toFixed(2)}
-                        </div>
-                      )}
+                      <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+                        Retail {formatInr(item.retailPrice)}
+                      </div>
                       <div className="text-xs font-mono tabular-nums text-slate-400 dark:text-zinc-500">
-                        MRP ₹{item.mrp.toFixed(2)}
+                        MRP {formatInr(item.mrp)}
                       </div>
                     </div>
                   </div>
 
                   {/* Quantity Select & Trade Value Row */}
-                  <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    className="pt-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3"
+                  >
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1466,7 +1699,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
                     <div className="text-right text-xs font-mono tabular-nums">
                       {qty > 0 ? (
                         <div className="font-bold text-slate-900 dark:text-white">
-                          Trade Value: <span className="text-emerald-700 dark:text-emerald-400">₹{lineValue.toFixed(2)}</span>
+                          Trade Value: <span className="text-emerald-700 dark:text-emerald-400">{formatInr(lineValue)}</span>
                         </div>
                       ) : (
                         <span className="text-slate-400 dark:text-zinc-500 font-sans">
@@ -1482,7 +1715,383 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
         )}
         </>
         )}
+        {activeTab === 'loyalty' && (
+          <div className="space-y-6">
+            <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold flex items-center gap-2">
+                    <Gift className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                    Monthly Rewards &amp; Loyalty Benefits
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Part A: Automatic Slab Discount on Invoices · Part B: Month-End Reward Wallet &amp; Credit Notes
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="month"
+                    value={loyaltyMonth}
+                    onChange={(e) => setLoyaltyMonth(e.target.value)}
+                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={loyaltyLoading}
+                    onClick={() => void fetchMechanicLoyalty()}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loyaltyLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+              </div>
+
+              {loyaltyError && (
+                <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs font-semibold text-red-700 dark:text-red-300">
+                  {loyaltyError}
+                </div>
+              )}
+
+              {loyaltyData && (
+                <>
+                  {loyaltyData.summary.nextExpiringAmount > 0 && loyaltyData.summary.nextExpiringAt && (
+                    <div className="p-3.5 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2.5">
+                      <Clock className="w-4 h-4 shrink-0 text-amber-600" />
+                      <span>
+                        <span className="font-bold">Reward Expiry Alert:</span> {formatInr(loyaltyData.summary.nextExpiringAmount)} in your wallet expires on{' '}
+                        <span className="font-mono font-bold">{new Date(loyaltyData.summary.nextExpiringAt).toLocaleDateString()}</span>. Redeem against your upcoming invoices before expiry.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
+                    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950 p-4">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                        Current Month Net Purchases
+                      </div>
+                      <div className="text-xl font-extrabold font-mono tabular-nums mt-1">
+                        {formatInr(loyaltyData.summary.monthlyPurchaseTotal)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {loyaltyData.summary.invoiceCount} finalized invoice{loyaltyData.summary.invoiceCount === 1 ? '' : 's'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950 p-4">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                        Qualifying Slab &amp; Invoice Discount
+                      </div>
+                      <div className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                        {loyaltyData.summary.currentSlab ? loyaltyData.summary.currentSlab.label : 'No Slab Yet'} ({loyaltyData.summary.currentDiscountPct}%)
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Saved this month: {formatInr(loyaltyData.summary.invoiceDiscountSavedThisMonth)}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950 p-4">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                        Next Slab Target
+                      </div>
+                      <div className="text-xl font-extrabold font-mono tabular-nums mt-1">
+                        {loyaltyData.summary.nextSlab
+                          ? formatInr(loyaltyData.summary.nextSlab.minPurchase)
+                          : 'Top Tier Unlocked'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {loyaltyData.summary.nextSlab
+                          ? `${formatInr(loyaltyData.summary.amountNeededForNextSlab)} more needed for ${loyaltyData.summary.nextSlab.label}`
+                          : 'Maximum slab benefits active'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950 p-4">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                        Pending Month-End Reward ({loyaltyData.summary.monthEndRewardPct}%)
+                      </div>
+                      <div className="text-xl font-extrabold font-mono tabular-nums text-blue-700 dark:text-blue-400 mt-1">
+                        {formatInr(loyaltyData.summary.pendingMonthEndReward)}
+                      </div>
+                      <div className="text-[11px] font-semibold mt-0.5">
+                        Status: {loyaltyData.summary.monthApprovalStatus}
+                        {loyaltyData.summary.creditNoteNumber ? ` · CN ${loyaltyData.summary.creditNoteNumber}` : ''}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/25 p-4 col-span-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                            <Wallet className="w-3.5 h-3.5" />
+                            Approved Reward Wallet Balance
+                          </div>
+                          <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                            {formatInr(loyaltyData.summary.approvedWalletBalance)}
+                          </div>
+                          <div className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 font-mono">
+                            Spendable: {formatInr(loyaltyData.summary.spendableWalletBalance)}
+                            {loyaltyData.summary.pendingRedemptionAmount > 0
+                              ? ` · Pending Approval: ${formatInr(loyaltyData.summary.pendingRedemptionAmount)}`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-zinc-400 max-w-xs">
+                          {loyaltyData.allowWalletWithInvoiceDiscount
+                            ? 'Wallet balance can be combined with automatic invoice slab discounts.'
+                            : 'Policy: Wallet redemption applies on invoices where instant slab discount is not stacked.'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Slab Progress Bar */}
+                  <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold">
+                      <span>Monthly Slab Progress</span>
+                      <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                        {loyaltyData.summary.progressPct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="h-3 w-full rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-600 transition-all duration-300"
+                        style={{ width: `${Math.min(100, Math.max(0, loyaltyData.summary.progressPct))}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                      {loyaltyData.summary.nextSlab
+                        ? `Purchase ${formatInr(loyaltyData.summary.amountNeededForNextSlab)} more this month to unlock ${loyaltyData.summary.nextSlab.label} (${loyaltyData.summary.nextSlab.invoiceDiscountPct}% Invoice Discount + ${loyaltyData.summary.nextSlab.monthEndRewardPct}% Month-End Reward).`
+                        : 'You have achieved the highest monthly slab tier for this month!'}
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+
+            {loyaltyData && (
+              <>
+                {/* Slab Tiers Reference + Redemption Form */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <section className="lg:col-span-7 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3">
+                    <h3 className="text-sm font-extrabold">Monthly Loyalty Slab Tiers</h3>
+                    <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead className="bg-slate-50 dark:bg-zinc-950 font-bold text-slate-600 dark:text-zinc-300 border-b border-slate-200 dark:border-zinc-800">
+                          <tr>
+                            <th className="p-2.5">Tier</th>
+                            <th className="p-2.5">Monthly Purchase Range</th>
+                            <th className="p-2.5 text-right">Auto Inv. Disc %</th>
+                            <th className="p-2.5 text-right">Month-End Reward %</th>
+                            <th className="p-2.5 text-right">Validity</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                          {loyaltyData.slabs.map((slab) => {
+                            const isCurrent = loyaltyData.summary.currentSlab?.slabId === slab.slabId;
+                            return (
+                              <tr
+                                key={slab.slabId}
+                                className={isCurrent ? 'bg-emerald-50/70 dark:bg-emerald-950/25 font-bold' : ''}
+                              >
+                                <td className="p-2.5">
+                                  {slab.label}
+                                  {isCurrent && (
+                                    <span className="ml-1.5 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-400">
+                                      (Active)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="p-2.5 font-mono">
+                                  {formatInr(slab.minPurchase)} –{' '}
+                                  {slab.maxPurchase !== null ? formatInr(slab.maxPurchase) : 'Above'}
+                                </td>
+                                <td className="p-2.5 text-right font-mono">{slab.invoiceDiscountPct}%</td>
+                                <td className="p-2.5 text-right font-mono">{slab.monthEndRewardPct}%</td>
+                                <td className="p-2.5 text-right font-mono">{slab.rewardExpiryDays}d</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <section className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3">
+                    <h3 className="text-sm font-extrabold flex items-center gap-2">
+                      <Wallet className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                      Request Wallet Redemption
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400">
+                      Submit a redemption request for Owner approval (or ask the Owner to apply your wallet directly at billing).
+                    </p>
+                    <form onSubmit={handleSubmitRedeemRequest} className="space-y-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold mb-1">
+                          Amount to Redeem (Max {formatInr(loyaltyData.summary.spendableWalletBalance)})
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="1"
+                          max={Math.max(1, loyaltyData.summary.spendableWalletBalance)}
+                          disabled={loyaltyData.summary.spendableWalletBalance <= 0 || redeemBusy}
+                          value={redeemAmountInput}
+                          onChange={(e) => setRedeemAmountInput(e.target.value)}
+                          placeholder="0.00"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold mb-1">Note (optional)</label>
+                        <input
+                          type="text"
+                          value={redeemNotesInput}
+                          onChange={(e) => setRedeemNotesInput(e.target.value)}
+                          placeholder="e.g. Apply to next spare parts invoice"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                        />
+                      </div>
+                      {redeemNotice && (
+                        <div
+                          className={`p-2.5 rounded-xl border text-xs font-semibold ${
+                            redeemNotice.type === 'ok'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+                              : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300'
+                          }`}
+                        >
+                          {redeemNotice.text}
+                        </div>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={
+                          redeemBusy ||
+                          loyaltyData.summary.spendableWalletBalance <= 0 ||
+                          loyaltyData.summary.pendingRedemptionAmount > 0
+                        }
+                        className="w-full min-h-[42px] rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {loyaltyData.summary.pendingRedemptionAmount > 0
+                          ? 'Pending Request Already Active'
+                          : redeemBusy
+                            ? 'Submitting...'
+                            : 'Submit Redemption Request'}
+                      </button>
+                    </form>
+                  </section>
+                </div>
+
+                {/* Recent Invoice Discounts */}
+                <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3">
+                  <h3 className="text-sm font-extrabold">
+                    Invoice Discounts Applied ({loyaltyMonth})
+                  </h3>
+                  {loyaltyData.invoiceDiscounts.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4 text-center">
+                      No automatic invoice slab discounts recorded for {loyaltyMonth} yet.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead className="bg-slate-50 dark:bg-zinc-950 font-bold text-slate-600 dark:text-zinc-300 border-b border-slate-200 dark:border-zinc-800">
+                          <tr>
+                            <th className="p-2.5">Invoice</th>
+                            <th className="p-2.5">Date</th>
+                            <th className="p-2.5">Slab</th>
+                            <th className="p-2.5 text-right">Gross</th>
+                            <th className="p-2.5 text-right">Inv Disc</th>
+                            <th className="p-2.5 text-right">Wallet Used</th>
+                            <th className="p-2.5 text-right">Net Final</th>
+                            <th className="p-2.5">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                          {loyaltyData.invoiceDiscounts.map((d) => (
+                            <tr key={d.discountId}>
+                              <td className="p-2.5 font-mono font-bold">{d.invoiceNo}</td>
+                              <td className="p-2.5 font-mono whitespace-nowrap">
+                                {new Date(d.createdAt).toLocaleDateString()}
+                              </td>
+                              <td className="p-2.5">{d.slabLabel} ({d.discountPct}%)</td>
+                              <td className="p-2.5 text-right font-mono">{formatInr(d.grossAmount)}</td>
+                              <td className="p-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400">
+                                {formatInr(-Math.abs(d.discountAmount))}
+                              </td>
+                              <td className="p-2.5 text-right font-mono">
+                                {d.walletRedeemedAmount > 0 ? formatInr(-Math.abs(d.walletRedeemedAmount)) : '—'}
+                              </td>
+                              <td className="p-2.5 text-right font-mono font-bold">{formatInr(d.netAmount)}</td>
+                              <td className="p-2.5 font-bold">{d.status}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                {/* Reward Wallet Ledger History */}
+                <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3">
+                  <h3 className="text-sm font-extrabold">Reward Wallet Ledger History</h3>
+                  {loyaltyData.wallet.history.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4 text-center">
+                      No wallet credits or redemptions recorded yet.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead className="bg-slate-50 dark:bg-zinc-950 font-bold text-slate-600 dark:text-zinc-300 border-b border-slate-200 dark:border-zinc-800">
+                          <tr>
+                            <th className="p-2.5">Date</th>
+                            <th className="p-2.5">Type</th>
+                            <th className="p-2.5 text-right">Amount</th>
+                            <th className="p-2.5 text-right">Balance</th>
+                            <th className="p-2.5">Status</th>
+                            <th className="p-2.5">Notes / Expiry</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                          {loyaltyData.wallet.history.map((h) => (
+                            <tr key={h.ledgerId}>
+                              <td className="p-2.5 font-mono whitespace-nowrap">
+                                {new Date(h.createdAt).toLocaleString()}
+                              </td>
+                              <td className="p-2.5 font-semibold">{h.entryType.replace(/_/g, ' ')}</td>
+                              <td
+                                className={`p-2.5 text-right font-mono font-bold ${
+                                  h.direction === 'CREDIT'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-red-700 dark:text-red-400'
+                                }`}
+                              >
+                                {h.direction === 'CREDIT' ? `+${formatInr(h.amount)}` : formatInr(-Math.abs(h.amount))}
+                              </td>
+                              <td className="p-2.5 text-right font-mono">{formatInr(h.balanceAfter)}</td>
+                              <td className="p-2.5 font-bold">{h.status}</td>
+                              <td className="p-2.5 text-slate-500">
+                                {h.notes || '—'}
+                                {h.expiresAt && ` · Exp: ${new Date(h.expiresAt).toLocaleDateString()}`}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        )}
       </main>
+
+      <MechanicProductDetailModal
+        product={detailProduct}
+        qty={detailProduct ? selectedQty[detailProduct.productId] || 0 : 0}
+        onUpdateQty={updateQty}
+        onClose={() => setDetailProduct(null)}
+      />
     </div>
   );
 }

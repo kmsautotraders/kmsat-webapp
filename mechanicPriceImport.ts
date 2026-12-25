@@ -118,32 +118,32 @@ export function parseNullableSheetNumber(raw: unknown): number | null {
 
 export function normalizeSheetProductSnapshot(
   raw: Record<string, unknown>,
-  idx: number
+  _idx?: number
 ): SheetProductSnapshot | null {
-  const pid = String(raw.Product_ID ?? raw.productId ?? '').trim();
+  const pid = String(raw.Product_ID ?? raw.productId ?? raw.product_id ?? '').trim();
   const sku = String(raw.SKU ?? raw.sku ?? '').trim();
-  const name = String(raw.Product_Name ?? raw.productName ?? raw.Name ?? pid).trim();
+  const name = String(raw.Product_Name ?? raw.productName ?? raw.product_name ?? raw.Name ?? raw.name ?? pid).trim();
   if (!pid && !sku && !name) return null;
 
   const statusRaw = String(raw.Status ?? raw.status ?? 'ACTIVE').trim().toUpperCase();
   const status: 'ACTIVE' | 'INACTIVE' = statusRaw === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
   const brand = String(raw.Brand ?? raw.brand ?? '').trim();
-  const zohoItemId = String(raw.Zoho_Item_ID ?? raw.zohoItemId ?? '').trim();
+  const zohoItemId = String(raw.Zoho_Item_ID ?? raw.zohoItemId ?? raw.zoho_item_id ?? '').trim();
 
   return {
-    Product_ID: pid || `PRD-ROW-${idx + 1}`,
+    Product_ID: pid,
     Product_Name: name || sku || pid,
     SKU: sku,
     Category: String(raw.Category ?? raw.category ?? 'General').trim() || 'General',
     ...(brand ? { Brand: brand } : {}),
     MRP: parseNullableSheetNumber(raw.MRP ?? raw.mrp) ?? 0,
-    Retail_Price: parseNullableSheetNumber(raw.Retail_Price ?? raw.retailPrice) ?? 0,
-    Mechanic_Price: parseNullableSheetNumber(raw.Mechanic_Price ?? raw.mechanicPrice),
-    Purchase_Price: parseNullableSheetNumber(raw.Purchase_Price ?? raw.purchasePrice),
-    Current_Stock: Math.max(0, Math.floor(parseNullableSheetNumber(raw.Current_Stock ?? raw.currentStock) ?? 0)),
-    Minimum_Stock: Math.max(0, Math.floor(parseNullableSheetNumber(raw.Minimum_Stock ?? raw.minimumStock) ?? 5)),
+    Retail_Price: parseNullableSheetNumber(raw.Retail_Price ?? raw.retailPrice ?? raw.retail_price) ?? 0,
+    Mechanic_Price: parseNullableSheetNumber(raw.Mechanic_Price ?? raw.mechanicPrice ?? raw.mechanic_price),
+    Purchase_Price: parseNullableSheetNumber(raw.Purchase_Price ?? raw.purchasePrice ?? raw.purchase_price),
+    Current_Stock: Math.max(0, Math.floor(parseNullableSheetNumber(raw.Current_Stock ?? raw.currentStock ?? raw.current_stock) ?? 0)),
+    Minimum_Stock: Math.max(0, Math.floor(parseNullableSheetNumber(raw.Minimum_Stock ?? raw.minimumStock ?? raw.minimum_stock) ?? 5)),
     Status: status,
-    Image_URL: String(raw.Image_URL ?? raw.imageUrl ?? '').trim(),
+    Image_URL: String(raw.Image_URL ?? raw.imageUrl ?? raw.image_url ?? '').trim(),
     ...(zohoItemId ? { Zoho_Item_ID: zohoItemId } : {}),
   };
 }

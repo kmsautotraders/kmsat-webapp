@@ -579,6 +579,84 @@ globalThis.fetch = async (input, init) => {
     });
     assertEqual(recoveredRes.status, 200, 'Retry Connection (?refresh=1) recovers seamlessly without re-entering credentials');
 
+    // 8. Phone-number login + Bearer token works cleanly without cookies
+    const phoneLoginRes = await fetch(`${base2}/api/mechanic/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: '9094877833', password: 'mech-secret' }),
+    });
+    assertEqual(phoneLoginRes.status, 200, 'Phone-number login on /api/mechanic/login succeeds');
+    const phoneLoginJson = (await phoneLoginRes.json()) as {
+      ok: boolean;
+      token?: string;
+      sheetsAuthenticated: boolean;
+      user: { username: string; role: string };
+    };
+    assert(typeof phoneLoginJson.token === 'string' && phoneLoginJson.token.length > 10, 'Returns Bearer token for client fallback');
+    assertEqual(phoneLoginJson.sheetsAuthenticated, true, 'Phone-number login authenticates against Google Sheets');
+    assertEqual(phoneLoginJson.user.username, 'rselviraj', 'Resolves normalized username from phone number');
+
+    const bearerOrdersRes = await fetch(`${base2}/api/mechanic/orders`, {
+      headers: { Authorization: `Bearer ${phoneLoginJson.token}` },
+    });
+    assertEqual(bearerOrdersRes.status, 200, 'Mechanic Bearer token works on /api/mechanic/orders without cookies');
+
+    // 9. Local-only active MECHANIC (e.g. created in Owner Console before Google Sheets sync) can sign in even when Sheets USERS returns 401
+    const storeFile = path.join(dataDir, 'kms_store.json');
+    const currentStore = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as {
+      USERS: Array<Record<string, unknown>>;
+    };
+    const localSalt = crypto.randomBytes(16).toString('hex');
+    const localHash = crypto.scryptSync('local-mech-pass', localSalt, 64).toString('hex');
+    currentStore.USERS.push(
+      {
+        User_ID: 'USR-LOCAL-MECH-1',
+        Username: 'local_only_mech',
+        Full_Name: 'Local Mechanic',
+        Phone: '9876543210',
+        Role: 'MECHANIC',
+        Password_Hash: localHash,
+        Salt: localSalt,
+        Active: true,
+        Created_At: new Date().toISOString(),
+      },
+      {
+        User_ID: 'USR-LOCAL-MECH-2',
+        Username: 'local_disabled_mech',
+        Full_Name: 'Disabled Local Mechanic',
+        Phone: '9876543211',
+        Role: 'MECHANIC',
+        Password_Hash: localHash,
+        Salt: localSalt,
+        Active: false,
+        Created_At: new Date().toISOString(),
+      }
+    );
+    fs.writeFileSync(storeFile, JSON.stringify(currentStore, null, 2), 'utf8');
+
+    const localLoginRes = await fetch(`${base2}/api/mechanic/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'local_only_mech', password: 'local-mech-pass' }),
+    });
+    assertEqual(localLoginRes.status, 200, 'Active local MECHANIC signs in cleanly even when absent from Google Sheets USERS');
+    const localLoginJson = (await localLoginRes.json()) as {
+      ok: boolean;
+      token?: string;
+      sheetsAuthenticated: boolean;
+      user: { role: string };
+    };
+    assertEqual(localLoginJson.ok, true, 'Local MECHANIC login ok=true');
+    assertEqual(localLoginJson.sheetsAuthenticated, false, 'Marks sheetsAuthenticated=false when absent from Google Sheets USERS');
+    assertEqual(localLoginJson.user.role, 'MECHANIC', 'Local MECHANIC role preserved');
+
+    const localDisabledRes = await fetch(`${base2}/api/mechanic/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'local_disabled_mech', password: 'local-mech-pass' }),
+    });
+    assertEqual(localDisabledRes.status, 403, 'Inactive local MECHANIC rejected with 403');
+
     console.log('PASS: End-to-end Google Sheets -> Code.gs -> server.ts -> AES-256-GCM restart -> Mechanic Rates flow verified');
   } finally {
     if (proc1) await stopChild(proc1);
@@ -590,7 +668,10 @@ globalThis.fetch = async (input, init) => {
 
 function runUiAndAndroidChecks(): void {
   const loginViewSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/LoginView.tsx'), 'utf8');
-  assert(loginViewSrc.includes("'/api/mechanic/login'"), 'LoginView routes Mechanic sign-in through /api/mechanic/login');
+  assert(
+    loginViewSrc.includes("'/api/mechanic/login'") && loginViewSrc.includes('token: data.token'),
+    'LoginView routes Mechanic sign-in through /api/mechanic/login and forwards data.token'
+  );
 
   const mechViewSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/MechanicView.tsx'), 'utf8');
   assert(

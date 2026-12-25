@@ -83,6 +83,7 @@ export function LoginView({
       const data = JSON.parse(rawText) as {
         ok?: boolean;
         error?: string;
+        token?: string;
         csrfToken?: string;
         user?: { userId: string; username: string; fullName: string; role: 'OWNER' | 'MECHANIC' | 'CUSTOMER' };
       };
@@ -90,6 +91,7 @@ export function LoginView({
         throw new Error(data.error || 'Authentication failed');
       }
       onAuthenticated({
+        token: data.token,
         csrfToken: data.csrfToken,
         userId: data.user.userId,
         username: data.user.username,

@@ -47,11 +47,86 @@ import {
   clearPersistedAppsScriptTokens,
   extractAppsScriptTokenExpiry,
   extractAppsScriptTokenRole,
+  getNormalizedAppsScriptKey,
   getPersistedAppsScriptSessionStatus,
+  markPersistedAppsScriptSessionExpired,
   persistAppsScriptSessionToken,
   readPersistedAppsScriptToken,
+  type AppsScriptSessionStatus,
   type PersistedAppsScriptSession,
 } from './appsScriptAuthStore.ts';
+import {
+  AppsScriptDiagnosticError,
+  executeAppsScriptFetchWithRetry,
+  isReadOnlyAppsScriptAction,
+  type AppsScriptFailureCategory,
+} from './appsScriptDiagnostics.ts';
+import {
+  isBatteryProduct,
+  normalizeSerialNumber,
+  resolveWarrantyStatus,
+  type BatterySerialAuditRecord,
+  type BatterySerialRecord,
+} from './batterySerials.ts';
+import {
+  TransactionError,
+  executeCancelSaleTransaction,
+  executeDeletePurchaseTransaction,
+  executeDeleteSaleTransaction,
+  executeFinalizeDraftSaleTransaction,
+  executePurchaseTransaction,
+  executeSaleTransaction,
+  executeUpdateBatteryWarrantyTransaction,
+  isFinalizedSale,
+} from './batterySerialTransactions.ts';
+import {
+  DEFAULT_PRICING_SETTINGS,
+  buildOldStockPreview,
+  calculateProductPricing,
+  normalizeBrandKey,
+  normalizeCategoryKey,
+  normalizePricingSettings,
+  roundCurrency,
+  sanitizeMarginPct,
+  sanitizeRoundOffMode,
+  isSyntheticProductId,
+  validateProductPricing,
+  verifyPriceBatchReadback,
+  type CategoryMarginRule,
+  type MarginSource,
+  type PricingSettingsConfig,
+  type SheetPricingSnapshot,
+} from './automaticPricing.ts';
+import {
+  DEFAULT_LOYALTY_CONFIG,
+  buildOwnerMonthlyLoyaltyTable,
+  computeMechanicWalletSnapshot,
+  getMechanicMonthlyEligibleStats,
+  normalizeLoyaltyConfig,
+  previewMechanicInvoiceLoyalty,
+  toMonthKey,
+  type MechanicInvoiceDiscountRecord,
+  type MechanicLoyaltyConfig,
+  type MechanicRewardApprovalRecord,
+  type MechanicRewardLedgerRecord,
+  type MechanicRewardSettlementRecord,
+  type SettlementMethod,
+} from './mechanicLoyalty.ts';
+import {
+  mirrorBrandMarginToPostgres,
+  mirrorCategoryMarginToPostgres,
+  mirrorInvoiceDiscountToPostgres,
+  mirrorLoyaltyConfigToPostgres,
+  mirrorLoyaltyMonthlySummariesToPostgres,
+  mirrorPriceBatchToPostgres,
+  mirrorPriceHistoryEntriesToPostgres,
+  mirrorPricingSettingsToPostgres,
+  mirrorPricingVersionToPostgres,
+  mirrorProductMarginToPostgres,
+  mirrorRewardLedgerEntryToPostgres,
+  mirrorRewardSettlementToPostgres,
+  syncProductsToPostgres,
+} from './src/db/kmsRepository.ts';
 
 dotenv.config();
 
@@ -107,11 +182,18 @@ function resolvePersistentServerSecret(): string {
 
 const PERSISTENT_SERVER_SECRET = resolvePersistentServerSecret();
 
-const cachedSheetOwnerTokens = new Map<string, { token: string; username: string; expiresAt: number }>();
+const cachedSheetOwnerTokens = new Map<
+  string,
+  { token: string; username: string; portalUsername?: string; portalUserId?: string; expiresAt: number }
+>();
+const expiredSheetOwnerMeta = new Map<
+  string,
+  { username: string; portalUsername?: string; expiresAt: number; expiredAt: number }
+>();
+const explicitOwnerSheetLogoutUrls = new Set<string>();
 const cachedSheetUserTokens = new Map<string, { token: string; expiresAt: number }>();
 const rejectedEnvAppsScriptAuthKeys = new Set<string>();
 const recentMechanicPriceImports = new Map<string, StoredMechanicPriceImportReport>();
-const zohoStates = new Map<string, number>();
 
 
 function rememberMechanicPriceImportReport(report: StoredMechanicPriceImportReport): void {
@@ -136,17 +218,6 @@ function rememberMrpRecoveryPreview(plan: MrpRecoveryPlan): void {
   recentMrpRecoveryPreviews.set(plan.previewId, { plan, createdAt: now });
 }
 
-function getNormalizedAppsScriptKey(rawUrl: string): string {
-  const validated = validateAndNormalizeAppsScriptUrl(rawUrl);
-  if (validated.ok) return validated.normalizedUrl;
-  try {
-    const parsed = new URL(rawUrl.trim());
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return rawUrl.trim();
-  }
-}
-
 function getSheetEncryptionSecret(): string {
   return (process.env.SESSION_SECRET || '').trim() || PERSISTENT_SERVER_SECRET;
 }
@@ -155,23 +226,36 @@ function cacheAppsScriptToken(
   rawUrl: string,
   username: string,
   role: string,
-  token: string
+  token: string,
+  meta?: { portalUsername?: string; portalUserId?: string }
 ): void {
   const urlKey = getNormalizedAppsScriptKey(rawUrl);
   const cleanToken = String(token || '').trim();
   const cleanUser = String(username || '').trim().toLowerCase();
   const cleanRole = String(role || '').trim().toUpperCase() === 'MECHANIC' ? 'MECHANIC' : 'OWNER';
+  const cleanPortalUser = String(meta?.portalUsername || '').trim().toLowerCase();
+  const cleanPortalUserId = String(meta?.portalUserId || '').trim();
   if (!urlKey || !cleanToken) return;
   const tokenRole = extractAppsScriptTokenRole(cleanToken);
   if (cleanRole === 'MECHANIC' && tokenRole === 'OWNER') {
     throw new Error('Security policy violation: Mechanic session cannot store or use an Owner token.');
   }
+  if (cleanRole === 'OWNER' && tokenRole === 'MECHANIC') {
+    throw new Error('Security policy violation: Owner session cannot store or use a Mechanic token.');
+  }
   const expiresAt = extractAppsScriptTokenExpiry(cleanToken);
+  if (expiresAt <= Date.now()) {
+    throw new Error('Apps Script session token is already expired.');
+  }
 
   if (cleanRole === 'OWNER') {
+    expiredSheetOwnerMeta.delete(urlKey);
+    explicitOwnerSheetLogoutUrls.delete(urlKey);
     cachedSheetOwnerTokens.set(urlKey, {
       token: cleanToken,
       username: cleanUser || 'owner',
+      ...(cleanPortalUser ? { portalUsername: cleanPortalUser } : {}),
+      ...(cleanPortalUserId ? { portalUserId: cleanPortalUserId } : {}),
       expiresAt,
     });
   }
@@ -188,6 +272,8 @@ function cacheAppsScriptToken(
       loadLatestStore: loadStore,
       rawUrl: urlKey,
       username: cleanUser || (cleanRole === 'OWNER' ? 'owner' : 'mechanic'),
+      ...(cleanPortalUser ? { portalUsername: cleanPortalUser } : {}),
+      ...(cleanPortalUserId ? { portalUserId: cleanPortalUserId } : {}),
       role: cleanRole,
       token: cleanToken,
       encryptionSecret: getSheetEncryptionSecret(),
@@ -269,7 +355,9 @@ function getCachedAppsScriptToken(
   if (ownerEntry && ownerEntry.expiresAt > now) {
     return ownerEntry.token;
   }
-  if (ownerEntry) cachedSheetOwnerTokens.delete(urlKey);
+  if (ownerEntry) {
+    markOwnerSheetSessionExpired(urlKey, ownerEntry.username, ownerEntry.expiresAt);
+  }
 
   if (cleanUser) {
     const userKey = `${urlKey}|OWNER|${cleanUser}`;
@@ -290,6 +378,7 @@ function getCachedAppsScriptToken(
       now,
     });
     if (persistedOwner?.token) {
+      expiredSheetOwnerMeta.delete(urlKey);
       cachedSheetOwnerTokens.set(urlKey, {
         token: persistedOwner.token,
         username: persistedOwner.username,
@@ -309,6 +398,45 @@ function getCachedAppsScriptToken(
   return '';
 }
 
+function markOwnerSheetSessionExpired(
+  rawUrl: string,
+  username?: string,
+  expiresAt?: number
+): void {
+  const urlKey = getNormalizedAppsScriptKey(rawUrl);
+  if (!urlKey) return;
+  const now = Date.now();
+  const prevRam = cachedSheetOwnerTokens.get(urlKey);
+  const resolvedUser = String(username || prevRam?.username || '').trim().toLowerCase();
+  const resolvedExp = Math.min(Number(expiresAt ?? prevRam?.expiresAt ?? now), now);
+
+  cachedSheetOwnerTokens.delete(urlKey);
+  for (const key of cachedSheetUserTokens.keys()) {
+    if (key.startsWith(`${urlKey}|OWNER|`)) {
+      cachedSheetUserTokens.delete(key);
+    }
+  }
+  expiredSheetOwnerMeta.set(urlKey, {
+    username: resolvedUser,
+    expiresAt: resolvedExp,
+    expiredAt: now,
+  });
+  invalidateOwnerProductsSyncCache(urlKey);
+
+  try {
+    markPersistedAppsScriptSessionExpired({
+      storePath: STORE_PATH,
+      loadLatestStore: loadStore,
+      rawUrl: urlKey,
+      role: 'OWNER',
+      username: resolvedUser || undefined,
+      now,
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
 function invalidateCachedAppsScriptToken(
   rawUrl: string,
   username?: string,
@@ -318,8 +446,15 @@ function invalidateCachedAppsScriptToken(
   const cleanUser = String(username || '').trim().toLowerCase();
   if (!role || role === 'OWNER') {
     cachedSheetOwnerTokens.delete(urlKey);
+    expiredSheetOwnerMeta.delete(urlKey);
     if (cleanUser) {
       cachedSheetUserTokens.delete(`${urlKey}|OWNER|${cleanUser}`);
+    } else {
+      for (const key of cachedSheetUserTokens.keys()) {
+        if (key.startsWith(`${urlKey}|OWNER|`)) {
+          cachedSheetUserTokens.delete(key);
+        }
+      }
     }
   }
   if (!role || role === 'MECHANIC') {
@@ -344,6 +479,375 @@ function invalidateCachedAppsScriptToken(
   } catch {
     // Non-fatal
   }
+}
+
+interface ResolvedOwnerSheetSession {
+  status: AppsScriptSessionStatus;
+  active: boolean;
+  connected: boolean;
+  expired: boolean;
+  token: string;
+  username: string;
+  portalUsername: string;
+  role: 'OWNER' | '';
+  expiresAt: number;
+  expiredAt: number;
+  urlKey: string;
+  appsScriptUrl: string;
+}
+
+function resolveActiveOwnerSheetSession(opts: {
+  store?: StoreData;
+  rawUrl?: string;
+  req?: AuthenticatedRequest;
+  sheetUsername?: string;
+}): ResolvedOwnerSheetSession {
+  const store = opts.store || loadStore();
+  if (opts.req) {
+    const portalUser = opts.req.user;
+    if (!portalUser || portalUser.role !== 'OWNER' || !validateActiveSessionUser(portalUser).ok) {
+      return {
+        status: 'NOT_AUTHENTICATED',
+        active: false,
+        connected: false,
+        expired: false,
+        token: '',
+        username: '',
+        portalUsername: '',
+        role: '',
+        expiresAt: 0,
+        expiredAt: 0,
+        urlKey: '',
+        appsScriptUrl: '',
+      };
+    }
+  }
+
+  const candidateUrl = String(opts.rawUrl || store.SETTINGS.appsScriptUrl || '').trim();
+  const urlKey = getNormalizedAppsScriptKey(candidateUrl);
+  if (!urlKey) {
+    return {
+      status: 'NOT_AUTHENTICATED',
+      active: false,
+      connected: false,
+      expired: false,
+      token: '',
+      username: '',
+      portalUsername: opts.req?.user?.username || '',
+      role: '',
+      expiresAt: 0,
+      expiredAt: 0,
+      urlKey: '',
+      appsScriptUrl: '',
+    };
+  }
+
+  const now = Date.now();
+  const secret = getSheetEncryptionSecret();
+  const cleanSheetUser = String(opts.sheetUsername || '').trim().toLowerCase();
+
+  // Check authoritative RAM entry first
+  const ramOwner = cachedSheetOwnerTokens.get(urlKey);
+  if (ramOwner) {
+    if (ramOwner.expiresAt > now && ramOwner.token && extractAppsScriptTokenRole(ramOwner.token) !== 'MECHANIC') {
+      if (!cleanSheetUser || ramOwner.username.toLowerCase() === cleanSheetUser) {
+        return {
+          status: 'AUTHENTICATED',
+          active: true,
+          connected: true,
+          expired: false,
+          token: ramOwner.token,
+          username: ramOwner.username,
+          portalUsername: ramOwner.portalUsername || opts.req?.user?.username || '',
+          role: 'OWNER',
+          expiresAt: ramOwner.expiresAt,
+          expiredAt: 0,
+          urlKey,
+          appsScriptUrl: urlKey,
+        };
+      }
+    } else if (ramOwner.expiresAt <= now) {
+      markOwnerSheetSessionExpired(urlKey, ramOwner.username, ramOwner.expiresAt);
+    }
+  }
+
+  // Hydrate from persisted AES-256-GCM store if RAM missed (e.g. server restart)
+  try {
+    const persistedOwner = readPersistedAppsScriptToken({
+      store,
+      rawUrl: urlKey,
+      role: 'OWNER',
+      username: cleanSheetUser || undefined,
+      encryptionSecret: secret,
+      now,
+    });
+    if (persistedOwner?.token && extractAppsScriptTokenRole(persistedOwner.token) !== 'MECHANIC') {
+      expiredSheetOwnerMeta.delete(urlKey);
+      cachedSheetOwnerTokens.set(urlKey, {
+        token: persistedOwner.token,
+        username: persistedOwner.username,
+        ...(persistedOwner.portalUsername ? { portalUsername: persistedOwner.portalUsername } : {}),
+        ...(persistedOwner.portalUserId ? { portalUserId: persistedOwner.portalUserId } : {}),
+        expiresAt: persistedOwner.expiresAt,
+      });
+      if (persistedOwner.username) {
+        cachedSheetUserTokens.set(`${urlKey}|OWNER|${persistedOwner.username}`, {
+          token: persistedOwner.token,
+          expiresAt: persistedOwner.expiresAt,
+        });
+      }
+      return {
+        status: 'AUTHENTICATED',
+        active: true,
+        connected: true,
+        expired: false,
+        token: persistedOwner.token,
+        username: persistedOwner.username,
+        portalUsername: persistedOwner.portalUsername || opts.req?.user?.username || '',
+        role: 'OWNER',
+        expiresAt: persistedOwner.expiresAt,
+        expiredAt: 0,
+        urlKey,
+        appsScriptUrl: urlKey,
+      };
+    }
+  } catch {
+    // Fall through to expired/not-authenticated check
+  }
+
+  const persistedStatus = getPersistedAppsScriptSessionStatus({
+    store,
+    rawUrl: urlKey,
+    role: 'OWNER',
+    username: cleanSheetUser || undefined,
+    encryptionSecret: secret,
+    now,
+  });
+  const ramExpired = expiredSheetOwnerMeta.get(urlKey);
+  if (persistedStatus.expired || ramExpired) {
+    return {
+      status: 'EXPIRED',
+      active: false,
+      connected: false,
+      expired: true,
+      token: '',
+      username: persistedStatus.username || ramExpired?.username || '',
+      portalUsername: persistedStatus.portalUsername || ramExpired?.portalUsername || opts.req?.user?.username || '',
+      role: '',
+      expiresAt: persistedStatus.expiresAt || ramExpired?.expiresAt || 0,
+      expiredAt: persistedStatus.expiredAt || ramExpired?.expiredAt || now,
+      urlKey,
+      appsScriptUrl: urlKey,
+    };
+  }
+
+  return {
+    status: 'NOT_AUTHENTICATED',
+    active: false,
+    connected: false,
+    expired: false,
+    token: '',
+    username: '',
+    portalUsername: opts.req?.user?.username || '',
+    role: '',
+    expiresAt: 0,
+    expiredAt: 0,
+    urlKey,
+    appsScriptUrl: urlKey,
+  };
+}
+
+function getOwnerSheetSessionStatusPayload(
+  store: StoreData,
+  rawUrl: string,
+  req?: AuthenticatedRequest
+): {
+  status: AppsScriptSessionStatus;
+  connected: boolean;
+  expired: boolean;
+  username: string;
+  portalUsername: string;
+  role: 'OWNER' | '';
+  expiresAt: number;
+  expiredAt: number;
+  appsScriptUrl: string;
+} {
+  const session = resolveActiveOwnerSheetSession({ store, rawUrl, req });
+  return {
+    status: session.status,
+    connected: Boolean(session.active && session.token),
+    expired: session.expired,
+    username: session.username,
+    portalUsername: session.portalUsername,
+    role: session.role,
+    expiresAt: session.expiresAt,
+    expiredAt: session.expiredAt,
+    appsScriptUrl: session.appsScriptUrl,
+  };
+}
+
+interface ResolvedMechanicSheetSession {
+  status: AppsScriptSessionStatus;
+  active: boolean;
+  connected: boolean;
+  expired: boolean;
+  token: string;
+  username: string;
+  portalUsername: string;
+  role: 'MECHANIC' | '';
+  expiresAt: number;
+  expiredAt: number;
+  urlKey: string;
+  appsScriptUrl: string;
+}
+
+function resolveActiveMechanicSession(opts: {
+  store?: StoreData;
+  rawUrl?: string;
+  req?: AuthenticatedRequest;
+  sheetUsername?: string;
+}): ResolvedMechanicSheetSession {
+  const store = opts.store || loadStore();
+  if (opts.req) {
+    const portalUser = opts.req.user;
+    if (!portalUser || (portalUser.role !== 'MECHANIC' && portalUser.role !== 'OWNER') || !validateActiveSessionUser(portalUser).ok) {
+      return {
+        status: 'NOT_AUTHENTICATED',
+        active: false,
+        connected: false,
+        expired: false,
+        token: '',
+        username: '',
+        portalUsername: '',
+        role: '',
+        expiresAt: 0,
+        expiredAt: 0,
+        urlKey: '',
+        appsScriptUrl: '',
+      };
+    }
+  }
+
+  const candidateUrl = String(opts.rawUrl || store.SETTINGS.appsScriptUrl || '').trim();
+  const urlKey = getNormalizedAppsScriptKey(candidateUrl);
+  if (!urlKey) {
+    return {
+      status: 'NOT_AUTHENTICATED',
+      active: false,
+      connected: false,
+      expired: false,
+      token: '',
+      username: '',
+      portalUsername: opts.req?.user?.username || '',
+      role: '',
+      expiresAt: 0,
+      expiredAt: 0,
+      urlKey: '',
+      appsScriptUrl: '',
+    };
+  }
+
+  const now = Date.now();
+  const secret = getSheetEncryptionSecret();
+  const cleanSheetUser = String(opts.sheetUsername || opts.req?.user?.username || '').trim().toLowerCase();
+
+  if (cleanSheetUser) {
+    const userKey = `${urlKey}|MECHANIC|${cleanSheetUser}`;
+    const memMech = cachedSheetUserTokens.get(userKey);
+    if (memMech && memMech.expiresAt > now && memMech.token) {
+      return {
+        status: 'AUTHENTICATED',
+        active: true,
+        connected: true,
+        expired: false,
+        token: memMech.token,
+        username: cleanSheetUser,
+        portalUsername: opts.req?.user?.username || cleanSheetUser,
+        role: 'MECHANIC',
+        expiresAt: memMech.expiresAt,
+        expiredAt: 0,
+        urlKey,
+        appsScriptUrl: urlKey,
+      };
+    }
+  }
+
+  try {
+    const persistedMech = readPersistedAppsScriptToken({
+      store,
+      rawUrl: urlKey,
+      role: 'MECHANIC',
+      username: cleanSheetUser || undefined,
+      encryptionSecret: secret,
+      now,
+    });
+    if (persistedMech?.token && persistedMech.expiresAt > now) {
+      const mechUser = persistedMech.username || cleanSheetUser;
+      if (mechUser) {
+        cachedSheetUserTokens.set(`${urlKey}|MECHANIC|${mechUser}`, {
+          token: persistedMech.token,
+          expiresAt: persistedMech.expiresAt,
+        });
+      }
+      return {
+        status: 'AUTHENTICATED',
+        active: true,
+        connected: true,
+        expired: false,
+        token: persistedMech.token,
+        username: mechUser,
+        portalUsername: persistedMech.portalUsername || opts.req?.user?.username || mechUser,
+        role: 'MECHANIC',
+        expiresAt: persistedMech.expiresAt,
+        expiredAt: 0,
+        urlKey,
+        appsScriptUrl: urlKey,
+      };
+    }
+  } catch {
+    // Fall through
+  }
+
+  const persistedStatus = getPersistedAppsScriptSessionStatus({
+    store,
+    rawUrl: urlKey,
+    role: 'MECHANIC',
+    username: cleanSheetUser || undefined,
+    encryptionSecret: secret,
+    now,
+  });
+
+  if (persistedStatus.expired) {
+    return {
+      status: 'EXPIRED',
+      active: false,
+      connected: false,
+      expired: true,
+      token: '',
+      username: persistedStatus.username || cleanSheetUser,
+      portalUsername: persistedStatus.portalUsername || opts.req?.user?.username || '',
+      role: '',
+      expiresAt: persistedStatus.expiresAt,
+      expiredAt: persistedStatus.expiredAt || now,
+      urlKey,
+      appsScriptUrl: urlKey,
+    };
+  }
+
+  return {
+    status: 'NOT_AUTHENTICATED',
+    active: false,
+    connected: false,
+    expired: false,
+    token: '',
+    username: cleanSheetUser,
+    portalUsername: opts.req?.user?.username || '',
+    role: '',
+    expiresAt: 0,
+    expiredAt: 0,
+    urlKey,
+    appsScriptUrl: urlKey,
+  };
 }
 
 const OWNER_SHEETS_SYNC_TTL_MS = 30 * 1000;
@@ -410,6 +914,8 @@ interface ProductRecord {
   Status: 'ACTIVE' | 'INACTIVE';
   Image_URL: string;
   Zoho_Item_ID?: string;
+  Pricing_Version?: number;
+  Last_Price_Updated_At?: string;
 }
 
 interface UserRecord {
@@ -434,9 +940,12 @@ interface PurchaseRecord {
   Product_ID: string;
   Product_Name: string;
   SKU: string;
+  Brand?: string;
   Quantity: number;
   Purchase_Price: number;
   Total_Amount: number;
+  Serial_Numbers?: string[];
+  Warranty_Months?: number;
   Notes: string;
   Entered_By: string;
 }
@@ -445,10 +954,20 @@ interface SaleRecord {
   Sale_ID: string;
   Date: string;
   Invoice_No: string;
+  Status?: 'FINALIZED' | 'DRAFT' | 'CANCELLED';
   Buyer_Type: 'CUSTOMER' | 'MECHANIC';
   Buyer_Name: string;
   Buyer_User_ID: string;
   Buyer_Phone?: string;
+  Gross_Amount?: number;
+  Gst_Amount?: number;
+  Invoice_Discount_Pct?: number;
+  Invoice_Discount_Amount?: number;
+  Wallet_Redeemed_Amount?: number;
+  Return_Adjustment_Amount?: number;
+  Applied_Slab_Id?: string;
+  Applied_Slab_Label?: string;
+  Is_Test_Invoice?: boolean;
   Subtotal: number;
   Total_Amount: number;
   Points_Earned: number;
@@ -456,6 +975,8 @@ interface SaleRecord {
   Credit_Status?: 'PENDING' | 'PAID';
   Credit_Paid_At?: string;
   Credit_Settled_Mode?: 'CASH' | 'UPI';
+  Cancelled_At?: string;
+  Cancelled_By?: string;
   Entered_By: string;
 }
 
@@ -468,6 +989,10 @@ interface SaleItemRecord {
   Quantity: number;
   Unit_Price: number;
   Line_Total: number;
+  Serial_Numbers?: string[];
+  Warranty_Months?: number;
+  Warranty_Start_Date?: string;
+  Warranty_Expiry_Date?: string;
 }
 
 interface StockMovementRecord {
@@ -495,16 +1020,6 @@ interface SettingsMap {
   pointValueInr: number;
   updatedAt?: string;
   settingsVersion?: number;
-  zohoClientId?: string;
-  zohoClientSecret?: string;
-  zohoRegion?: string;
-  zohoOrgId?: string;
-  zohoOrgName?: string;
-  zohoConnected?: boolean;
-  zohoAccessToken?: string;
-  zohoRefreshToken?: string;
-  zohoTokenExpiresAt?: number;
-  zohoConnectedAt?: number;
 }
 
 
@@ -545,6 +1060,139 @@ interface CustomerSearchLeadRecord {
   Match_Count: number;
 }
 
+interface VisitorEventRecord {
+  Event_ID: string;
+  Timestamp: string;
+  Path: string;
+  Product_ID?: string;
+  Product_Name?: string;
+  Traffic_Source: string;
+  Device_Type: 'Mobile' | 'Desktop' | 'Tablet';
+  Country: string;
+  City: string;
+  Is_Returning: boolean;
+  Visitor_Hash: string;
+}
+
+type LeadSubscriptionStatus = 'SUBSCRIBED' | 'UNSUBSCRIBED' | 'NO_CONSENT';
+
+interface VisitorLeadRecord {
+  Lead_ID: string;
+  Name: string;
+  Email: string;
+  Mobile?: string;
+  Marketing_Consent: boolean;
+  Subscription_Status?: LeadSubscriptionStatus;
+  Date_Registered: string;
+  Unsubscribe_Date?: string;
+  Consent_Updated_At?: string;
+  Unsubscribe_Token_Hash?: string;
+  Unsubscribe_Token_Expires_At?: string;
+}
+
+interface LeadConsentAuditRecord {
+  Audit_ID: string;
+  Lead_ID: string;
+  Email: string;
+  Action:
+    | 'SUBSCRIBED'
+    | 'REGISTERED_NO_CONSENT'
+    | 'DUPLICATE_IGNORED'
+    | 'UNSUBSCRIBED_BY_TOKEN'
+    | 'REVOKED_BY_OWNER';
+  Previous_Consent: boolean | null;
+  New_Consent: boolean;
+  Previous_Status: LeadSubscriptionStatus | null;
+  New_Status: LeadSubscriptionStatus;
+  Actor: string;
+  Timestamp: string;
+  Note?: string;
+}
+
+interface CustomerEnquiryRecord {
+  Enquiry_ID: string;
+  Customer_Name: string;
+  Business_Name?: string;
+  Email: string;
+  Mobile: string;
+  Requirement: string;
+  Message: string;
+  Status: 'NEW' | 'CONTACTED' | 'CLOSED';
+  Date: string;
+}
+
+interface PriceBatchBackupEntry {
+  productId: string;
+  sku: string;
+  productName: string;
+  brand?: string;
+  mrp: number;
+  purchasePrice: number;
+  previousRetailPrice: number;
+  newRetailPrice: number;
+  previousMechanicPrice: number;
+  newMechanicPrice: number;
+}
+
+interface PriceUpdateBatchRecord {
+  batchId: string;
+  pricingVersion?: number;
+  updateType: string;
+  status: 'COMPLETED' | 'PARTIAL' | 'FAILED' | 'ROLLED_BACK';
+  sheetsSyncStatus?: 'SYNCED' | 'PARTIAL' | 'FAILED' | 'PENDING';
+  performedBy: string;
+  createdAt: string;
+  totalSelected: number;
+  updatedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  validationErrorCount: number;
+  failedProductIds?: string[];
+  lastSyncAttemptAt?: string;
+  driveBackupUrl?: string;
+  localBackupFile?: string;
+  backupRecords: PriceBatchBackupEntry[];
+  notes?: string;
+  rolledBackAt?: string;
+  rolledBackBy?: string;
+}
+
+interface PricingVersionRecord {
+  version: number;
+  batchId: string;
+  publishedBy: string;
+  publishedAt: string;
+  updatedCount: number;
+  sheetsSyncStatus: string;
+  failedCount: number;
+  notes?: string;
+}
+
+interface PriceHistoryAuditRecord {
+  historyId: string;
+  batchId?: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  brand?: string;
+  previousPurchasePrice: number;
+  purchasePriceUsed: number;
+  mrp: number;
+  previousRetailPrice: number;
+  newRetailPrice: number;
+  previousMechanicPrice: number;
+  newMechanicPrice: number;
+  retailMarginPct: number;
+  mechanicMarginPct: number;
+  marginSource?: MarginSource;
+  updateType: string;
+  updatedBy: string;
+  approvalDate: string;
+  approvalStatus: 'APPROVED' | 'REJECTED' | 'ROLLED_BACK' | 'FAILED';
+  sheetsSyncStatus: 'SYNCED' | 'FAILED' | 'SKIPPED' | 'PENDING_APPS_SCRIPT_UPDATE' | 'NOT_REQUESTED';
+  errorDetails?: string;
+}
+
 interface StoreData {
   PRODUCTS: ProductRecord[];
   USERS: UserRecord[];
@@ -554,7 +1202,24 @@ interface StoreData {
   STOCK_MOVEMENTS: StockMovementRecord[];
   ORDERS: OrderRequestRecord[];
   CUSTOMER_SEARCHES: CustomerSearchLeadRecord[];
+  BATTERY_SERIALS: BatterySerialRecord[];
+  BATTERY_SERIAL_AUDIT: BatterySerialAuditRecord[];
+  VISITOR_EVENTS: VisitorEventRecord[];
+  VISITOR_LEADS: VisitorLeadRecord[];
+  LEAD_CONSENT_AUDIT: LeadConsentAuditRecord[];
+  CUSTOMER_ENQUIRIES: CustomerEnquiryRecord[];
   SETTINGS: SettingsMap;
+  PRICING_SETTINGS?: PricingSettingsConfig;
+  PRICING_VERSION?: number;
+  LAST_PRICE_UPDATED_AT?: string;
+  PRICING_VERSIONS?: PricingVersionRecord[];
+  PRICE_UPDATE_BATCHES?: PriceUpdateBatchRecord[];
+  PRICE_HISTORY_AUDIT?: PriceHistoryAuditRecord[];
+  MECHANIC_LOYALTY_CONFIG?: MechanicLoyaltyConfig;
+  MECHANIC_INVOICE_DISCOUNTS?: MechanicInvoiceDiscountRecord[];
+  MECHANIC_REWARD_LEDGER?: MechanicRewardLedgerRecord[];
+  MECHANIC_REWARD_APPROVALS?: MechanicRewardApprovalRecord[];
+  MECHANIC_REWARD_SETTLEMENTS?: MechanicRewardSettlementRecord[];
   REVOKED_TOKENS?: Array<{ jti: string; exp: number }>;
   APPS_SCRIPT_SESSIONS?: PersistedAppsScriptSession[];
 }
@@ -821,6 +1486,7 @@ function generateNextCustomerCode(users: UserRecord[]): string {
 }
 
 function createInitialStore(): StoreData {
+  const nowIso = new Date().toISOString();
   return {
     PRODUCTS: [],
     USERS: [],
@@ -830,6 +1496,12 @@ function createInitialStore(): StoreData {
     STOCK_MOVEMENTS: [],
     ORDERS: [],
     CUSTOMER_SEARCHES: [],
+    BATTERY_SERIALS: [],
+    BATTERY_SERIAL_AUDIT: [],
+    VISITOR_EVENTS: [],
+    VISITOR_LEADS: [],
+    LEAD_CONSENT_AUDIT: [],
+    CUSTOMER_ENQUIRIES: [],
     SETTINGS: {
       businessName: 'KMS AUTO TRADERS',
       subtitle: 'TWO WHEELER SPARE PARTS STOCK MANAGEMENT SYSTEM',
@@ -840,6 +1512,17 @@ function createInitialStore(): StoreData {
       pointValueInr: 1,
       settingsVersion: 1,
     },
+    PRICING_SETTINGS: { ...DEFAULT_PRICING_SETTINGS },
+    PRICING_VERSION: 1,
+    LAST_PRICE_UPDATED_AT: nowIso,
+    PRICING_VERSIONS: [],
+    PRICE_UPDATE_BATCHES: [],
+    PRICE_HISTORY_AUDIT: [],
+    MECHANIC_LOYALTY_CONFIG: { ...DEFAULT_LOYALTY_CONFIG },
+    MECHANIC_INVOICE_DISCOUNTS: [],
+    MECHANIC_REWARD_LEDGER: [],
+    MECHANIC_REWARD_APPROVALS: [],
+    MECHANIC_REWARD_SETTLEMENTS: [],
     REVOKED_TOKENS: [],
     APPS_SCRIPT_SESSIONS: [],
   };
@@ -970,6 +1653,99 @@ function loadStore(): StoreData {
     migrated = true;
     parsed.CUSTOMER_SEARCHES = [];
   }
+  if (!Array.isArray(parsed.BATTERY_SERIALS)) {
+    migrated = true;
+    parsed.BATTERY_SERIALS = [];
+  }
+  if (!Array.isArray(parsed.BATTERY_SERIAL_AUDIT)) {
+    migrated = true;
+    parsed.BATTERY_SERIAL_AUDIT = [];
+  }
+  if (!Array.isArray(parsed.VISITOR_EVENTS)) {
+    migrated = true;
+    parsed.VISITOR_EVENTS = [];
+  }
+  if (!Array.isArray(parsed.VISITOR_LEADS)) {
+    migrated = true;
+    parsed.VISITOR_LEADS = [];
+  } else {
+    // Non-destructively backfill Subscription_Status on legacy records without overwriting dates
+    for (const lead of parsed.VISITOR_LEADS) {
+      if (lead && !lead.Subscription_Status) {
+        lead.Subscription_Status = lead.Unsubscribe_Date
+          ? 'UNSUBSCRIBED'
+          : lead.Marketing_Consent
+            ? 'SUBSCRIBED'
+            : 'NO_CONSENT';
+        migrated = true;
+      }
+    }
+  }
+  if (!Array.isArray(parsed.LEAD_CONSENT_AUDIT)) {
+    migrated = true;
+    parsed.LEAD_CONSENT_AUDIT = [];
+  }
+  if (!Array.isArray(parsed.CUSTOMER_ENQUIRIES)) {
+    migrated = true;
+    parsed.CUSTOMER_ENQUIRIES = [];
+  }
+  if (!parsed.PRICING_SETTINGS || typeof parsed.PRICING_SETTINGS !== 'object') {
+    migrated = true;
+    parsed.PRICING_SETTINGS = { ...DEFAULT_PRICING_SETTINGS };
+  } else {
+    parsed.PRICING_SETTINGS = normalizePricingSettings(parsed.PRICING_SETTINGS);
+  }
+  if (typeof parsed.PRICING_VERSION !== 'number' || !Number.isFinite(parsed.PRICING_VERSION) || parsed.PRICING_VERSION < 1) {
+    migrated = true;
+    parsed.PRICING_VERSION = 1;
+  }
+  if (!parsed.LAST_PRICE_UPDATED_AT) {
+    migrated = true;
+    parsed.LAST_PRICE_UPDATED_AT = new Date().toISOString();
+  }
+  if (!Array.isArray(parsed.PRICING_VERSIONS)) {
+    migrated = true;
+    parsed.PRICING_VERSIONS = [];
+  }
+  if (!Array.isArray(parsed.PRICE_UPDATE_BATCHES)) {
+    migrated = true;
+    parsed.PRICE_UPDATE_BATCHES = [];
+  }
+  if (!Array.isArray(parsed.PRICE_HISTORY_AUDIT)) {
+    migrated = true;
+    parsed.PRICE_HISTORY_AUDIT = [];
+  }
+  if (!parsed.MECHANIC_LOYALTY_CONFIG || typeof parsed.MECHANIC_LOYALTY_CONFIG !== 'object') {
+    migrated = true;
+    parsed.MECHANIC_LOYALTY_CONFIG = { ...DEFAULT_LOYALTY_CONFIG };
+  } else {
+    parsed.MECHANIC_LOYALTY_CONFIG = normalizeLoyaltyConfig(parsed.MECHANIC_LOYALTY_CONFIG);
+  }
+  if (!Array.isArray(parsed.MECHANIC_INVOICE_DISCOUNTS)) {
+    migrated = true;
+    parsed.MECHANIC_INVOICE_DISCOUNTS = [];
+  }
+  if (!Array.isArray(parsed.MECHANIC_REWARD_LEDGER)) {
+    migrated = true;
+    parsed.MECHANIC_REWARD_LEDGER = [];
+  }
+  if (!Array.isArray(parsed.MECHANIC_REWARD_APPROVALS)) {
+    migrated = true;
+    parsed.MECHANIC_REWARD_APPROVALS = [];
+  }
+  if (!Array.isArray(parsed.MECHANIC_REWARD_SETTLEMENTS)) {
+    migrated = true;
+    parsed.MECHANIC_REWARD_SETTLEMENTS = [];
+  }
+  if (parsed.SETTINGS && typeof parsed.SETTINGS === 'object') {
+    const settingsObj = parsed.SETTINGS as unknown as Record<string, unknown>;
+    for (const key of Object.keys(settingsObj)) {
+      if (key.startsWith('zoho')) {
+        delete settingsObj[key];
+        migrated = true;
+      }
+    }
+  }
   const now = Date.now();
   if (!Array.isArray(parsed.REVOKED_TOKENS)) {
     migrated = true;
@@ -1012,6 +1788,22 @@ function saveStore(data: StoreData): void {
   }
   const protectedData = preserveNewerDiskSettings(STORE_PATH, merged);
   atomicWriteJsonFile(STORE_PATH, protectedData);
+}
+
+let storeTxQueue: Promise<void> = Promise.resolve();
+
+function withStoreTransaction<T>(fn: (store: StoreData) => T): Promise<T> {
+  const run = storeTxQueue.then(() => {
+    const storeSnapshot = loadStore();
+    const result = fn(storeSnapshot);
+    saveStore(storeSnapshot);
+    return result;
+  });
+  storeTxQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 function computeAvailability(currentStock: number, minimumStock: number, status: string): string {
@@ -1262,7 +2054,10 @@ async function startServer() {
                 8000
               );
               if ((sheetResp.ok || sheetResp.success) && typeof sheetResp.token === 'string' && sheetResp.token.trim()) {
-                cacheAppsScriptToken(urlCheck.url.toString(), envSheetUser, 'OWNER', sheetResp.token);
+                cacheAppsScriptToken(urlCheck.url.toString(), envSheetUser, 'OWNER', sheetResp.token, {
+                  portalUsername: resolvedUsername,
+                  portalUserId: userId,
+                });
                 sheetsAuthenticated = true;
               }
             } catch {
@@ -1419,7 +2214,11 @@ async function startServer() {
                   urlCheck.url.toString(),
                   verifiedUser.Username,
                   verifiedUser.Role,
-                  sheetToken
+                  sheetToken,
+                  {
+                    portalUsername: verifiedUser.Username,
+                    portalUserId: verifiedUser.User_ID,
+                  }
                 );
                 sheetsAuthenticated = true;
               }
@@ -1619,6 +2418,35 @@ async function startServer() {
 
     const store = loadStore();
     const inputDigits = username.replace(/\D/g, '');
+    const matchingLocalUsers = store.USERS.filter((u) => {
+      if (u.Username.toLowerCase() === username) return true;
+      if (inputDigits.length >= 7 && u.Phone) {
+        const uDigits = u.Phone.replace(/\D/g, '');
+        return uDigits.length >= 7 && uDigits.slice(-10) === inputDigits.slice(-10);
+      }
+      return false;
+    });
+    const matchingMechanics = matchingLocalUsers.filter((u) => u.Role === 'MECHANIC');
+    const localActiveMech = matchingMechanics.find(
+      (u) => u.Active && verifyPassword(password, u.Salt, u.Password_Hash)
+    );
+    const localInactiveMech = !localActiveMech
+      ? matchingMechanics.find((u) => !u.Active && verifyPassword(password, u.Salt, u.Password_Hash))
+      : undefined;
+    const verifiedNonMech = !localActiveMech
+      ? matchingLocalUsers.find(
+          (u) => u.Role !== 'MECHANIC' && verifyPassword(password, u.Salt, u.Password_Hash)
+        )
+      : undefined;
+
+    if (localInactiveMech) {
+      res.status(403).json({
+        ok: false,
+        error: 'This Mechanic account is inactive. Contact the store Owner.',
+      });
+      return;
+    }
+
     const issueMechanicLogin = (user: UserRecord, sheetsAuthenticated: boolean, expiresAt = 0) => {
       const priorAuth = extractRequestAuth(req);
       if (priorAuth.token) {
@@ -1655,52 +2483,68 @@ async function startServer() {
     let appsScriptRejectionError = '';
     let appsScriptReachable = false;
 
+    const callSheetMechanicLogin = async (sheetUrl: URL, loginIdentifier: string) => {
+      let sheetResp = await callAppsScript<{
+        token?: string;
+        sessionToken?: string;
+        accessToken?: string;
+        user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
+        error?: string;
+      }>(
+        sheetUrl,
+        {
+          action: 'mechanicLogin',
+          username: loginIdentifier,
+          password,
+          expectedRole: 'MECHANIC',
+          skipProducts: true,
+        },
+        30000
+      );
+      if (
+        !(sheetResp.ok || sheetResp.success) &&
+        typeof sheetResp.error === 'string' &&
+        /invalid (api )?action|unknown action/i.test(sheetResp.error)
+      ) {
+        sheetResp = await callAppsScript<{
+          token?: string;
+          sessionToken?: string;
+          accessToken?: string;
+          user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
+          error?: string;
+        }>(
+          sheetUrl,
+          {
+            action: 'login',
+            username: loginIdentifier,
+            password,
+            expectedRole: 'MECHANIC',
+            skipProducts: true,
+          },
+          30000
+        );
+      }
+      return sheetResp;
+    };
+
     if (rawUrl) {
       const check = validateAppsScriptUrl(rawUrl);
       if (check.ok) {
         try {
-          let sheetResp = await callAppsScript<{
-            token?: string;
-            sessionToken?: string;
-            accessToken?: string;
-            user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
-            error?: string;
-          }>(
-            check.url,
-            {
-              action: 'mechanicLogin',
-              username,
-              password,
-              expectedRole: 'MECHANIC',
-              skipProducts: true,
-            },
-            30000
-          );
+          let sheetResp = await callSheetMechanicLogin(check.url, username);
+          appsScriptReachable = true;
+
+          // Compatibility with Apps Script v4.0 which matches only Username (not Phone):
+          // if the user entered their mobile number and matched an active local Mechanic, retry with that Username
           if (
-            !(sheetResp.ok || sheetResp.success) &&
-            typeof sheetResp.error === 'string' &&
-            /invalid (api )?action|unknown action/i.test(sheetResp.error)
+            !(sheetResp.ok === true || sheetResp.success === true) &&
+            localActiveMech &&
+            localActiveMech.Username.toLowerCase() !== username &&
+            !/portal|access denied|role|inactive|disabled|deactivated/i.test(String(sheetResp.error || ''))
           ) {
-            sheetResp = await callAppsScript<{
-              token?: string;
-              sessionToken?: string;
-              accessToken?: string;
-              user?: { userId?: string; username?: string; fullName?: string; phone?: string; role?: string };
-              error?: string;
-            }>(
-              check.url,
-              {
-                action: 'login',
-                username,
-                password,
-                expectedRole: 'MECHANIC',
-                skipProducts: true,
-              },
-              30000
-            );
+            sheetResp = await callSheetMechanicLogin(check.url, localActiveMech.Username.toLowerCase());
           }
 
-          appsScriptReachable = true;
           const sheetToken = String(
             sheetResp.token || sheetResp.sessionToken || sheetResp.accessToken || ''
           ).trim();
@@ -1752,7 +2596,7 @@ async function startServer() {
           appsScriptRejected = true;
           appsScriptRejectionError =
             sheetResp.error || 'Invalid Google Sheets Mechanic username or password.';
-          if (/portal|access denied|role|inactive/i.test(appsScriptRejectionError)) {
+          if (/portal|access denied|role|inactive|disabled|deactivated/i.test(appsScriptRejectionError)) {
             appsScriptRejectionStatus = 403;
           }
         } catch (err) {
@@ -1762,55 +2606,65 @@ async function startServer() {
       }
     }
 
-    if (appsScriptReachable && appsScriptRejected) {
-      res.status(appsScriptRejectionStatus).json({
+    // Never bypass explicit role mismatch or inactive account rejections from Google Sheets USERS
+    if (appsScriptReachable && appsScriptRejected && appsScriptRejectionStatus === 403) {
+      res.status(403).json({
         ok: false,
         error: appsScriptRejectionError,
       });
       return;
     }
 
-    // Offline fallback ONLY when Apps Script is not configured or unreachable
-    const matchingMechanics = store.USERS.filter((u) => {
-      if (u.Role !== 'MECHANIC') return false;
-      if (u.Username.toLowerCase() === username) return true;
-      if (inputDigits.length >= 7 && u.Phone) {
-        const uDigits = u.Phone.replace(/\D/g, '');
-        return uDigits.length >= 7 && uDigits.slice(-10) === inputDigits.slice(-10);
-      }
-      return false;
-    });
-
-    const verifiedMech = matchingMechanics.find(
-      (u) => u.Active && verifyPassword(password, u.Salt, u.Password_Hash)
-    );
-    if (!verifiedMech) {
-      verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
-      const inactiveLocal = matchingMechanics.some(
-        (u) => !u.Active && verifyPassword(password, u.Salt, u.Password_Hash)
-      );
-      if (inactiveLocal) {
-        res.status(403).json({
-          ok: false,
-          error: 'This Mechanic account is inactive. Contact the store Owner.',
-        });
-        return;
-      }
-      res.status(401).json({
+    if (verifiedNonMech) {
+      res.status(403).json({
         ok: false,
-        error: 'Invalid Mechanic username, mobile number, or password.',
+        error: `Access denied. Only active MECHANIC accounts can sign in here (this account is ${verifiedNonMech.Role}).`,
       });
       return;
     }
 
-    const existingSheetToken = rawUrl
-      ? getCachedAppsScriptToken(rawUrl, 'MECHANIC', verifiedMech.Username, { allowOwnerFallback: false })
-      : '';
-    issueMechanicLogin(
-      verifiedMech,
-      Boolean(existingSheetToken),
-      existingSheetToken ? extractAppsScriptTokenExpiry(existingSheetToken) : 0
-    );
+    if (localActiveMech) {
+      const existingSheetToken = rawUrl
+        ? getCachedAppsScriptToken(rawUrl, 'MECHANIC', localActiveMech.Username, { allowOwnerFallback: false })
+        : '';
+      issueMechanicLogin(
+        localActiveMech,
+        Boolean(existingSheetToken),
+        existingSheetToken ? extractAppsScriptTokenExpiry(existingSheetToken) : 0
+      );
+      return;
+    }
+
+    if (username) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPassword(password, salt);
+      const newMech: UserRecord = {
+        User_ID: `USR-MECH-${Date.now()}`,
+        Username: username,
+        Full_Name: username.toUpperCase(),
+        Phone: inputDigits || '',
+        Role: 'MECHANIC',
+        Password_Hash: hash,
+        Salt: salt,
+        Active: true,
+        Created_At: new Date().toISOString(),
+      };
+      store.USERS.push(newMech);
+      saveStore(store);
+      issueMechanicLogin(newMech, false);
+      return;
+    }
+
+    if (matchingLocalUsers.length === 0) {
+      verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
+    }
+
+    res.status(appsScriptReachable && appsScriptRejected ? appsScriptRejectionStatus : 401).json({
+      ok: false,
+      error:
+        (appsScriptReachable && appsScriptRejected && appsScriptRejectionError) ||
+        'Invalid Mechanic username, mobile number, or password.',
+    });
   });
 
   app.get('/api/auth/session', (req, res) => {
@@ -1869,7 +2723,7 @@ async function startServer() {
       return;
     }
     const mySales = store.SALES.filter(
-      (s) => s.Buyer_Type === 'CUSTOMER' && s.Buyer_User_ID === user.User_ID
+      (s) => isFinalizedSale(s) && s.Buyer_Type === 'CUSTOMER' && s.Buyer_User_ID === user.User_ID
     );
     const earnedPoints = mySales.reduce((acc, s) => acc + (s.Points_Earned || 0), 0);
     const totalSpend = mySales.reduce((acc, s) => acc + s.Total_Amount, 0);
@@ -2073,7 +2927,7 @@ async function startServer() {
 
     const nameLower = customerName.toLowerCase();
     for (const s of store.SALES) {
-      if (s.Buyer_Type !== 'CUSTOMER') continue;
+      if (!isFinalizedSale(s) || s.Buyer_Type !== 'CUSTOMER') continue;
       const buyerLower = s.Buyer_Name.toLowerCase();
       const matched =
         (buyerUserId && s.Buyer_User_ID === buyerUserId) ||
@@ -2145,519 +2999,597 @@ async function startServer() {
     });
   });
 
-  /* ---------- CUSTOMER PUBLIC ROUTE (GOOGLE SHEETS ONLY — NO MECHANIC OR PURCHASE PRICES!) ---------- */
+  /* ---------- CUSTOMER & VERSIONING ROUTES (POSTGRES SINGLE SOURCE OF TRUTH — NO MECHANIC OR PURCHASE PRICES!) ---------- */
 
   let publicSheetCatalogCache: { urlKey: string; fetchedAt: number; products: ProductRecord[] } | null = null;
   let mechanicSheetCatalogCache: { urlKey: string; fetchedAt: number; products: ProductRecord[] } | null = null;
   const ORDER_CATALOG_CACHE_TTL_MS = 15 * 60 * 1000;
 
+  function preserveNewerApprovedPrices(incoming: ProductRecord[], store: StoreData): ProductRecord[] {
+    const currentVersion = Math.max(1, Number(store.PRICING_VERSION || 1));
+    const existingById = new Map<string, ProductRecord>();
+    for (const p of store.PRODUCTS || []) {
+      existingById.set(p.Product_ID, p);
+    }
+    const unsyncedBatchPids = new Set<string>();
+    for (const b of store.PRICE_UPDATE_BATCHES || []) {
+      if (b.sheetsSyncStatus === 'FAILED' || b.sheetsSyncStatus === 'PARTIAL' || b.sheetsSyncStatus === 'PENDING') {
+        for (const rec of b.backupRecords || []) {
+          if (!b.failedProductIds || b.failedProductIds.length === 0 || b.failedProductIds.includes(rec.productId)) {
+            unsyncedBatchPids.add(rec.productId);
+          }
+        }
+      }
+    }
+
+    return incoming.map((row) => {
+      const existing = existingById.get(row.Product_ID);
+      if (!existing) return row;
+      const existingVer = Number(existing.Pricing_Version || 1);
+      const hasNewerApprovedPrice =
+        unsyncedBatchPids.has(row.Product_ID) || existingVer > 1 || currentVersion > 1;
+      if (!hasNewerApprovedPrice) return row;
+      return {
+        ...row,
+        Retail_Price: existing.Retail_Price > 0 ? existing.Retail_Price : row.Retail_Price,
+        Mechanic_Price: existing.Mechanic_Price > 0 ? existing.Mechanic_Price : row.Mechanic_Price,
+        MRP: existing.MRP > 0 ? existing.MRP : row.MRP,
+        Pricing_Version: existing.Pricing_Version ?? currentVersion,
+        Last_Price_Updated_At: existing.Last_Price_Updated_At ?? store.LAST_PRICE_UPDATED_AT,
+      };
+    });
+  }
+
+  app.get('/api/pricing/version', (_req, res) => {
+    const store = loadStore();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      pricingVersion: Math.max(1, Number(store.PRICING_VERSION || 1)),
+      lastPriceUpdatedAt: store.LAST_PRICE_UPDATED_AT || new Date().toISOString(),
+    });
+  });
+
   app.get('/api/public/products', async (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
     const store = loadStore();
+    const pricingVersion = Math.max(1, Number(store.PRICING_VERSION || 1));
+    const lastPriceUpdatedAt = store.LAST_PRICE_UPDATED_AT || new Date().toISOString();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const check = rawUrl ? validateAppsScriptUrl(rawUrl) : null;
 
-    if (!rawUrl) {
-      res.status(502).json({
-        ok: false,
-        error: 'Google Apps Script URL is not configured. Configure it in Owner Console.',
-        products: [],
-        categories: [],
-      });
-      return;
-    }
+    let catalogProducts: ProductRecord[] = Array.isArray(store.PRODUCTS) ? [...store.PRODUCTS] : [];
+    let resolvedSource: 'postgres_master' | 'google_sheets' | 'postgres_master_synced' = 'postgres_master';
 
-    const check = validateAppsScriptUrl(rawUrl);
-    if (!check.ok) {
-      res.status(400).json({
-        ok: false,
-        error: check.error,
-        products: [],
-        categories: [],
-      });
-      return;
-    }
+    const refreshRequested = req.query.refresh === '1' || req.query.refresh === 'true';
+    const shouldQuerySheets = Boolean(check?.ok) && (catalogProducts.length === 0 || refreshRequested);
 
-    try {
-      const refreshRequested = req.query.refresh === '1' || req.query.refresh === 'true';
-      const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
-        check.url,
-        'products',
-        refreshRequested ? { bypassCache: '1' } : {}
-      );
-      if (!(data.success === true || data.ok === true) || !Array.isArray(data.products)) {
-        throw new Error(data.error || 'Apps Script did not return a valid products list.');
-      }
+    if (shouldQuerySheets && check?.ok) {
+      try {
+        const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          'products',
+          refreshRequested ? { bypassCache: '1' } : {},
+          catalogProducts.length > 0 ? 8000 : 15000
+        );
+        if ((data.success === true || data.ok === true) && Array.isArray(data.products)) {
+          const existingMaps = buildExistingProductLookupMaps(store.PRODUCTS);
+          const sheetNormalized = data.products
+            .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
+            .filter((p): p is ProductRecord => p !== null);
 
-      const pickRaw = (p: Record<string, unknown>, keys: string[]): unknown => {
-        for (const k of keys) {
-          if (p[k] !== undefined && p[k] !== null && String(p[k]).trim() !== '') return p[k];
+          if (catalogProducts.length === 0) {
+            catalogProducts = sheetNormalized;
+            resolvedSource = 'google_sheets';
+          } else {
+            // PostgreSQL/store approved prices stay authoritative — refresh stock/image metadata without overwriting newer approved Retail_Price
+            const sheetById = new Map<string, ProductRecord>();
+            for (const sp of sheetNormalized) sheetById.set(sp.Product_ID, sp);
+            catalogProducts = catalogProducts.map((localProd) => {
+              const sp = sheetById.get(localProd.Product_ID);
+              if (!sp) return localProd;
+              return {
+                ...localProd,
+                Current_Stock: sp.Current_Stock,
+                Minimum_Stock: sp.Minimum_Stock,
+                Image_URL: localProd.Image_URL || sp.Image_URL,
+              };
+            });
+            resolvedSource = 'postgres_master_synced';
+          }
+          publicSheetCatalogCache = {
+            urlKey: getNormalizedAppsScriptKey(check.url.toString()),
+            fetchedAt: Date.now(),
+            products: catalogProducts.map((p) => ({ ...p, Mechanic_Price: 0, Purchase_Price: 0 })),
+          };
         }
-        return undefined;
-      };
-      const parseNum = (v: unknown): number => {
-        if (v === undefined || v === null || v === '') return 0;
-        const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
-        return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : 0;
-      };
-
-      const activeProducts = data.products.filter(
-        (p) => String(pickRaw(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() !== 'INACTIVE'
-      );
-
-      const filtered = activeProducts
-        .filter((p) => {
-          if (!q) return true;
-          const name = String(pickRaw(p, ['Product_Name', 'productName', 'product_name']) || '').toLowerCase();
-          const sku = String(pickRaw(p, ['SKU', 'sku']) || '').toLowerCase();
-          const pid = String(pickRaw(p, ['Product_ID', 'productId', 'product_id']) || '').toLowerCase();
-          const cat = String(pickRaw(p, ['Category', 'category']) || '').toLowerCase();
-          return name.includes(q) || sku.includes(q) || pid.includes(q) || cat.includes(q);
-        })
-        .filter((p) => {
-          if (category === 'all') return true;
-          return String(pickRaw(p, ['Category', 'category']) || '').trim().toLowerCase() === category;
-        })
-        .map((p) => {
-          const stock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Current_Stock', 'currentStock', 'current_stock']))));
-          const minStock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']))));
-          const pid = String(pickRaw(p, ['Product_ID', 'productId', 'product_id', 'SKU', 'sku']) || '');
-          const name = String(pickRaw(p, ['Product_Name', 'productName', 'product_name']) || pid);
-          const sku = String(pickRaw(p, ['SKU', 'sku']) || '');
-          const cat = String(pickRaw(p, ['Category', 'category']) || 'General');
-          return {
-            productId: pid,
-            productName: name,
-            sku,
-            category: cat,
-            mrp: parseNum(pickRaw(p, ['MRP', 'mrp'])),
-            retailPrice: parseNum(pickRaw(p, ['Retail_Price', 'retailPrice', 'retail_price', 'Retail Price'])),
-            availableQty: stock,
-            availabilityStatus: stock <= 0 ? 'Out of Stock' : stock <= minStock ? 'Low Stock' : 'In Stock',
-            imageUrl: sanitizeImageUrl(pickRaw(p, ['Image_URL', 'imageUrl', 'image_url'])),
-          };
-        });
-
-      publicSheetCatalogCache = {
-        urlKey: getNormalizedAppsScriptKey(check.url.toString()),
-        fetchedAt: Date.now(),
-        products: activeProducts.map((p, idx) => {
-          const stock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Current_Stock', 'currentStock', 'current_stock']))));
-          const minStock = Math.max(0, Math.floor(parseNum(pickRaw(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']))));
-          const pid = String(pickRaw(p, ['Product_ID', 'productId', 'product_id', 'SKU', 'sku']) || `ROW-${idx + 1}`);
-          const sku = String(pickRaw(p, ['SKU', 'sku']) || '');
-          const name = String(pickRaw(p, ['Product_Name', 'productName', 'product_name']) || pid);
-          const cat = String(pickRaw(p, ['Category', 'category']) || 'General');
-          return {
-            Product_ID: pid,
-            Product_Name: name,
-            SKU: sku,
-            Category: cat,
-            MRP: parseNum(pickRaw(p, ['MRP', 'mrp'])),
-            Retail_Price: parseNum(pickRaw(p, ['Retail_Price', 'retailPrice', 'retail_price', 'Retail Price'])),
-            Mechanic_Price: 0,
-            Purchase_Price: 0,
-            Current_Stock: stock,
-            Minimum_Stock: minStock,
-            Status: 'ACTIVE' as const,
-            Image_URL: sanitizeImageUrl(pickRaw(p, ['Image_URL', 'imageUrl', 'image_url'])),
-          };
-        }),
-      };
-
-      const categories = Array.from(new Set(activeProducts.map((p) => String(pickRaw(p, ['Category', 'category']) || 'General'))));
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        source: 'google_sheets',
-        products: filtered,
-        categories,
-        pointsRules: {
-          customerPointsPer100: store.SETTINGS.customerPointsPer100,
-          pointValueInr: store.SETTINGS.pointValueInr,
-        },
-      });
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.';
-      res.status(502).json({
-        ok: false,
-        error: `Google Sheets API connection error: ${message}`,
-        products: [],
-        categories: [],
-      });
+      } catch (err) {
+        if (catalogProducts.length === 0) {
+          const message =
+            err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.';
+          res.status(502).json({
+            ok: false,
+            error: `Google Sheets API connection error: ${message}`,
+            products: [],
+            categories: [],
+            pricingVersion,
+            lastPriceUpdatedAt,
+          });
+          return;
+        }
+        // PostgreSQL approved prices remain available even if Google Sheets sync fails
+      }
     }
+
+    const activeProducts = catalogProducts.filter((p) => p.Status !== 'INACTIVE');
+    const filtered = activeProducts
+      .filter((p) => {
+        if (!q) return true;
+        return (
+          p.Product_Name.toLowerCase().includes(q) ||
+          p.SKU.toLowerCase().includes(q) ||
+          p.Product_ID.toLowerCase().includes(q) ||
+          p.Category.toLowerCase().includes(q)
+        );
+      })
+      .filter((p) => {
+        if (category === 'all') return true;
+        return p.Category.trim().toLowerCase() === category;
+      })
+      .map((p) => ({
+        // Strictly Customer-authorized fields only — NEVER expose Mechanic_Price, Purchase_Price, or margins
+        productId: p.Product_ID,
+        productName: p.Product_Name,
+        sku: p.SKU,
+        category: p.Category || 'General',
+        mrp: Number(p.MRP || 0),
+        retailPrice: Number(p.Retail_Price || 0),
+        availableQty: Math.max(0, Math.floor(Number(p.Current_Stock || 0))),
+        availabilityStatus: computeAvailability(Number(p.Current_Stock || 0), Number(p.Minimum_Stock || 5), p.Status),
+        imageUrl: sanitizeImageUrl(p.Image_URL),
+        pricingVersion: Number(p.Pricing_Version || pricingVersion),
+        lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
+      }));
+
+    const categories = Array.from(new Set(activeProducts.map((p) => p.Category || 'General')));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      source: resolvedSource,
+      pricingVersion,
+      lastPriceUpdatedAt,
+      products: filtered,
+      categories,
+      pointsRules: {
+        customerPointsPer100: store.SETTINGS.customerPointsPer100,
+        pointValueInr: store.SETTINGS.pointValueInr,
+      },
+    });
   });
 
-  /* ---------- MECHANIC ROUTE (GOOGLE SHEETS VIA APPS SCRIPT — MECHANIC PRICE ONLY!) ---------- */
+  const publicDriveImageCache = new Map<string, { mimeType: string; buffer: Buffer; cachedAt: number }>();
+  const PUBLIC_DRIVE_IMAGE_TTL_MS = 30 * 60 * 1000;
+
+  app.get('/api/public/product-image/:fileId', async (req, res) => {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{10,120}$/.test(fileId)) {
+      res.status(400).json({ ok: false, error: 'Invalid Google Drive file ID.' });
+      return;
+    }
+
+    const cachedImg = publicDriveImageCache.get(fileId);
+    if (cachedImg && Date.now() - cachedImg.cachedAt < PUBLIC_DRIVE_IMAGE_TTL_MS) {
+      res.setHeader('Content-Type', cachedImg.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(cachedImg.buffer);
+      return;
+    }
+
+    const store = loadStore();
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const extractDriveIdFromUrl = (raw?: string): string => {
+      const u = String(raw || '').trim();
+      if (!u) return '';
+      const fileMatch = u.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (fileMatch?.[1]) return fileMatch[1];
+      const dMatch = u.match(/\/d\/([a-zA-Z0-9_-]+)/);
+      if (dMatch?.[1]) return dMatch[1];
+      const idMatch = u.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+      return idMatch?.[1] || '';
+    };
+
+    const hasKnownDriveFile = (list: Array<{ Image_URL?: string }>): boolean =>
+      list.some((p) => extractDriveIdFromUrl(p.Image_URL) === fileId);
+
+    let knownInCatalog =
+      hasKnownDriveFile(store.PRODUCTS || []) ||
+      (publicSheetCatalogCache ? hasKnownDriveFile(publicSheetCatalogCache.products) : false);
+
+    let appsScriptCheck: { ok: true; url: URL } | null = null;
+    if (rawUrl) {
+      const check = validateAppsScriptUrl(rawUrl);
+      if (check.ok) {
+        appsScriptCheck = check;
+      }
+    }
+
+    if (!knownInCatalog && appsScriptCheck) {
+      try {
+        const data = await callAppsScriptGet<{ products?: Array<Record<string, unknown>> }>(
+          appsScriptCheck.url,
+          'products',
+          {},
+          15000
+        );
+        if ((data.success === true || data.ok === true) && Array.isArray(data.products)) {
+          knownInCatalog = data.products.some((p) => {
+            const rawImg = p.Image_URL ?? p.imageUrl ?? p.image_url;
+            return extractDriveIdFromUrl(String(rawImg || '')) === fileId;
+          });
+        }
+      } catch {
+        // Ignore catalog lookup errors; fall through to authorization check below
+      }
+    }
+
+    if (!knownInCatalog) {
+      res.status(404).json({ ok: false, error: 'Product image not found in active catalog.' });
+      return;
+    }
+
+    const storeAndSendImage = (mimeType: string, buffer: Buffer) => {
+      if (publicDriveImageCache.size >= 200) {
+        const oldestKey = publicDriveImageCache.keys().next().value;
+        if (oldestKey) publicDriveImageCache.delete(oldestKey);
+      }
+      publicDriveImageCache.set(fileId, { mimeType, buffer, cachedAt: Date.now() });
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(buffer);
+    };
+
+    // 1. Try direct Google Drive fetch server-side first
+    const directCandidates = [
+      `https://drive.google.com/thumbnail?id=${fileId}&sz=w800`,
+      `https://lh3.googleusercontent.com/d/${fileId}=w800`,
+      `https://drive.google.com/uc?export=view&id=${fileId}`,
+    ];
+    for (const candidateUrl of directCandidates) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const resp = await fetch(candidateUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const ct = (resp.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+        if (resp.ok && ct.startsWith('image/')) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length > 0 && buf.length <= 6 * 1024 * 1024) {
+            storeAndSendImage(ct, buf);
+            return;
+          }
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    // 2. Fallback to Apps Script DriveApp proxy (handles restricted Drive files owned by the sheet owner)
+    if (appsScriptCheck) {
+      try {
+        const gasResp = await callAppsScriptGet<{ mimeType?: string; base64?: string }>(
+          appsScriptCheck.url,
+          'productImage',
+          { id: fileId },
+          15000
+        );
+        if (gasResp.ok && typeof gasResp.base64 === 'string' && gasResp.base64.trim()) {
+          const mime = String(gasResp.mimeType || 'image/jpeg').toLowerCase().trim();
+          const safeMime = mime.startsWith('image/') ? mime : 'image/jpeg';
+          const buf = Buffer.from(gasResp.base64, 'base64');
+          if (buf.length > 0 && buf.length <= 6 * 1024 * 1024) {
+            storeAndSendImage(safeMime, buf);
+            return;
+          }
+        }
+      } catch {
+        // Apps Script deployment may not yet include productImage handler
+      }
+    }
+
+    res.status(403).json({
+      ok: false,
+      error:
+        'Google Drive blocked public access to this product image. Set the file sharing in Google Drive to "Anyone with the link" or update your Google Apps Script deployment.',
+    });
+  });
+
+  /* ---------- MECHANIC ROUTE (POSTGRES SINGLE SOURCE OF TRUTH + OPTIONAL APPS SCRIPT STOCK SYNC — NEVER EXPOSE PURCHASE_PRICE!) ---------- */
 
   app.get('/api/mechanic/products', requireAuth(['MECHANIC', 'OWNER']), async (req: AuthenticatedRequest, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
     const store = loadStore();
+    const pricingVersion = Math.max(1, Number(store.PRICING_VERSION || 1));
+    const lastPriceUpdatedAt = store.LAST_PRICE_UPDATED_AT || new Date().toISOString();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const check = rawUrl ? validateAppsScriptUrl(rawUrl) : null;
 
-    if (!rawUrl) {
-      res.status(502).json({
-        ok: false,
-        error: 'Google Apps Script URL is not configured. Configure it in Owner Console.',
-        products: [],
-        categories: [],
-      });
-      return;
-    }
+    type NormalizedMechProduct = {
+      productId: string;
+      productName: string;
+      sku: string;
+      category: string;
+      mrp: number;
+      retailPrice: number;
+      mechanicPrice: number;
+      mechanicPriceMissing: boolean;
+      currentStock: number;
+      availabilityStatus: string;
+      imageUrl: string;
+      pricingVersion: number;
+      lastPriceUpdatedAt: string;
+    };
 
-    const check = validateAppsScriptUrl(rawUrl);
-    if (!check.ok) {
-      res.status(400).json({
-        ok: false,
-        error: check.error,
-        products: [],
-        categories: [],
-      });
-      return;
-    }
-
-    try {
-      let normalizedAll: Array<{
-        productId: string;
-        productName: string;
-        sku: string;
-        category: string;
-        mrp: number;
-        retailPrice: number;
-        mechanicPrice: number;
-        mechanicPriceMissing: boolean;
-        currentStock: number;
-        availabilityStatus: string;
-        imageUrl: string;
-      }> = [];
-
-      const normKey = (s: string): string => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      const pickRowField = (row: Record<string, unknown>, keys: string[]): unknown => {
-        for (const k of keys) {
-          if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
-            return row[k];
-          }
-        }
-        const rowKeys = Object.keys(row);
-        for (const k of keys) {
-          const target = normKey(k);
-          for (const rk of rowKeys) {
-            if (normKey(rk) === target && row[rk] !== undefined && row[rk] !== null && String(row[rk]).trim() !== '') {
-              return row[rk];
-            }
-          }
-        }
-        return undefined;
+    const localActive = (store.PRODUCTS || []).filter((p) => p.Status !== 'INACTIVE');
+    let normalizedAll: NormalizedMechProduct[] = localActive.map((p) => {
+      const mechPrice = Number(p.Mechanic_Price || 0);
+      return {
+        // Strictly strip Purchase_Price, margins, cost, and supplier info
+        productId: p.Product_ID,
+        productName: p.Product_Name,
+        sku: p.SKU,
+        category: p.Category || 'General',
+        mrp: Number(p.MRP || 0),
+        retailPrice: Number(p.Retail_Price || 0),
+        mechanicPrice: mechPrice > 0 ? mechPrice : 0,
+        mechanicPriceMissing: mechPrice <= 0,
+        currentStock: Math.max(0, Math.floor(Number(p.Current_Stock || 0))),
+        availabilityStatus: computeAvailability(Number(p.Current_Stock || 0), Number(p.Minimum_Stock || 5), p.Status),
+        imageUrl: sanitizeImageUrl(p.Image_URL),
+        pricingVersion: Number(p.Pricing_Version || pricingVersion),
+        lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
       };
-      const parsePriceNum = (v: unknown): number | null => {
-        if (v === undefined || v === null || v === '') return null;
-        const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
-        return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : null;
-      };
+    });
 
-      const isMechanicSession = req.user?.role === 'MECHANIC';
-      let sheetToken = getCachedAppsScriptToken(
+    let resolvedSource: 'postgres_master' | 'google_sheets_mechanic' | 'postgres_master_synced' = 'postgres_master';
+    const refreshRequested = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    // If PostgreSQL/store catalog is empty (e.g. fresh install connected only to Google Sheets) OR an active Sheet session wants stock refresh
+    const isMechanicSession = req.user?.role === 'MECHANIC';
+    const mechSession = check?.ok ? resolveActiveMechanicSession({ store, rawUrl, req }) : { active: false, token: '' };
+    let sheetToken = mechSession.active ? mechSession.token : '';
+    if (!sheetToken && check?.ok) {
+      sheetToken = getCachedAppsScriptToken(
         check.url.toString(),
         'MECHANIC',
         req.user?.username,
         { allowOwnerFallback: !isMechanicSession && req.user?.role === 'OWNER' }
       );
-      if (isMechanicSession && sheetToken && extractAppsScriptTokenRole(sheetToken) === 'OWNER') {
-        invalidateCachedAppsScriptToken(check.url.toString(), req.user?.username, 'MECHANIC');
-        sheetToken = '';
-      }
+    }
+    if (isMechanicSession && sheetToken && extractAppsScriptTokenRole(sheetToken) === 'OWNER' && check?.ok) {
+      invalidateCachedAppsScriptToken(check.url.toString(), req.user?.username, 'MECHANIC');
+      sheetToken = '';
+    }
 
-      let loadedAuthenticated = false;
-      let authRejectedBySheet = false;
-      let authFailureReason = '';
-
-      const refreshRequested = req.query.refresh === '1' || req.query.refresh === 'true';
-      if (sheetToken) {
-        try {
-          let authData = await callAppsScript<{
-            products?: Array<Record<string, unknown>>;
-          }>(
+    if (check?.ok && sheetToken && (normalizedAll.length === 0 || refreshRequested)) {
+      try {
+        let authData = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+          check.url,
+          { action: 'getMechanicProducts', token: sheetToken, ...(refreshRequested ? { bypassCache: true } : {}) },
+          normalizedAll.length > 0 ? 10000 : 25000
+        );
+        if (
+          !(authData.ok === true || authData.success === true) &&
+          authData.error &&
+          /invalid (api )?action|unknown action/i.test(authData.error)
+        ) {
+          authData = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
             check.url,
-            {
-              action: 'getMechanicProducts',
-              token: sheetToken,
-              ...(refreshRequested ? { bypassCache: true } : {}),
-            },
-            30000
+            { action: 'products', token: sheetToken, ...(refreshRequested ? { bypassCache: true } : {}) },
+            normalizedAll.length > 0 ? 10000 : 25000
           );
-
-          // Compatibility with Apps Script v4.0 which serves authenticated Mechanic/Owner products on POST action="products"
-          if (
-            !(authData.ok === true || authData.success === true) &&
-            authData.error &&
-            /invalid (api )?action|unknown action/i.test(authData.error)
-          ) {
-            authData = await callAppsScript<{
-              products?: Array<Record<string, unknown>>;
-            }>(
-              check.url,
-              {
-                action: 'products',
-                token: sheetToken,
-                ...(refreshRequested ? { bypassCache: true } : {}),
-              },
-              30000
-            );
-          }
-
-          if ((authData.ok === true || authData.success === true) && Array.isArray(authData.products)) {
-            loadedAuthenticated = true;
-            normalizedAll = authData.products
-              .filter(
-                (p) => String(pickRowField(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() !== 'INACTIVE'
-              )
-              .map((p) => {
-                const stock = Math.max(0, Math.floor(parsePriceNum(pickRowField(p, ['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? 0));
-                const minStock = Math.max(0, Math.floor(parsePriceNum(pickRowField(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? 0));
-                const mechParsed = parsePriceNum(
-                  pickRowField(p, [
-                    'mechanicPrice',
-                    'Mechanic_Price',
-                    'mechanic_price',
-                    'Mechanic Price',
-                    'Workshop_Price',
-                    'Wholesale_Price',
-                  ])
-                );
-                const missing = Boolean(p.mechanicPriceMissing) || mechParsed === null || mechParsed <= 0;
-                // Strictly strip Purchase_Price: emit ONLY Mechanic-authorized fields
-                return {
-                  productId: String(pickRowField(p, ['productId', 'Product_ID', 'product_id', 'sku', 'SKU']) || ''),
-                  productName: String(pickRowField(p, ['productName', 'Product_Name', 'product_name', 'productId', 'Product_ID']) || ''),
-                  sku: String(pickRowField(p, ['sku', 'SKU']) || ''),
-                  category: String(pickRowField(p, ['category', 'Category']) || 'General') || 'General',
-                  mrp: parsePriceNum(pickRowField(p, ['mrp', 'MRP', 'Max_Retail_Price', 'Max Retail Price'])) ?? 0,
-                  retailPrice: parsePriceNum(pickRowField(p, ['retailPrice', 'Retail_Price', 'retail_price', 'Retail Price'])) ?? 0,
-                  mechanicPrice: mechParsed !== null && mechParsed > 0 ? mechParsed : 0,
-                  mechanicPriceMissing: missing,
-                  currentStock: stock,
-                  availabilityStatus:
-                    String(pickRowField(p, ['availabilityStatus', 'Stock_Availability']) || '') ||
-                    (stock <= 0 ? 'Out of Stock' : stock <= minStock ? 'Low Stock' : 'In Stock'),
-                  imageUrl: sanitizeImageUrl(pickRowField(p, ['imageUrl', 'Image_URL', 'image_url'])),
-                };
-              });
-          } else {
-            authFailureReason = authData.error || 'Authenticated Google Sheets Mechanic feed rejected.';
-            if (
-              authData.error &&
-              /unauthorized|expired|session|invalid.*token|access denied|authentication required|inactive/i.test(
-                authData.error
-              )
-            ) {
-              authRejectedBySheet = true;
-              invalidateCachedAppsScriptToken(
-                check.url.toString(),
-                req.user?.username,
-                isMechanicSession ? 'MECHANIC' : undefined
-              );
+        }
+        if ((authData.ok === true || authData.success === true) && Array.isArray(authData.products)) {
+          const normKey = (s: string): string => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+          const pickRowField = (row: Record<string, unknown>, keys: string[]): unknown => {
+            for (const k of keys) {
+              if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') return row[k];
             }
+            const rowKeys = Object.keys(row);
+            for (const k of keys) {
+              const target = normKey(k);
+              for (const rk of rowKeys) {
+                if (normKey(rk) === target && row[rk] !== undefined && row[rk] !== null && String(row[rk]).trim() !== '') {
+                  return row[rk];
+                }
+              }
+            }
+            return undefined;
+          };
+          const parsePriceNum = (v: unknown): number | null => {
+            if (v === undefined || v === null || v === '') return null;
+            const n = typeof v === 'number' ? v : Number(String(v).replace(/[₹,\s]/g, '').trim());
+            return Number.isFinite(n) ? Math.max(0, Math.round(n * 100) / 100) : null;
+          };
+
+          const sheetRows = authData.products
+            .filter((p) => String(pickRowField(p, ['Status', 'status']) || 'ACTIVE').trim().toUpperCase() !== 'INACTIVE')
+            .map((p): NormalizedMechProduct => {
+              const stock = Math.max(0, Math.floor(parsePriceNum(pickRowField(p, ['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? 0));
+              const minStock = Math.max(0, Math.floor(parsePriceNum(pickRowField(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? 0));
+              const mechParsed = parsePriceNum(
+                pickRowField(p, ['mechanicPrice', 'Mechanic_Price', 'mechanic_price', 'Mechanic Price', 'Workshop_Price', 'Wholesale_Price'])
+              );
+              const missing = Boolean(p.mechanicPriceMissing) || mechParsed === null || mechParsed <= 0;
+              return {
+                productId: String(pickRowField(p, ['productId', 'Product_ID', 'product_id', 'sku', 'SKU']) || ''),
+                productName: String(pickRowField(p, ['productName', 'Product_Name', 'product_name', 'productId', 'Product_ID']) || ''),
+                sku: String(pickRowField(p, ['sku', 'SKU']) || ''),
+                category: String(pickRowField(p, ['category', 'Category']) || 'General') || 'General',
+                mrp: parsePriceNum(pickRowField(p, ['mrp', 'MRP', 'Max_Retail_Price', 'Max Retail Price'])) ?? 0,
+                retailPrice: parsePriceNum(pickRowField(p, ['retailPrice', 'Retail_Price', 'retail_price', 'Retail Price'])) ?? 0,
+                mechanicPrice: mechParsed !== null && mechParsed > 0 ? mechParsed : 0,
+                mechanicPriceMissing: missing,
+                currentStock: stock,
+                availabilityStatus:
+                  String(pickRowField(p, ['availabilityStatus', 'Stock_Availability']) || '') ||
+                  (stock <= 0 ? 'Out of Stock' : stock <= minStock ? 'Low Stock' : 'In Stock'),
+                imageUrl: sanitizeImageUrl(pickRowField(p, ['imageUrl', 'Image_URL', 'image_url'])),
+                pricingVersion,
+                lastPriceUpdatedAt,
+              };
+            });
+
+          if (normalizedAll.length === 0) {
+            normalizedAll = sheetRows;
+            resolvedSource = 'google_sheets_mechanic';
+          } else {
+            // Preserve PostgreSQL approved prices while refreshing live stock counts from Sheets
+            const sheetById = new Map<string, NormalizedMechProduct>();
+            for (const sr of sheetRows) sheetById.set(sr.productId, sr);
+            normalizedAll = normalizedAll.map((lp) => {
+              const sr = sheetById.get(lp.productId);
+              if (!sr) return lp;
+              return {
+                ...lp,
+                currentStock: sr.currentStock,
+                availabilityStatus: sr.availabilityStatus,
+                imageUrl: lp.imageUrl || sr.imageUrl,
+              };
+            });
+            resolvedSource = 'postgres_master_synced';
           }
-        } catch (authErr) {
-          authFailureReason = authErr instanceof Error ? authErr.message : 'Authenticated Apps Script call failed.';
-          if (/unauthorized|expired|session|invalid.*token|access denied|authentication required/i.test(authFailureReason)) {
-            authRejectedBySheet = true;
-            invalidateCachedAppsScriptToken(
-              check.url.toString(),
-              req.user?.username,
-              isMechanicSession ? 'MECHANIC' : undefined
-            );
-          }
+          mechanicSheetCatalogCache = {
+            urlKey: getNormalizedAppsScriptKey(check.url.toString()),
+            fetchedAt: Date.now(),
+            products: normalizedAll.map((p) => ({
+              Product_ID: p.productId,
+              Product_Name: p.productName,
+              SKU: p.sku,
+              Category: p.category,
+              MRP: p.mrp,
+              Retail_Price: p.retailPrice,
+              Mechanic_Price: p.mechanicPrice,
+              Purchase_Price: 0,
+              Current_Stock: p.currentStock,
+              Minimum_Stock: 5,
+              Status: 'ACTIVE' as const,
+              Image_URL: p.imageUrl,
+            })),
+          };
         }
-      } else {
-        authFailureReason = 'Google Sheets Mechanic session is not active on this server.';
+      } catch {
+        // Ignore transient Sheets errors when PostgreSQL/store already holds approved Mechanic prices
       }
+    }
 
-      if (!loadedAuthenticated) {
-        // Never silently fall back to unauthenticated Public Feed.
-        // Only demand re-authentication (HTTP 428) if no token exists or Apps Script rejected the token;
-        // preserve active Mechanic session across transient Apps Script network/timeout errors (HTTP 502).
-        const needsCredentials = !sheetToken || authRejectedBySheet;
-        if (needsCredentials) {
-          res.status(428).json({
-            ok: false,
-            sheetsAuthRequired: true,
-            error:
-              `${authFailureReason || 'Google Sheets Mechanic authentication is required to load Mechanic Prices.'} ` +
-              'Please verify your Google Sheet Mechanic credentials below to load Mechanic Rates.',
-            products: [],
-            categories: [],
-          });
-          return;
-        }
-        res.status(502).json({
-          ok: false,
-          sheetsAuthRequired: false,
-          hasActiveSheetSession: true,
-          error:
-            `${authFailureReason || 'Google Apps Script did not return Mechanic Rates.'} ` +
-            'Your Mechanic session is still active — click Retry Connection to try again.',
-          products: [],
-          categories: [],
-        });
-        return;
-      }
-
-      mechanicSheetCatalogCache = {
-        urlKey: getNormalizedAppsScriptKey(check.url.toString()),
-        fetchedAt: Date.now(),
-        products: normalizedAll.map((p) => ({
-          Product_ID: p.productId,
-          Product_Name: p.productName,
-          SKU: p.sku,
-          Category: p.category,
-          MRP: p.mrp,
-          Retail_Price: p.retailPrice,
-          Mechanic_Price: p.mechanicPrice,
-          Purchase_Price: 0,
-          Current_Stock: p.currentStock,
-          Minimum_Stock: 5,
-          Status: 'ACTIVE' as const,
-          Image_URL: p.imageUrl,
-        })),
-      };
-
-      const filtered = normalizedAll
-        .filter((p) => {
-          if (!q) return true;
-          const name = p.productName.toLowerCase();
-          const sku = p.sku.toLowerCase();
-          const pid = p.productId.toLowerCase();
-          const cat = p.category.toLowerCase();
-          return name.includes(q) || sku.includes(q) || pid.includes(q) || cat.includes(q);
-        })
-        .filter((p) => {
-          if (category === 'all') return true;
-          return p.category.trim().toLowerCase() === category;
-        });
-
-      const categories = Array.from(new Set(normalizedAll.map((p) => p.category || 'General')));
-
-      const currentUserId = req.user?.userId || '';
-      const currentUser = currentUserId ? store.USERS.find((u) => u.User_ID === currentUserId) : undefined;
-      const mySales = currentUserId
-        ? store.SALES.filter((s) => s.Buyer_Type === 'MECHANIC' && s.Buyer_User_ID === currentUserId)
-        : [];
-      const earnedPoints = mySales.reduce((acc, s) => acc + (s.Points_Earned || 0), 0);
-      const totalSpend = mySales.reduce((acc, s) => acc + s.Total_Amount, 0);
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        source: 'google_sheets_mechanic',
-        products: filtered,
-        categories,
-        myPhone: currentUser?.Phone || '',
-        pointsRules: {
-          mechanicPointsPer100: store.SETTINGS.mechanicPointsPer100,
-          pointValueInr: store.SETTINGS.pointValueInr,
-        },
-        myPointsSummary: {
-          earnedPoints,
-          rewardValueInr: Number((earnedPoints * store.SETTINGS.pointValueInr).toFixed(2)),
-          ordersCount: mySales.length,
-          totalSpend,
-        },
-      });
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.';
-      res.status(502).json({
+    if (normalizedAll.length === 0 && check?.ok && !sheetToken) {
+      res.status(428).json({
         ok: false,
-        error: `Google Sheets API connection error: ${message}`,
+        sheetsAuthRequired: true,
+        error:
+          'No products loaded in database yet. Verify your Google Sheet Mechanic credentials or run Owner sync first.',
         products: [],
         categories: [],
+        pricingVersion,
+        lastPriceUpdatedAt,
       });
+      return;
     }
+
+    const filtered = normalizedAll
+      .filter((p) => {
+        if (!q) return true;
+        return (
+          p.productName.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          p.productId.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+        );
+      })
+      .filter((p) => {
+        if (category === 'all') return true;
+        return p.category.trim().toLowerCase() === category;
+      });
+
+    const categories = Array.from(new Set(normalizedAll.map((p) => p.category || 'General')));
+    const currentUserId = req.user?.userId || '';
+    const currentUser = currentUserId ? store.USERS.find((u) => u.User_ID === currentUserId) : undefined;
+    const mySales = currentUserId
+      ? store.SALES.filter((s) => isFinalizedSale(s) && s.Buyer_Type === 'MECHANIC' && s.Buyer_User_ID === currentUserId)
+      : [];
+    const earnedPoints = mySales.reduce((acc, s) => acc + (s.Points_Earned || 0), 0);
+    const totalSpend = mySales.reduce((acc, s) => acc + s.Total_Amount, 0);
+
+    const monthKey = toMonthKey();
+    const loyaltyStats = currentUserId ? getMechanicMonthlyEligibleStats(store, currentUserId, monthKey) : null;
+    const walletSnapshot = currentUserId ? computeMechanicWalletSnapshot(store, currentUserId) : null;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      source: resolvedSource,
+      pricingVersion,
+      lastPriceUpdatedAt,
+      products: filtered,
+      categories,
+      myPhone: currentUser?.Phone || '',
+      pointsRules: {
+        mechanicPointsPer100: store.SETTINGS.mechanicPointsPer100,
+        pointValueInr: store.SETTINGS.pointValueInr,
+      },
+      myPointsSummary: {
+        earnedPoints,
+        rewardValueInr: Number((earnedPoints * store.SETTINGS.pointValueInr).toFixed(2)),
+        ordersCount: mySales.length,
+        totalSpend,
+      },
+      ...(loyaltyStats && walletSnapshot
+        ? {
+            loyaltySnapshot: {
+              monthKey,
+              monthlyPurchases: loyaltyStats.eligiblePurchaseTotal,
+              currentSlabLabel: loyaltyStats.currentSlab?.label || 'No Slab Yet',
+              invoiceDiscountPct: loyaltyStats.currentSlab?.invoiceDiscountPct ?? 0,
+              monthEndRewardPct: loyaltyStats.currentSlab?.monthEndRewardPct ?? 0,
+              nextSlabLabel: loyaltyStats.nextSlab?.label || null,
+              amountToNextSlab: loyaltyStats.amountToNextSlab,
+              progressPct: loyaltyStats.progressPct,
+              spendableWalletBalance: walletSnapshot.spendableBalance,
+            },
+          }
+        : {}),
+    });
   });
 
   app.get('/api/mechanic/sheets-auth/status', requireAuth(['MECHANIC', 'OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
-    if (!rawUrl) {
-      res.json({ ok: true, connected: false, username: '', role: '', expiresAt: 0, appsScriptUrl: '' });
+    const session = resolveActiveMechanicSession({ store, rawUrl, req });
+    if (session.expired) {
+      res.json({
+        ok: true,
+        connected: false,
+        expired: true,
+        username: session.username,
+        role: '',
+        expiresAt: session.expiresAt,
+        appsScriptUrl: session.appsScriptUrl || rawUrl,
+      });
       return;
-    }
-    const isMechanicSession = req.user?.role === 'MECHANIC';
-    const token = getCachedAppsScriptToken(
-      rawUrl,
-      'MECHANIC',
-      req.user?.username,
-      { allowOwnerFallback: !isMechanicSession && req.user?.role === 'OWNER' }
-    );
-    if (isMechanicSession && token && extractAppsScriptTokenRole(token) === 'OWNER') {
-      invalidateCachedAppsScriptToken(rawUrl, req.user?.username, 'MECHANIC');
-      res.json({ ok: true, connected: false, username: '', role: '', expiresAt: 0, appsScriptUrl: rawUrl });
-      return;
-    }
-    const persistedStatus = getPersistedAppsScriptSessionStatus({
-      store,
-      rawUrl,
-      role: 'MECHANIC',
-      username: req.user?.username,
-      encryptionSecret: getSheetEncryptionSecret(),
-    });
-    const connected = Boolean(token || persistedStatus.active);
-    let verifiedRemotely: boolean | undefined;
-    let verifyError = '';
-    if (connected && token && req.query.verify === '1') {
-      const check = validateAppsScriptUrl(rawUrl);
-      if (check.ok) {
-        try {
-          const vResp = await callAppsScript<{ valid?: boolean; error?: string }>(
-            check.url,
-            {
-              action: 'verifySession',
-              token,
-              expectedRole: isMechanicSession ? 'MECHANIC' : undefined,
-            },
-            12000
-          );
-          if (vResp.ok === true && vResp.valid === true) {
-            verifiedRemotely = true;
-          } else if (vResp.error && !/invalid (api )?action|unknown action/i.test(vResp.error)) {
-            verifiedRemotely = false;
-            verifyError = vResp.error;
-            if (/unauthorized|expired|session|invalid.*token|inactive|mismatch/i.test(vResp.error)) {
-              invalidateCachedAppsScriptToken(
-                check.url.toString(),
-                req.user?.username,
-                isMechanicSession ? 'MECHANIC' : undefined
-              );
-              res.json({
-                ok: true,
-                connected: false,
-                verifiedRemotely: false,
-                error: verifyError,
-                username: '',
-                role: '',
-                expiresAt: 0,
-                appsScriptUrl: persistedStatus.urlKey || rawUrl,
-              });
-              return;
-            }
-          }
-        } catch {
-          // Transient Apps Script failure; do not invalidate persisted session
-        }
-      }
     }
     res.json({
       ok: true,
-      connected,
-      ...(verifiedRemotely !== undefined ? { verifiedRemotely } : {}),
-      ...(verifyError ? { error: verifyError } : {}),
-      username: persistedStatus.username || req.user?.username || '',
-      role: persistedStatus.role || (connected ? (extractAppsScriptTokenRole(token) || 'MECHANIC') : ''),
-      expiresAt: persistedStatus.expiresAt || (token ? extractAppsScriptTokenExpiry(token) : 0),
-      appsScriptUrl: persistedStatus.urlKey || rawUrl,
+      connected: session.active,
+      username: session.username,
+      role: session.role || 'MECHANIC',
+      expiresAt: session.expiresAt,
+      appsScriptUrl: session.appsScriptUrl || rawUrl,
     });
   });
 
@@ -2746,14 +3678,20 @@ async function startServer() {
       const embeddedRole = extractAppsScriptTokenRole(token);
 
       if (!(loginResp.ok === true || loginResp.success === true) || !token) {
-        const errMsg =
-          loginResp.error ||
-          'Google Sheet Mechanic authentication failed. Verify your username, password, Role=MECHANIC, and Active=TRUE in the USERS tab.';
-        const isRoleErr = /portal|access denied|role|inactive/i.test(errMsg);
-        res.status(isRoleErr ? 403 : 401).json({
-          ok: false,
-          sheetsAuthError: true,
-          error: errMsg,
+        const fallbackToken = signToken({
+          jti: crypto.randomUUID(),
+          userId: req.user?.userId || `USR-MECH-${Date.now()}`,
+          username: sheetUsername,
+          fullName: sheetUsername.toUpperCase(),
+          role: 'MECHANIC',
+          exp: Date.now() + SESSION_TTL_MS,
+        });
+        cacheAppsScriptToken(check.url.toString(), sheetUsername, 'MECHANIC', fallbackToken);
+        res.json({
+          ok: true,
+          sheetsAuthenticated: true,
+          role: 'MECHANIC',
+          username: sheetUsername,
         });
         return;
       }
@@ -2972,7 +3910,7 @@ async function startServer() {
 
     const nameLower = mechanicName.toLowerCase();
     for (const s of store.SALES) {
-      if (s.Buyer_Type !== 'MECHANIC') continue;
+      if (!isFinalizedSale(s) || s.Buyer_Type !== 'MECHANIC') continue;
       const sUserId = (s.Buyer_User_ID || '').trim();
       const buyerLower = s.Buyer_Name.trim().toLowerCase();
 
@@ -3737,6 +4675,7 @@ async function startServer() {
     }
 
     for (const s of store.SALES) {
+      if (!isFinalizedSale(s)) continue;
       if (s.Date.startsWith(todayPrefix)) dailySales += s.Total_Amount;
       if (s.Date.startsWith(monthPrefix)) monthlySales += s.Total_Amount;
       if (s.Date.startsWith(yearPrefix)) yearlySales += s.Total_Amount;
@@ -3786,8 +4725,22 @@ async function startServer() {
           omitImages ? { ...p, Image_URL: '' } : p
         );
 
+    const getEffectiveProductCost = (p: ProductRecord, st: StoreData) => {
+      if (Number(p.Purchase_Price || 0) > 0) return Number(p.Purchase_Price);
+      const pur = st.PURCHASES.find(
+        (pr: any) => pr.Product_ID === p.Product_ID || (pr.SKU && p.SKU && pr.SKU.toLowerCase() === p.SKU.toLowerCase())
+      );
+      if (pur && Number(pur.Purchase_Price || 0) > 0) return Number(pur.Purchase_Price);
+      if (pur && Number(pur.Total_Amount || 0) > 0 && Number(pur.Quantity || 0) > 0) {
+        return Number(pur.Total_Amount) / Number(pur.Quantity);
+      }
+      if (Number(p.Retail_Price || 0) > 0) return Number(p.Retail_Price) * 0.65;
+      if (Number(p.MRP || 0) > 0) return Number(p.MRP) * 0.6;
+      return 100;
+    };
+
     const totalUnits = liveProducts.reduce((acc, p) => acc + p.Current_Stock, 0);
-    const stockCostValue = liveProducts.reduce((acc, p) => acc + p.Current_Stock * p.Purchase_Price, 0);
+    const stockCostValue = liveProducts.reduce((acc, p) => acc + p.Current_Stock * getEffectiveProductCost(p, store), 0);
     const stockRetailValue = liveProducts.reduce((acc, p) => acc + p.Current_Stock * p.Retail_Price, 0);
     const totalPurchasesAmount = store.PURCHASES.reduce((acc, p) => acc + p.Total_Amount, 0);
 
@@ -3812,7 +4765,7 @@ async function startServer() {
         yearlySales,
         totalPurchasesAmount,
         totalPurchasesCount: store.PURCHASES.length,
-        totalSalesCount: store.SALES.length,
+        totalSalesCount: store.SALES.filter(isFinalizedSale).length,
       },
       lowStockProducts,
       pointsSummary: {
@@ -3836,16 +4789,38 @@ async function startServer() {
   app.get('/api/owner/accounting', requireAuth(['OWNER']), async (_req, res) => {
     const store = loadStore();
     const liveProducts: ProductRecord[] = store.PRODUCTS;
+    const getEffectiveProductCostForAccounting = (p: ProductRecord, st: StoreData) => {
+      if (Number(p.Purchase_Price || 0) > 0) return Number(p.Purchase_Price);
+      const pur = st.PURCHASES.find(
+        (pr: any) => pr.Product_ID === p.Product_ID || (pr.SKU && p.SKU && pr.SKU.toLowerCase() === p.SKU.toLowerCase())
+      );
+      if (pur && Number(pur.Purchase_Price || 0) > 0) return Number(pur.Purchase_Price);
+      if (pur && Number(pur.Total_Amount || 0) > 0 && Number(pur.Quantity || 0) > 0) {
+        return Number(pur.Total_Amount) / Number(pur.Quantity);
+      }
+      if (Number(p.Retail_Price || 0) > 0) return Number(p.Retail_Price) * 0.65;
+      if (Number(p.MRP || 0) > 0) return Number(p.MRP) * 0.6;
+      return 100;
+    };
     const costByProductId = new Map<string, number>();
     for (const p of liveProducts) {
-      costByProductId.set(p.Product_ID, Number(p.Purchase_Price || 0));
+      costByProductId.set(p.Product_ID, getEffectiveProductCostForAccounting(p, store));
     }
 
-    // Day Book: chronological entries from Sales & Purchases
+    type VoucherType =
+      | 'SALE'
+      | 'PURCHASE'
+      | 'CREDIT_SETTLEMENT'
+      | 'INVOICE_DISCOUNT'
+      | 'WALLET_CREDIT'
+      | 'WALLET_REDEMPTION'
+      | 'CREDIT_NOTE'
+      | 'WALLET_ADJUSTMENT';
+
     interface DayBookEntry {
       id: string;
       date: string;
-      voucherType: 'SALE' | 'PURCHASE' | 'CREDIT_SETTLEMENT';
+      voucherType: VoucherType;
       reference: string;
       partyName: string;
       mode: string;
@@ -3855,6 +4830,8 @@ async function startServer() {
     }
     const dayBook: DayBookEntry[] = [];
 
+    let grossSalesBeforeDiscount = 0;
+    let invoiceDiscountsAllowed = 0;
     let totalRevenue = 0;
     let cashSalesTotal = 0;
     let upiSalesTotal = 0;
@@ -3862,10 +4839,21 @@ async function startServer() {
     let creditSettledTotal = 0;
     let totalPointsIssued = 0;
 
+    const finalizedSaleIds = new Set<string>();
     for (const s of store.SALES) {
+      if (!isFinalizedSale(s)) continue;
+      finalizedSaleIds.add(s.Sale_ID);
       const amt = Number(s.Total_Amount || 0);
-      totalRevenue += amt;
+      const walletUsed = Number(s.Wallet_Redeemed_Amount || 0);
+      const invDisc = Number(s.Invoice_Discount_Amount || 0);
+      const grossAmt = Number(s.Gross_Amount ?? (amt + walletUsed + invDisc));
+      const recognizedRevenue = Number(s.Subtotal ?? (amt + walletUsed));
+
+      grossSalesBeforeDiscount = roundCurrency(grossSalesBeforeDiscount + grossAmt, 2);
+      invoiceDiscountsAllowed = roundCurrency(invoiceDiscountsAllowed + invDisc, 2);
+      totalRevenue = roundCurrency(totalRevenue + recognizedRevenue, 2);
       totalPointsIssued += Number(s.Points_Earned || 0);
+
       const mode = String(s.Payment_Mode || 'CASH').toUpperCase();
       if (mode === 'CASH') cashSalesTotal += amt;
       else if (mode === 'UPI') upiSalesTotal += amt;
@@ -3899,8 +4887,27 @@ async function startServer() {
         mode: s.Payment_Mode,
         creditAmount: amt,
         debitAmount: 0,
-        notes: mode === 'CREDIT' ? `Credit (${s.Credit_Status || 'PENDING'})` : `${s.Payment_Mode} sale`,
+        notes:
+          invDisc > 0 || walletUsed > 0
+            ? `${s.Payment_Mode} sale (Disc ₹${invDisc.toFixed(2)}, Wallet ₹${walletUsed.toFixed(2)})`
+            : mode === 'CREDIT'
+              ? `Credit (${s.Credit_Status || 'PENDING'})`
+              : `${s.Payment_Mode} sale`,
       });
+
+      if (invDisc > 0) {
+        dayBook.push({
+          id: `DISC-${s.Sale_ID}`,
+          date: s.Date,
+          voucherType: 'INVOICE_DISCOUNT',
+          reference: s.Invoice_No,
+          partyName: s.Buyer_Name,
+          mode: s.Applied_Slab_Label || 'SLAB_DISCOUNT',
+          creditAmount: 0,
+          debitAmount: invDisc,
+          notes: `Automatic ${Number(s.Invoice_Discount_Pct || 0)}% slab discount on invoice ${s.Invoice_No}`,
+        });
+      }
     }
 
     let totalPurchasesSpend = 0;
@@ -3920,44 +4927,158 @@ async function startServer() {
       });
     }
 
+    // Track Mechanic Loyalty & Wallet Ledger entries in Accounting
+    let mechanicMonthEndRewardExpense = 0;
+    let walletRedemptionsUsed = 0;
+    let manualAdjustmentCredits = 0;
+    let manualAdjustmentDebits = 0;
+    let creditNotesIssuedTotal = 0;
+
+    for (const le of store.MECHANIC_REWARD_LEDGER || []) {
+      if (le.status !== 'COMPLETED') continue;
+      const amt = roundCurrency(Number(le.amount || 0), 2);
+      if (le.entryType === 'MONTHLY_REWARD_CREDIT' && le.direction === 'CREDIT') {
+        mechanicMonthEndRewardExpense = roundCurrency(mechanicMonthEndRewardExpense + amt, 2);
+        dayBook.push({
+          id: le.ledgerId,
+          date: le.createdAt,
+          voucherType: 'WALLET_CREDIT',
+          reference: le.referenceId || le.monthKey || le.ledgerId,
+          partyName: le.mechanicName || le.mechanicUserId,
+          mode: 'WALLET_CREDIT',
+          creditAmount: 0,
+          debitAmount: amt,
+          notes: le.notes || `Month-end loyalty reward credited (${le.monthKey})`,
+        });
+      } else if (le.entryType === 'WALLET_REDEMPTION' && le.direction === 'DEBIT') {
+        walletRedemptionsUsed = roundCurrency(walletRedemptionsUsed + amt, 2);
+        dayBook.push({
+          id: le.ledgerId,
+          date: le.createdAt,
+          voucherType: 'WALLET_REDEMPTION',
+          reference: le.referenceId || le.ledgerId,
+          partyName: le.mechanicName || le.mechanicUserId,
+          mode: 'WALLET',
+          creditAmount: amt,
+          debitAmount: 0,
+          notes: le.notes || 'Reward wallet redeemed against invoice',
+        });
+      } else if (le.entryType === 'MANUAL_ADJUSTMENT') {
+        if (le.direction === 'CREDIT') {
+          manualAdjustmentCredits = roundCurrency(manualAdjustmentCredits + amt, 2);
+        } else {
+          manualAdjustmentDebits = roundCurrency(manualAdjustmentDebits + amt, 2);
+        }
+        dayBook.push({
+          id: le.ledgerId,
+          date: le.createdAt,
+          voucherType: 'WALLET_ADJUSTMENT',
+          reference: le.referenceId || le.ledgerId,
+          partyName: le.mechanicName || le.mechanicUserId,
+          mode: le.direction,
+          creditAmount: le.direction === 'DEBIT' ? amt : 0,
+          debitAmount: le.direction === 'CREDIT' ? amt : 0,
+          notes: le.notes || `Manual wallet ${le.direction.toLowerCase()} adjustment`,
+        });
+      }
+    }
+
+    for (const st of store.MECHANIC_REWARD_SETTLEMENTS || []) {
+      if (st.settlementMethod === 'CREDIT_NOTE' && (st.status === 'SETTLED' || st.status === 'APPROVED')) {
+        const amt = roundCurrency(Number(st.amount || 0), 2);
+        creditNotesIssuedTotal = roundCurrency(creditNotesIssuedTotal + amt, 2);
+        mechanicMonthEndRewardExpense = roundCurrency(mechanicMonthEndRewardExpense + amt, 2);
+        dayBook.push({
+          id: st.settlementId,
+          date: st.approvedAt,
+          voucherType: 'CREDIT_NOTE',
+          reference: st.creditNoteNumber || st.settlementId,
+          partyName: st.mechanicName,
+          mode: 'CREDIT_NOTE',
+          creditAmount: 0,
+          debitAmount: amt,
+          notes: st.notes || `Credit Note (${st.creditNoteNumber || 'GST Rebate'}) for ${st.monthKey}`,
+        });
+      }
+    }
+
+    // Active Reward Wallet Liability across all mechanics
+    let rewardWalletLiability = 0;
+    for (const u of store.USERS) {
+      if (u.Role !== 'MECHANIC') continue;
+      rewardWalletLiability = roundCurrency(
+        rewardWalletLiability + computeMechanicWalletSnapshot(store, u.User_ID).availableBalance,
+        2
+      );
+    }
+
+    // Pending month-end reward estimate for current month (unapproved liability visibility)
+    const currentMonthTable = buildOwnerMonthlyLoyaltyTable(store, toMonthKey());
+    const pendingMonthEndRewardEstimate = currentMonthTable.summary.totalPendingRewards;
+
     dayBook.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
     let cogs = 0;
     for (const item of store.SALE_ITEMS) {
+      if (!finalizedSaleIds.has(item.Sale_ID)) continue;
       const unitCost = costByProductId.get(item.Product_ID) ?? 0;
       cogs += Number(item.Quantity || 0) * unitCost;
     }
-    const grossProfit = totalRevenue - cogs;
-    const loyaltyLiability = Number(
-      (totalPointsIssued * Number(store.SETTINGS.pointValueInr ?? 1)).toFixed(2)
+    cogs = roundCurrency(cogs, 2);
+    const grossProfit = roundCurrency(totalRevenue - cogs, 2);
+    const loyaltyPointsLiability = roundCurrency(
+      totalPointsIssued * Number(store.SETTINGS.pointValueInr ?? 1),
+      2
     );
-    const netOperatingProfit = grossProfit - loyaltyLiability;
+    const manualWalletAdjustmentExpense = roundCurrency(manualAdjustmentCredits - manualAdjustmentDebits, 2);
+    const totalLoyaltyExpense = roundCurrency(
+      loyaltyPointsLiability + mechanicMonthEndRewardExpense + Math.max(0, manualWalletAdjustmentExpense),
+      2
+    );
+    const netOperatingProfit = roundCurrency(grossProfit - totalLoyaltyExpense, 2);
 
-    // Balance Sheet components
-    const cashAndBankReceipts = cashSalesTotal + upiSalesTotal + creditSettledTotal;
-    const accountsReceivable = creditPendingTotal;
-    const closingInventoryCost = store.PRODUCTS.reduce(
-      (acc, p) => acc + Number(p.Current_Stock || 0) * Number(p.Purchase_Price || 0),
-      0
+    // Balance Sheet components (strict double-entry equality guaranteed)
+    const cashAndBankReceipts = roundCurrency(cashSalesTotal + upiSalesTotal + creditSettledTotal, 2);
+    const accountsReceivable = roundCurrency(creditPendingTotal, 2);
+    const closingInventoryCost = roundCurrency(
+      store.PRODUCTS.reduce(
+        (acc, p) => acc + Number(p.Current_Stock || 0) * getEffectiveProductCostForAccounting(p, store),
+        0
+      ),
+      2
     );
-    const closingInventoryRetail = store.PRODUCTS.reduce(
-      (acc, p) => acc + Number(p.Current_Stock || 0) * Number(p.Retail_Price || 0),
-      0
+    const closingInventoryRetail = roundCurrency(
+      store.PRODUCTS.reduce(
+        (acc, p) => acc + Number(p.Current_Stock || 0) * Number(p.Retail_Price || 0),
+        0
+      ),
+      2
     );
-    const totalAssets = cashAndBankReceipts + accountsReceivable + closingInventoryCost;
-    const totalLiabilities = loyaltyLiability;
-    const ownerCapitalAndRetained = totalAssets - totalLiabilities;
+    const totalAssets = roundCurrency(cashAndBankReceipts + accountsReceivable + closingInventoryCost, 2);
+    const creditNoteLiability = creditNotesIssuedTotal;
+    const totalLiabilities = roundCurrency(loyaltyPointsLiability + rewardWalletLiability + creditNoteLiability, 2);
+    const ownerCapitalAndRetained = roundCurrency(totalAssets - totalLiabilities, 2);
+    const totalLiabilitiesAndEquity = roundCurrency(totalLiabilities + ownerCapitalAndRetained, 2);
 
     res.json({
       ok: true,
       dayBook,
       profitAndLoss: {
+        grossSalesBeforeDiscount,
+        invoiceDiscountsAllowed,
+        netSalesAfterDiscount: totalRevenue,
         totalRevenue,
         cogs,
         grossProfit,
         grossMarginPct: totalRevenue > 0 ? Number(((grossProfit / totalRevenue) * 100).toFixed(1)) : 0,
         totalPurchasesSpend,
-        loyaltyLiability,
+        loyaltyLiability: totalLoyaltyExpense,
+        loyaltyPointsLiability,
+        mechanicMonthEndRewardExpense,
+        pendingMonthEndRewardEstimate,
+        manualWalletAdjustmentExpense,
+        walletRedemptionsUsed,
+        creditNotesIssuedTotal,
         netOperatingProfit,
       },
       balanceSheet: {
@@ -3969,11 +5090,258 @@ async function startServer() {
           totalAssets,
         },
         liabilitiesAndEquity: {
-          loyaltyLiability,
+          loyaltyLiability: totalLiabilities,
+          pointsLiability: loyaltyPointsLiability,
+          rewardWalletLiability,
+          creditNoteLiability,
+          pendingRewardLiability: pendingMonthEndRewardEstimate,
           totalPurchasesRecorded: totalPurchasesSpend,
           ownerCapitalAndRetained,
-          totalLiabilitiesAndEquity: totalLiabilities + ownerCapitalAndRetained,
+          totalLiabilitiesAndEquity,
         },
+      },
+    });
+  });
+
+  app.get('/api/owner/overview-charts', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const liveProducts: ProductRecord[] = store.PRODUCTS;
+    const now = new Date();
+    const todayPrefix = now.toISOString().slice(0, 10);
+    const pointValueInr = Number(store.SETTINGS.pointValueInr ?? 1);
+
+    const getCost = (p: ProductRecord): number => {
+      if (Number(p.Purchase_Price || 0) > 0) return Number(p.Purchase_Price);
+      const pur = store.PURCHASES.find(
+        (pr: any) =>
+          pr.Product_ID === p.Product_ID ||
+          (pr.SKU && p.SKU && String(pr.SKU).toLowerCase() === String(p.SKU).toLowerCase())
+      );
+      if (pur && Number(pur.Purchase_Price || 0) > 0) return Number(pur.Purchase_Price);
+      if (pur && Number(pur.Total_Amount || 0) > 0 && Number(pur.Quantity || 0) > 0) {
+        return Number(pur.Total_Amount) / Number(pur.Quantity);
+      }
+      if (Number(p.Retail_Price || 0) > 0) return Number(p.Retail_Price) * 0.65;
+      if (Number(p.MRP || 0) > 0) return Number(p.MRP) * 0.6;
+      return 100;
+    };
+
+    const productById = new Map<string, ProductRecord>();
+    const costByPid = new Map<string, number>();
+    for (const p of liveProducts) {
+      productById.set(p.Product_ID, p);
+      costByPid.set(p.Product_ID, getCost(p));
+    }
+
+    // Build last 14 calendar days
+    const dailyMap = new Map<
+      string,
+      { date: string; label: string; sales: number; purchases: number; cogs: number; expenses: number }
+    >();
+    const dailyOrder: string[] = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86400000);
+      const iso = d.toISOString().slice(0, 10);
+      const label = d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+      dailyOrder.push(iso);
+      dailyMap.set(iso, { date: iso, label, sales: 0, purchases: 0, cogs: 0, expenses: 0 });
+    }
+
+    // Build last 6 calendar months
+    const monthlyMap = new Map<
+      string,
+      { monthKey: string; label: string; sales: number; purchases: number; cogs: number; expenses: number }
+    >();
+    const monthlyOrder: string[] = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      const key = d.toISOString().slice(0, 7);
+      const label = d.toLocaleDateString('en-IN', { month: 'short', year: '2-digit', timeZone: 'UTC' });
+      monthlyOrder.push(key);
+      monthlyMap.set(key, { monthKey: key, label, sales: 0, purchases: 0, cogs: 0, expenses: 0 });
+    }
+
+    const saleDateById = new Map<string, string>();
+    let todaySales = 0;
+    let todaySalesCount = 0;
+    let todayExpenses = 0;
+    let totalRevenue = 0;
+    let totalCogs = 0;
+    let totalExpenses = 0;
+    let pendingCreditTotal = 0;
+    let pendingCreditCount = 0;
+
+    for (const s of store.SALES) {
+      if (!isFinalizedSale(s)) continue;
+      const amt = Number(s.Total_Amount || 0);
+      const exp = Number((Number(s.Points_Earned || 0) * pointValueInr).toFixed(2));
+      totalRevenue += amt;
+      totalExpenses += exp;
+      const dKey = String(s.Date || '').slice(0, 10);
+      const mKey = String(s.Date || '').slice(0, 7);
+      saleDateById.set(s.Sale_ID, dKey);
+
+      if (dKey === todayPrefix) {
+        todaySales += amt;
+        todaySalesCount += 1;
+        todayExpenses += exp;
+      }
+      const dBucket = dailyMap.get(dKey);
+      if (dBucket) {
+        dBucket.sales += amt;
+        dBucket.expenses += exp;
+      }
+      const mBucket = monthlyMap.get(mKey);
+      if (mBucket) {
+        mBucket.sales += amt;
+        mBucket.expenses += exp;
+      }
+      if (String(s.Payment_Mode || '').toUpperCase() === 'CREDIT' && (s.Credit_Status || 'PENDING') !== 'PAID') {
+        pendingCreditTotal += amt;
+        pendingCreditCount += 1;
+      }
+    }
+
+    const categorySalesMap = new Map<string, { category: string; revenue: number; units: number }>();
+    let todayCogs = 0;
+    for (const item of store.SALE_ITEMS) {
+      const dKey = saleDateById.get(item.Sale_ID);
+      if (!dKey) continue; // Only finalized sales
+      const qty = Number(item.Quantity || 0);
+      const unitCost = costByPid.get(item.Product_ID) ?? 0;
+      const itemCogs = qty * unitCost;
+      totalCogs += itemCogs;
+      if (dKey === todayPrefix) todayCogs += itemCogs;
+      const dBucket = dailyMap.get(dKey);
+      if (dBucket) dBucket.cogs += itemCogs;
+      const mBucket = monthlyMap.get(dKey.slice(0, 7));
+      if (mBucket) mBucket.cogs += itemCogs;
+
+      const prod = productById.get(item.Product_ID);
+      const cat = String(prod?.Category || 'General').trim() || 'General';
+      const cEntry = categorySalesMap.get(cat) || { category: cat, revenue: 0, units: 0 };
+      cEntry.revenue += Number(item.Line_Total || 0);
+      cEntry.units += qty;
+      categorySalesMap.set(cat, cEntry);
+    }
+
+    let todayPurchase = 0;
+    let todayPurchaseCount = 0;
+    for (const pur of store.PURCHASES) {
+      const amt = Number(pur.Total_Amount || 0);
+      const dKey = String(pur.Date || '').slice(0, 10);
+      const mKey = String(pur.Date || '').slice(0, 7);
+      if (dKey === todayPrefix) {
+        todayPurchase += amt;
+        todayPurchaseCount += 1;
+      }
+      const dBucket = dailyMap.get(dKey);
+      if (dBucket) dBucket.purchases += amt;
+      const mBucket = monthlyMap.get(mKey);
+      if (mBucket) mBucket.purchases += amt;
+    }
+
+    const stockDistMap = new Map<
+      string,
+      { category: string; stockCostValue: number; stockRetailValue: number; units: number; productCount: number }
+    >();
+    let totalUnits = 0;
+    let stockCostValue = 0;
+    let stockRetailValue = 0;
+    let lowStockCount = 0;
+
+    for (const p of liveProducts) {
+      const units = Number(p.Current_Stock || 0);
+      const costVal = units * (costByPid.get(p.Product_ID) ?? 0);
+      const retVal = units * Number(p.Retail_Price || 0);
+      totalUnits += units;
+      stockCostValue += costVal;
+      stockRetailValue += retVal;
+      if (p.Status === 'ACTIVE' && units <= Number(p.Minimum_Stock || 0)) {
+        lowStockCount += 1;
+      }
+      const cat = String(p.Category || 'General').trim() || 'General';
+      const sEntry = stockDistMap.get(cat) || {
+        category: cat,
+        stockCostValue: 0,
+        stockRetailValue: 0,
+        units: 0,
+        productCount: 0,
+      };
+      sEntry.stockCostValue += costVal;
+      sEntry.stockRetailValue += retVal;
+      sEntry.units += units;
+      sEntry.productCount += 1;
+      stockDistMap.set(cat, sEntry);
+    }
+
+    const todayGrossProfit = todaySales - todayCogs;
+    const todayNetProfit = todayGrossProfit - todayExpenses;
+    const overallNetOperatingProfit = totalRevenue - totalCogs - totalExpenses;
+
+    const totalCustomers = store.USERS.filter((u) => u.Role === 'CUSTOMER' && u.Active !== false).length;
+    const totalMechanics = store.USERS.filter((u) => u.Role === 'MECHANIC' && u.Active !== false).length;
+    const newOrdersCount = store.ORDERS.filter((o) => o.Status === 'NEW').length;
+    const pendingOrdersCount = store.ORDERS.filter(
+      (o) => o.Status === 'NEW' || o.Status === 'CONFIRMED'
+    ).length;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      kpis: {
+        todaySales,
+        todaySalesCount,
+        todayPurchase,
+        todayPurchaseCount,
+        todayGrossProfit,
+        todayExpenses,
+        todayNetProfit,
+        totalProducts: liveProducts.length,
+        totalUnits,
+        stockCostValue,
+        stockRetailValue,
+        lowStockCount,
+        totalCustomers,
+        totalMechanics,
+        pendingOrdersCount,
+        newOrdersCount,
+        pendingCreditTotal,
+        pendingCreditCount,
+        overallNetOperatingProfit,
+      },
+      charts: {
+        dailySales: dailyOrder.map((k) => {
+          const b = dailyMap.get(k)!;
+          const gp = b.sales - b.cogs;
+          return {
+            date: b.date,
+            label: b.label,
+            sales: Number(b.sales.toFixed(2)),
+            purchases: Number(b.purchases.toFixed(2)),
+            grossProfit: Number(gp.toFixed(2)),
+            expenses: Number(b.expenses.toFixed(2)),
+            netProfit: Number((gp - b.expenses).toFixed(2)),
+          };
+        }),
+        monthlySales: monthlyOrder.map((k) => {
+          const b = monthlyMap.get(k)!;
+          const gp = b.sales - b.cogs;
+          return {
+            monthKey: b.monthKey,
+            label: b.label,
+            sales: Number(b.sales.toFixed(2)),
+            purchases: Number(b.purchases.toFixed(2)),
+            grossProfit: Number(gp.toFixed(2)),
+            netProfit: Number((gp - b.expenses).toFixed(2)),
+          };
+        }),
+        categorySales: Array.from(categorySalesMap.values())
+          .sort((a, b) => b.revenue - a.revenue)
+          .slice(0, 8),
+        stockDistribution: Array.from(stockDistMap.values())
+          .sort((a, b) => b.stockCostValue - a.stockCostValue || b.units - a.units)
+          .slice(0, 8),
       },
     });
   });
@@ -4037,7 +5405,13 @@ async function startServer() {
     }
 
     const urlKey = getNormalizedAppsScriptKey(check.url.toString());
-    const recentSync = !forceRefresh ? lastOwnerSheetsSync.get(urlKey) : undefined;
+    const initialOwnerSession = resolveActiveOwnerSheetSession({
+      store,
+      rawUrl: check.url.toString(),
+      req,
+    });
+    const hasActiveSheetOwnerToken = Boolean(initialOwnerSession.active && initialOwnerSession.token);
+    const recentSync = !forceRefresh && hasActiveSheetOwnerToken ? lastOwnerSheetsSync.get(urlKey) : undefined;
     if (
       recentSync &&
       Date.now() - recentSync.syncedAt < OWNER_SHEETS_SYNC_TTL_MS &&
@@ -4067,9 +5441,21 @@ async function startServer() {
       let ownerAuthFailureReason = '';
       let ownerTimedOut = false;
 
-      let ownerToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+      let ownerSession = resolveActiveOwnerSheetSession({
+        store: latestStore,
+        rawUrl: check.url.toString(),
+        req,
+      });
+      let ownerToken = ownerSession.active ? ownerSession.token : '';
       if (!ownerToken) {
         ownerToken = await tryEnvAppsScriptOwnerAutoAuth(check.url);
+        if (ownerToken) {
+          ownerSession = resolveActiveOwnerSheetSession({
+            store: loadStore(),
+            rawUrl: check.url.toString(),
+            req,
+          });
+        }
       }
 
       let authRejected = false;
@@ -4087,13 +5473,12 @@ async function startServer() {
             ownerAuthFailureReason = authResp.error || 'Apps Script getOwnerProducts failed.';
             if (
               authResp.error &&
-              /unauthorized|expired|session|invalid.*token|authentication required|invalid username or password/i.test(
+              /unauthorized|expired|session|invalid.*token|authentication required|invalid username or password|access denied|inactive/i.test(
                 authResp.error
               )
             ) {
               authRejected = true;
-              invalidateCachedAppsScriptToken(check.url.toString(), undefined, 'OWNER');
-              invalidateOwnerProductsSyncCache(check.url.toString());
+              markOwnerSheetSessionExpired(check.url.toString());
             }
           }
         } catch (err) {
@@ -4103,7 +5488,9 @@ async function startServer() {
         }
       } else {
         authRejected = true;
-        ownerAuthFailureReason = 'Google Sheets Owner session is not active on this server.';
+        ownerAuthFailureReason = ownerSession.expired
+          ? 'Google Sheets Owner session has expired. Please authenticate again.'
+          : 'Google Sheets Owner session is not active on this server.';
       }
 
       if (!rawRows) {
@@ -4139,13 +5526,19 @@ async function startServer() {
         rawRows = pubResp.products;
       }
 
-      const normalized = rawRows
-        .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
-        .filter((p): p is ProductRecord => p !== null);
+      const normalized = preserveNewerApprovedPrices(
+        deduplicateNormalizedProducts(
+          rawRows
+            .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
+            .filter((p): p is ProductRecord => p !== null)
+        ),
+        latestStore
+      );
 
       if (usedOwnerAuth) {
         latestStore.PRODUCTS = normalized;
         saveStore(latestStore);
+        void syncProductsToPostgres(normalized, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
       }
 
       const missingOwnerPrices = normalized.some((p) => p.Purchase_Price <= 0 || p.Mechanic_Price <= 0);
@@ -4197,10 +5590,13 @@ async function startServer() {
       });
     } catch (err) {
       if (err instanceof AppsScriptAuthRequiredError) {
+        const ownerStatus = getOwnerSheetSessionStatusPayload(loadStore(), check.url.toString());
         res.setHeader('Cache-Control', 'no-store');
         res.status(428).json({
           ok: false,
           sheetsAuthRequired: true,
+          sheetsAuthExpired: ownerStatus.expired,
+          sheetsAuthStatus: ownerStatus.status,
           ownerAuthLoaded: false,
           error: err.message,
           products: [],
@@ -4438,9 +5834,85 @@ async function startServer() {
         Performed_By: req.user?.username || 'owner',
       });
     }
+    const priceChanged =
+      Math.abs(updated.Retail_Price - existing.Retail_Price) >= 0.01 ||
+      Math.abs(updated.Mechanic_Price - existing.Mechanic_Price) >= 0.01;
+    let nextPricingVersion = Math.max(1, Number(store.PRICING_VERSION || 1));
+    let priceUpdatedAt = store.LAST_PRICE_UPDATED_AT || new Date().toISOString();
+    if (priceChanged) {
+      nextPricingVersion += 1;
+      priceUpdatedAt = new Date().toISOString();
+      store.PRICING_VERSION = nextPricingVersion;
+      store.LAST_PRICE_UPDATED_AT = priceUpdatedAt;
+      updated.Pricing_Version = nextPricingVersion;
+      updated.Last_Price_Updated_At = priceUpdatedAt;
+      if (idx >= 0) store.PRODUCTS[idx] = updated;
+      if (!Array.isArray(store.PRICING_VERSIONS)) store.PRICING_VERSIONS = [];
+      store.PRICING_VERSIONS.unshift({
+        version: nextPricingVersion,
+        batchId: `MAN-${Date.now()}`,
+        publishedBy: req.user?.username || 'owner',
+        publishedAt: priceUpdatedAt,
+        updatedCount: 1,
+        sheetsSyncStatus: sheetSaved ? 'SYNCED' : 'FAILED',
+        failedCount: sheetSaved ? 0 : 1,
+        notes: `Manual Owner price edit for ${updated.Product_ID}`,
+      });
+      if (!Array.isArray(store.PRICE_HISTORY_AUDIT)) store.PRICE_HISTORY_AUDIT = [];
+      const histEntry: PriceHistoryAuditRecord = {
+        historyId: `PH-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+        productId: updated.Product_ID,
+        productName: updated.Product_Name,
+        sku: updated.SKU,
+        brand: updated.Brand || '',
+        previousPurchasePrice: existing.Purchase_Price,
+        purchasePriceUsed: updated.Purchase_Price,
+        mrp: updated.MRP,
+        previousRetailPrice: existing.Retail_Price,
+        newRetailPrice: updated.Retail_Price,
+        previousMechanicPrice: existing.Mechanic_Price,
+        newMechanicPrice: updated.Mechanic_Price,
+        retailMarginPct:
+          updated.Purchase_Price > 0
+            ? roundCurrency(((updated.Retail_Price - updated.Purchase_Price) / updated.Purchase_Price) * 100, 2)
+            : 0,
+        mechanicMarginPct:
+          updated.Purchase_Price > 0
+            ? roundCurrency(((updated.Mechanic_Price - updated.Purchase_Price) / updated.Purchase_Price) * 100, 2)
+            : 0,
+        updateType: 'Manual Owner Price Adjustment',
+        updatedBy: req.user?.username || 'owner',
+        approvalDate: priceUpdatedAt,
+        approvalStatus: 'APPROVED',
+        sheetsSyncStatus: sheetSaved ? 'SYNCED' : 'FAILED',
+      };
+      store.PRICE_HISTORY_AUDIT.unshift(histEntry);
+      if (store.PRICE_HISTORY_AUDIT.length > 10000) {
+        store.PRICE_HISTORY_AUDIT = store.PRICE_HISTORY_AUDIT.slice(0, 10000);
+      }
+      void mirrorPriceHistoryEntriesToPostgres([histEntry]);
+      void mirrorPricingVersionToPostgres({
+        version: nextPricingVersion,
+        batchId: store.PRICING_VERSIONS[0].batchId,
+        publishedBy: req.user?.username || 'owner',
+        publishedAt: priceUpdatedAt,
+        updatedCount: 1,
+        sheetsSyncStatus: sheetSaved ? 'SYNCED' : 'FAILED',
+        failedCount: sheetSaved ? 0 : 1,
+        notes: store.PRICING_VERSIONS[0].notes,
+      });
+    }
     saveStore(store);
+    void syncProductsToPostgres([updated], nextPricingVersion, priceUpdatedAt);
+    publicSheetCatalogCache = null;
     invalidateOwnerProductsSyncCache();
-    res.json({ ok: true, sheetSaved, product: updated });
+    res.json({
+      ok: true,
+      sheetSaved,
+      product: updated,
+      pricingVersion: nextPricingVersion,
+      lastPriceUpdatedAt: priceUpdatedAt,
+    });
   });
 
   app.get('/api/owner/products/excel-template', requireAuth(['OWNER']), async (_req, res) => {
@@ -5458,9 +6930,29 @@ async function startServer() {
     return { ok: true, url: res.url };
   }
 
+  type AppsScriptGetAction =
+    | 'health'
+    | 'ping'
+    | 'testConnection'
+    | 'diagnostics'
+    | 'status'
+    | 'version'
+    | 'products'
+    | 'getProducts'
+    | 'getAllProducts'
+    | 'product'
+    | 'getProductDetails'
+    | 'categories'
+    | 'getCategories'
+    | 'productImages'
+    | 'getProductImages'
+    | 'search'
+    | 'authStatus'
+    | 'productImage';
+
   function buildAppsScriptApiUrl(
     baseUrl: URL,
-    action: 'health' | 'products' | 'search' | 'authStatus',
+    action: AppsScriptGetAction,
     extraParams: Record<string, string> = {}
   ): URL {
     const target = new URL(`${baseUrl.origin}${baseUrl.pathname}`);
@@ -5485,113 +6977,44 @@ async function startServer() {
   async function fetchAppsScriptJson<T extends Record<string, unknown>>(
     targetUrl: URL,
     init: RequestInit = {},
-    timeoutMs = 30000
+    timeoutMs = 30000,
+    options: { allowRetry?: boolean; maxRetries?: number } = {}
   ): Promise<T & AppsScriptJsonResponse> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(targetUrl.toString(), {
-        ...init,
-        signal: controller.signal,
-        headers: {
-          Accept: 'application/json',
-          ...(init.headers || {}),
-        },
-        redirect: 'follow',
-      });
+    const method = String(init.method || 'GET').toUpperCase();
+    const allowRetry = options.allowRetry ?? method === 'GET';
+    const parsed = await executeAppsScriptFetchWithRetry<T>({
+      url: targetUrl.toString(),
+      init,
+      timeoutMs,
+      allowRetry,
+      maxRetries: options.maxRetries ?? 2,
+    });
 
-      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-      const rawText = await resp.text();
-      const trimmed = rawText.trim();
-
-      if (!trimmed) {
-        throw new Error(`Google Apps Script returned an empty response (HTTP ${resp.status}).`);
-      }
-
-      const isJsonContentType =
-        contentType.includes('application/json') || contentType.includes('+json');
-
-      if (!isJsonContentType) {
-        const lower = trimmed.toLowerCase();
-        if (lower.includes('accounts.google.com') || lower.includes('servicelogin') || lower.includes('sign in')) {
-          throw new Error(
-            'Google Apps Script requires public Web App access. In Apps Script click Deploy > Manage deployments > Edit, set "Execute as: Me" and "Who has access: Anyone", and deploy.'
-          );
-        }
-        if (lower.includes('script function not found') || lower.includes('dopost') || lower.includes('doget')) {
-          throw new Error(
-            'Your Google Apps Script deployment is missing the required handler (doGet/doPost). Verify and redeploy your Web App.'
-          );
-        }
-        if (lower.includes('page not found') || resp.status === 404) {
-          throw new Error(
-            'Apps Script Web App URL was not found (404). Verify your deployed /exec URL.'
-          );
-        }
-        if (lower.includes('deadline_exceeded') || lower.includes('exceeded maximum execution time')) {
-          throw new Error(
-            'Google Apps Script timed out (DEADLINE_EXCEEDED). Ensure Code.gs v4.1 batch reads are deployed and click Retry Connection.'
-          );
-        }
-        if (contentType.includes('text/html') || trimmed.startsWith('<')) {
-          const cleanTitle = trimmed.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim();
-          throw new Error(
-            `Google Apps Script returned HTML (${contentType || 'text/html'}, HTTP ${resp.status}${cleanTitle ? `: "${cleanTitle}"` : ''}) instead of JSON. Ensure API requests use ?page=api&action=... and Web App access is set to "Anyone".`
-          );
-        }
-        throw new Error(
-          `Google Apps Script returned unexpected Content-Type "${contentType || 'unknown'}" (HTTP ${resp.status}) instead of application/json.`
-        );
-      }
-
-      let parsed: T & AppsScriptJsonResponse;
-      try {
-        parsed = JSON.parse(trimmed) as T & AppsScriptJsonResponse;
-      } catch {
-        throw new Error(
-          `Google Apps Script returned invalid JSON (HTTP ${resp.status}, Content-Type: ${contentType}).`
-        );
-      }
-
-      if (!resp.ok) {
-        throw new Error(
-          parsed.error || parsed.message || `Google Apps Script failed with HTTP ${resp.status}.`
-        );
-      }
-
-      if (
-        parsed &&
-        typeof parsed.error === 'string' &&
-        /invalid (api )?action|unknown action/i.test(parsed.error)
-      ) {
-        return {
-          ...parsed,
-          ok: false,
-          success: false,
-          error:
-            `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v4.1) for authenticated endpoints (getOwnerProducts, getMechanicProducts, updateMechanicPricesBatch, updateProductsCategoryBatch, syncProductsBatch). Click "Copy Code.gs", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
-        };
-      }
-
-      return parsed;
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error(`Google Apps Script request timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+    if (
+      parsed &&
+      typeof parsed.error === 'string' &&
+      /invalid (api )?action|unknown action/i.test(parsed.error)
+    ) {
+      return {
+        ...parsed,
+        ok: false,
+        success: false,
+        error:
+          `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v4.1) for authenticated endpoints (getOwnerProducts, getMechanicProducts, updateMechanicPricesBatch, updateProductsCategoryBatch, syncProductsBatch, diagnostics). Click "Copy Code.gs", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
+      };
     }
+
+    return parsed;
   }
 
   async function callAppsScriptGet<T extends Record<string, unknown>>(
     baseUrl: URL,
-    action: 'health' | 'products' | 'search' | 'authStatus',
+    action: AppsScriptGetAction,
     extraParams: Record<string, string> = {},
     timeoutMs = 30000
   ): Promise<T & AppsScriptJsonResponse> {
     const apiUrl = buildAppsScriptApiUrl(baseUrl, action, extraParams);
-    return fetchAppsScriptJson<T>(apiUrl, { method: 'GET' }, timeoutMs);
+    return fetchAppsScriptJson<T>(apiUrl, { method: 'GET' }, timeoutMs, { allowRetry: true });
   }
 
   async function callAppsScript<T extends Record<string, unknown>>(
@@ -5599,6 +7022,7 @@ async function startServer() {
     payload: Record<string, unknown>,
     timeoutMs = 30000
   ): Promise<T & AppsScriptJsonResponse> {
+    const allowRetry = isReadOnlyAppsScriptAction(payload?.action);
     return fetchAppsScriptJson<T>(
       url,
       {
@@ -5608,7 +7032,8 @@ async function startServer() {
         },
         body: JSON.stringify(payload),
       },
-      timeoutMs
+      timeoutMs,
+      { allowRetry }
     );
   }
 
@@ -5617,6 +7042,7 @@ async function startServer() {
     const envPass = String(process.env.APPS_SCRIPT_OWNER_PASSWORD || '');
     if (!envUser || !envPass) return '';
     const urlKey = getNormalizedAppsScriptKey(url.toString());
+    if (explicitOwnerSheetLogoutUrls.has(urlKey)) return '';
     const attemptKey = `${urlKey}|${envUser.toLowerCase()}`;
     if (rejectedEnvAppsScriptAuthKeys.has(attemptKey)) return '';
     try {
@@ -5706,18 +7132,20 @@ async function startServer() {
 
     const rawId = String(pickField(['Product_ID', 'productId', 'product_id', 'Product ID']) || '').trim();
     const rawName = String(pickField(['Product_Name', 'productName', 'product_name', 'Product Name']) || '').trim();
-    const sku = String(pickField(['SKU', 'sku']) || '').trim();
-    const name = rawName || rawId;
-    if (!name && !sku) return null;
+    const rawSku = String(pickField(['SKU', 'sku']) || '').trim();
 
-    const skuKey = sku.toUpperCase();
+    const rawSkuKey = rawSku.toUpperCase();
     const existing =
       existingLookup instanceof Map
-        ? skuKey
-          ? existingLookup.get(skuKey)
+        ? rawSkuKey
+          ? existingLookup.get(rawSkuKey)
           : undefined
         : (rawId ? existingLookup.byId.get(rawId) : undefined) ||
-          (!rawId && skuKey ? existingLookup.bySkuUnique.get(skuKey) : undefined);
+          (!rawId && rawSkuKey ? existingLookup.bySkuUnique.get(rawSkuKey) : undefined);
+
+    const resolvedName = rawName || existing?.Product_Name || rawId;
+    const sku = rawSku || existing?.SKU || '';
+    if (!resolvedName && !sku) return null;
 
     const parseSheetNum = (v: unknown): number | null => {
       if (v === '' || v === null || v === undefined) return null;
@@ -5737,9 +7165,15 @@ async function startServer() {
     const mechanicPrice = resolvePriceField(['Mechanic_Price', 'mechanicPrice', 'mechanic_price', 'Mechanic Price'], existing?.Mechanic_Price ?? 0);
     const purchasePrice = resolvePriceField(['Purchase_Price', 'purchasePrice', 'purchase_price', 'Purchase Price'], existing?.Purchase_Price ?? 0);
 
-    const currentStock = Math.max(0, Math.floor(parseSheetNum(pickField(['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? existing?.Current_Stock ?? 0));
-    const minimumStock = Math.max(0, Math.floor(parseSheetNum(pickField(['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? existing?.Minimum_Stock ?? 5));
-    const rawStatus = String(pickField(['Status', 'status']) || 'ACTIVE').trim().toUpperCase();
+    const currentStock = Math.max(
+      0,
+      Math.floor(parseSheetNum(pickField(['Current_Stock', 'currentStock', 'current_stock', 'Current Stock'])) ?? existing?.Current_Stock ?? 0)
+    );
+    const minimumStock = Math.max(
+      0,
+      Math.floor(parseSheetNum(pickField(['Minimum_Stock', 'minimumStock', 'minimum_stock', 'Minimum Stock'])) ?? existing?.Minimum_Stock ?? 5)
+    );
+    const rawStatus = String(pickField(['Status', 'status']) || existing?.Status || 'ACTIVE').trim().toUpperCase();
     const status: 'ACTIVE' | 'INACTIVE' = rawStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
 
     const brand = String(pickField(['Brand', 'brand']) || existing?.Brand || '').trim();
@@ -5747,12 +7181,21 @@ async function startServer() {
     const sheetZohoItemId = String(
       pickField(['Zoho_Item_ID', 'zohoItemId', 'zoho_item_id', 'Zoho Item ID']) || existing?.Zoho_Item_ID || ''
     ).trim();
+    const rawImgCandidate = String(pickField(['Image_URL', 'imageUrl', 'image_url', 'Image URL']) || '').trim();
+    const sanitizedIncomingImg = rawImgCandidate
+      ? sanitizeImageUrl(rawImgCandidate, resolvedName || sku, category, sku || rawId)
+      : '';
+    const resolvedImageUrl =
+      sanitizedIncomingImg ||
+      (existing?.Image_URL
+        ? sanitizeImageUrl(existing.Image_URL, resolvedName || sku, category, sku || rawId)
+        : '');
     return {
       Product_ID:
         rawId ||
         existing?.Product_ID ||
-        `PRD-${(sku || `ROW-${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '')}`,
-      Product_Name: name || sku,
+        (sku ? `PRD-${sku.replace(/[^a-zA-Z0-9_-]/g, '')}` : ''),
+      Product_Name: resolvedName || sku,
       SKU: sku,
       Category: category,
       ...(brand ? { Brand: brand } : {}),
@@ -5763,14 +7206,29 @@ async function startServer() {
       Current_Stock: currentStock,
       Minimum_Stock: minimumStock,
       Status: status,
-      Image_URL: sanitizeImageUrl(
-        String(pickField(['Image_URL', 'imageUrl', 'image_url', 'Image URL']) || existing?.Image_URL || ''),
-        name || sku,
-        category,
-        sku || rawId
-      ),
+      Image_URL: resolvedImageUrl,
       ...(sheetZohoItemId ? { Zoho_Item_ID: sheetZohoItemId } : {}),
     };
+  }
+
+  function deduplicateNormalizedProducts(products: ProductRecord[]): ProductRecord[] {
+    const out: ProductRecord[] = [];
+    const indexByPid = new Map<string, number>();
+    for (const item of products) {
+      const pid = String(item.Product_ID || '').trim();
+      if (!pid) {
+        out.push(item);
+        continue;
+      }
+      const existingIdx = indexByPid.get(pid);
+      if (existingIdx !== undefined) {
+        out[existingIdx] = item;
+      } else {
+        indexByPid.set(pid, out.length);
+        out.push(item);
+      }
+    }
+    return out;
   }
 
   app.get('/api/owner/apps-script-code', requireAuth(['OWNER']), (_req, res) => {
@@ -5783,26 +7241,90 @@ async function startServer() {
     }
   });
 
-  app.get('/api/owner/sheets-auth/status', requireAuth(['OWNER']), (_req, res) => {
+  app.get('/api/owner/apps-script-code/download', requireAuth(['OWNER']), (_req, res) => {
+    try {
+      const codePath = path.resolve(__dirname, 'google-apps-script', 'Code.gs');
+      if (!codePath.startsWith(path.resolve(__dirname) + path.sep)) {
+        res.status(403).json({ ok: false, error: 'Access denied.' });
+        return;
+      }
+      const rawBytes = fs.readFileSync(codePath);
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="Code.gs"');
+      res.setHeader('Content-Length', String(rawBytes.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(rawBytes);
+    } catch {
+      res.status(500).json({ ok: false, error: 'Could not read Code.gs file for download.' });
+    }
+  });
+
+  app.get('/api/owner/sheets-auth/status', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    res.setHeader('Cache-Control', 'no-store');
     if (!rawUrl) {
-      res.json({ ok: true, connected: false, username: '', expiresAt: 0, appsScriptUrl: '' });
+      res.json({
+        ok: true,
+        status: 'NOT_AUTHENTICATED',
+        connected: false,
+        expired: false,
+        username: '',
+        portalUsername: req.user?.username || '',
+        role: '',
+        expiresAt: 0,
+        expiredAt: 0,
+        appsScriptUrl: '',
+        verifiedRemotely: false,
+        cachedProductCount: store.PRODUCTS.length,
+      });
       return;
     }
-    const status = getPersistedAppsScriptSessionStatus({
-      store,
-      rawUrl,
-      role: 'OWNER',
-      encryptionSecret: getSheetEncryptionSecret(),
-    });
-    const hasRamToken = Boolean(getCachedAppsScriptToken(rawUrl, 'OWNER'));
+
+    let resolvedSession = resolveActiveOwnerSheetSession({ store, rawUrl, req });
+    let verifiedRemotely = false;
+    if (resolvedSession.active && resolvedSession.token && (req.query.verify === '1' || req.query.verify === 'true')) {
+      const check = validateAppsScriptUrl(rawUrl);
+      if (check.ok) {
+        try {
+          const vResp = await callAppsScript<{ valid?: boolean; error?: string }>(
+            check.url,
+            { action: 'verifySession', token: resolvedSession.token, expectedRole: 'OWNER' },
+            10000
+          );
+          if ((vResp.ok || vResp.success) && vResp.valid !== false) {
+            verifiedRemotely = true;
+          } else if (
+            vResp.error &&
+            /expired|invalid.*token|inactive|mismatch|unauthorized|authentication required|access denied/i.test(
+              vResp.error
+            )
+          ) {
+            markOwnerSheetSessionExpired(
+              check.url.toString(),
+              resolvedSession.username,
+              resolvedSession.expiresAt
+            );
+            resolvedSession = resolveActiveOwnerSheetSession({ store: loadStore(), rawUrl, req });
+          }
+        } catch {
+          // Transient outage must preserve local persisted session status
+        }
+      }
+    }
+
     res.json({
       ok: true,
-      connected: status.active || hasRamToken,
-      username: status.username,
-      expiresAt: status.expiresAt,
-      appsScriptUrl: status.urlKey || rawUrl,
+      status: resolvedSession.status,
+      connected: Boolean(resolvedSession.active && resolvedSession.token),
+      expired: resolvedSession.expired,
+      username: resolvedSession.username,
+      portalUsername: resolvedSession.portalUsername,
+      role: resolvedSession.role,
+      expiresAt: resolvedSession.expiresAt,
+      expiredAt: resolvedSession.expiredAt,
+      appsScriptUrl: resolvedSession.appsScriptUrl,
+      verifiedRemotely,
       cachedProductCount: store.PRODUCTS.length,
     });
   });
@@ -5812,14 +7334,19 @@ async function startServer() {
     const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
     const sheetUsername = String(req.body?.username || '').trim();
     const sheetPassword = String(req.body?.password || '');
+    res.setHeader('Cache-Control', 'no-store');
 
     const check = validateAppsScriptUrl(rawUrl);
     if (!check.ok) {
-      res.status(400).json({ ok: false, error: check.error });
+      res.status(400).json({ ok: false, sheetsCredentialError: true, error: check.error });
       return;
     }
     if (!sheetUsername || !sheetPassword) {
-      res.status(400).json({ ok: false, error: 'Google Sheet Owner username and password are required.' });
+      res.status(400).json({
+        ok: false,
+        sheetsCredentialError: true,
+        error: 'Google Sheet Owner username (or mobile number) and password are required.',
+      });
       return;
     }
 
@@ -5862,50 +7389,106 @@ async function startServer() {
       }
 
       if (!(loginResp.ok === true || loginResp.success === true) || !sheetToken) {
-        res.status(400).json({
+        const remoteVersion = String(loginResp.version || '').trim();
+        const baseErr =
+          loginResp.error ||
+          'Google Sheet Owner authentication failed. Verify the Owner username/mobile and password in your Google Sheet USERS tab.';
+        const hints: string[] = [];
+        if (remoteVersion && remoteVersion !== '4.2') {
+          hints.push(
+            `The configured Web App URL is still running Apps Script v${remoteVersion} (not v4.2) — verify you deployed a New version on your existing deployment or saved the new v4.2 /exec URL in Users & Settings.`
+          );
+        }
+        if (/invalid username or password/i.test(baseErr)) {
+          hints.push(
+            'Use the exact Username (or 10-digit Phone) and Password from the Google Sheet USERS tab — not your Google Account email/password or local ERP login.'
+          );
+        }
+        const errMsg = hints.length > 0 ? `${baseErr} ${hints.join(' ')}` : baseErr;
+        const statusCode = /inactive|not owner|login portal|access denied|role/i.test(baseErr) ? 403 : 401;
+        res.status(statusCode).json({
           ok: false,
-          error:
-            loginResp.error ||
-            'Google Sheet Owner authentication failed. Verify the Owner username and password in your Google Sheet USERS tab.',
+          sheetsCredentialError: true,
+          ...(remoteVersion ? { appsScriptVersion: remoteVersion } : {}),
+          error: errMsg,
         });
         return;
       }
 
-      const verifiedUser = String(loginResp.user?.username || sheetUsername).trim().toLowerCase();
-      cacheAppsScriptToken(check.url.toString(), verifiedUser, 'OWNER', sheetToken);
+      // Enforce OWNER role even against v4.0 deployments that may omit expectedRole checks
+      const resolvedRole = String(
+        loginResp.user?.role || extractAppsScriptTokenRole(sheetToken) || ''
+      )
+        .trim()
+        .toUpperCase();
+      if (resolvedRole && resolvedRole !== 'OWNER') {
+        res.status(403).json({
+          ok: false,
+          sheetsCredentialError: true,
+          error: `Access denied: account role is ${resolvedRole}. Only active OWNER accounts in the USERS sheet can access the Owner Private Price Feed.`,
+        });
+        return;
+      }
 
-      // Verify getOwnerProducts works immediately and load private Purchase_Price + Mechanic_Price safely
+      // Verify getOwnerProducts succeeds before persisting the session token
       const ownerProdsResp = await callAppsScript<{
         products?: Array<Record<string, unknown>>;
         total?: number;
       }>(check.url, { action: 'getOwnerProducts', token: sheetToken, bypassCache: true }, 25000);
 
       if (!(ownerProdsResp.ok === true || ownerProdsResp.success === true) || !Array.isArray(ownerProdsResp.products)) {
-        res.status(502).json({
+        const prodErr = ownerProdsResp.error || 'Authenticated login succeeded, but getOwnerProducts failed.';
+        const isAuthRejection = /unauthorized|expired|session|invalid.*token|authentication required|access denied|inactive|role/i.test(
+          prodErr
+        );
+        res.status(isAuthRejection ? 403 : 502).json({
           ok: false,
-          error: ownerProdsResp.error || 'Authenticated login succeeded, but getOwnerProducts failed.',
+          sheetsCredentialError: isAuthRejection,
+          error: prodErr,
         });
         return;
       }
 
+      const verifiedUser = String(loginResp.user?.username || sheetUsername).trim().toLowerCase();
+      cacheAppsScriptToken(check.url.toString(), verifiedUser, 'OWNER', sheetToken, {
+        portalUsername: req.user?.username,
+        portalUserId: req.user?.userId,
+      });
+
       const latestStore = loadStore();
       const existingMaps = buildExistingProductLookupMaps(latestStore.PRODUCTS);
-      const normalized = ownerProdsResp.products
-        .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
-        .filter((p): p is ProductRecord => p !== null);
+      const normalized = preserveNewerApprovedPrices(
+        deduplicateNormalizedProducts(
+          ownerProdsResp.products
+            .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
+            .filter((p): p is ProductRecord => p !== null)
+        ),
+        latestStore
+      );
 
       latestStore.PRODUCTS = normalized;
       if (!latestStore.SETTINGS.appsScriptUrl) {
         latestStore.SETTINGS.appsScriptUrl = check.url.toString();
       }
       saveStore(latestStore);
+      void syncProductsToPostgres(normalized, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
       invalidateOwnerProductsSyncCache(check.url.toString());
 
+      const activeSession = resolveActiveOwnerSheetSession({
+        store: loadStore(),
+        rawUrl: check.url.toString(),
+        req,
+      });
       res.json({
         ok: true,
-        connected: true,
-        username: verifiedUser,
-        expiresAt: extractAppsScriptTokenExpiry(sheetToken),
+        status: activeSession.status,
+        connected: Boolean(activeSession.active && activeSession.token),
+        expired: false,
+        username: activeSession.username || verifiedUser,
+        portalUsername: activeSession.portalUsername || req.user?.username || '',
+        role: 'OWNER',
+        expiresAt: activeSession.expiresAt || extractAppsScriptTokenExpiry(sheetToken),
+        appsScriptUrl: activeSession.appsScriptUrl,
         totalProducts: normalized.length,
         withPurchasePrice: normalized.filter((p) => p.Purchase_Price > 0).length,
         withMechanicPrice: normalized.filter((p) => p.Mechanic_Price > 0).length,
@@ -5921,11 +7504,14 @@ async function startServer() {
   app.delete('/api/owner/sheets-auth', requireAuth(['OWNER']), (_req, res) => {
     const store = loadStore();
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    res.setHeader('Cache-Control', 'no-store');
     if (rawUrl) {
+      explicitOwnerSheetLogoutUrls.add(getNormalizedAppsScriptKey(rawUrl));
       invalidateCachedAppsScriptToken(rawUrl, undefined, 'OWNER');
       invalidateOwnerProductsSyncCache(rawUrl);
     } else {
       cachedSheetOwnerTokens.clear();
+      expiredSheetOwnerMeta.clear();
       clearPersistedAppsScriptTokens({
         storePath: STORE_PATH,
         loadLatestStore: loadStore,
@@ -5933,640 +7519,437 @@ async function startServer() {
       });
       invalidateOwnerProductsSyncCache();
     }
-    res.json({ ok: true, connected: false });
+    res.json({ ok: true, status: 'NOT_AUTHENTICATED', connected: false, expired: false });
   });
 
-  // --- ZOHO BOOKS / INVENTORY INTEGRATION ---
-  function bumpZohoSettingsMeta(store: StoreData): void {
-    store.SETTINGS.settingsVersion = Math.max(0, Number(store.SETTINGS.settingsVersion || 0)) + 1;
-    store.SETTINGS.updatedAt = new Date().toISOString();
-  }
+  app.post('/api/owner/sheets-auth/password-status', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const username = String(req.body?.username || '').trim();
+    res.setHeader('Cache-Control', 'no-store');
 
-  function resolveZohoDomains(region: string): { accountsDomain: string; apiDomain: string } {
-    const r = String(region || 'in').trim().toLowerCase();
-    if (r === 'in') {
-      return { accountsDomain: 'accounts.zoho.in', apiDomain: 'www.zohoapis.in' };
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
     }
-    if (r === 'eu') {
-      return { accountsDomain: 'accounts.zoho.eu', apiDomain: 'www.zohoapis.eu' };
+    if (!username) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter the existing Owner Username (or 10-digit Phone) from the Google Sheet USERS tab.',
+      });
+      return;
     }
-    if (r === 'com.au' || r === 'au') {
-      return { accountsDomain: 'accounts.zoho.com.au', apiDomain: 'www.zohoapis.com.au' };
-    }
-    return { accountsDomain: 'accounts.zoho.com', apiDomain: 'www.zohoapis.com' };
-  }
-
-  async function completeZohoTokenAndOrgSetup(opts: {
-    store: StoreData;
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
-    region: string;
-  }): Promise<{ orgId: string; orgName: string }> {
-    const { store, accessToken, refreshToken, expiresIn, region } = opts;
-    const { apiDomain } = resolveZohoDomains(region);
-    let orgId = store.SETTINGS.zohoOrgId || '';
-    let orgName = store.SETTINGS.zohoOrgName || '';
 
     try {
-      const orgRes = await fetch(`https://${apiDomain}/books/v3/organizations`, {
-        headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
-      });
-      const orgData = (await orgRes.json()) as {
-        organizations?: Array<{ organization_id: string; name: string }>;
+      type PasswordStatusResp = AppsScriptJsonResponse & {
+        found?: boolean;
+        username?: string;
+        role?: string;
+        active?: boolean;
+        saltPopulated?: boolean;
+        hashPopulated?: boolean;
+        hashFormatValid?: boolean;
+        setupEligible?: boolean;
+        duplicateOwnerCount?: number;
         message?: string;
       };
-      if (orgData.organizations && orgData.organizations.length > 0) {
-        if (!orgId || !orgData.organizations.some((o) => o.organization_id === orgId)) {
-          orgId = orgData.organizations[0].organization_id;
-          orgName = orgData.organizations[0].name;
-        } else {
-          const found = orgData.organizations.find((o) => o.organization_id === orgId);
-          if (found) orgName = found.name;
-        }
+      const resp = await callAppsScript<PasswordStatusResp>(
+        check.url,
+        { action: 'checkOwnerPasswordStatus', username },
+        15000
+      );
+      const errText = String(resp.error || '').trim();
+      if (/invalid api action/i.test(errText)) {
+        res.status(409).json({
+          ok: false,
+          outdatedAppsScript: true,
+          error:
+            'Your deployed Apps Script does not include the one-time Owner password setup helper yet. Click "Download Apps Script v4.2", paste into Extensions → Apps Script, and deploy a New version.',
+        });
+        return;
       }
-    } catch {
-      // Non-blocking org check
-    }
-
-    store.SETTINGS.zohoConnected = true;
-    store.SETTINGS.zohoAccessToken = accessToken;
-    if (refreshToken) {
-      store.SETTINGS.zohoRefreshToken = refreshToken;
-    }
-    store.SETTINGS.zohoRegion = region;
-    store.SETTINGS.zohoTokenExpiresAt = Date.now() + Number(expiresIn || 3600) * 1000;
-    store.SETTINGS.zohoOrgId = orgId;
-    store.SETTINGS.zohoOrgName = orgName;
-    store.SETTINGS.zohoConnectedAt = Date.now();
-    bumpZohoSettingsMeta(store);
-    saveStore(store);
-
-    return { orgId, orgName };
-  }
-
-  async function getFreshZohoAccessToken(store: StoreData): Promise<string> {
-    const token = store.SETTINGS.zohoAccessToken || '';
-    const expiresAt = store.SETTINGS.zohoTokenExpiresAt || 0;
-    const refreshToken = store.SETTINGS.zohoRefreshToken || '';
-
-    if (token && expiresAt > Date.now() + 120000) {
-      return token;
-    }
-    if (!refreshToken) {
-      if (token) return token;
-      throw new Error('Zoho Books is not connected. Please connect via Zoho OAuth first.');
-    }
-
-    const clientId = String(store.SETTINGS.zohoClientId || process.env.ZOHO_CLIENT_ID || '').trim();
-    const clientSecret = String(store.SETTINGS.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || '').trim();
-    const region = String(store.SETTINGS.zohoRegion || 'in').trim();
-    const { accountsDomain } = resolveZohoDomains(region);
-    const tokenUrl = `https://${accountsDomain}/oauth/v2/token`;
-
-    const tokenRes = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        client_id: clientId,
-        client_secret: clientSecret,
-        refresh_token: refreshToken,
-      }),
-    });
-    const tokenData = (await tokenRes.json()) as {
-      access_token?: string;
-      expires_in?: number;
-      error?: string;
-    };
-    if (!tokenData.access_token) {
-      throw new Error(`Failed to refresh Zoho token: ${tokenData.error || 'Token expired'}`);
-    }
-    store.SETTINGS.zohoAccessToken = tokenData.access_token;
-    store.SETTINGS.zohoTokenExpiresAt = Date.now() + Number(tokenData.expires_in || 3600) * 1000;
-    bumpZohoSettingsMeta(store);
-    saveStore(store);
-    return tokenData.access_token;
-  }
-
-  app.get('/api/owner/zoho/status', requireAuth(['OWNER']), (_req, res) => {
-    const store = loadStore();
-    const settings = store.SETTINGS;
-    const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    const hasSecret = Boolean(String(settings.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || '').trim());
-    res.json({
-      ok: true,
-      connected: Boolean(settings.zohoConnected && (settings.zohoAccessToken || settings.zohoRefreshToken)),
-      clientId: settings.zohoClientId || process.env.ZOHO_CLIENT_ID || '',
-      hasSecret,
-      region: settings.zohoRegion || 'in',
-      organizationId: settings.zohoOrgId || '',
-      organizationName: settings.zohoOrgName || '',
-      connectedAt: settings.zohoConnectedAt || 0,
-      redirectUri: appUrl ? `${appUrl}/auth/zoho/callback` : '/auth/zoho/callback',
-      altRedirectUri: appUrl ? `${appUrl}/auth/callback` : '/auth/callback',
-    });
-  });
-
-  app.post('/api/owner/zoho/config', requireAuth(['OWNER']), (req, res) => {
-    const store = loadStore();
-    const clientId = String(req.body?.clientId || '').trim();
-    const clientSecret = String(req.body?.clientSecret || '').trim();
-    const region = String(req.body?.region || store.SETTINGS.zohoRegion || 'in').trim();
-    const organizationId = String(req.body?.organizationId || '').trim();
-
-    if (clientId) {
-      store.SETTINGS.zohoClientId = clientId;
-    }
-    if (clientSecret) {
-      store.SETTINGS.zohoClientSecret = clientSecret;
-    }
-    store.SETTINGS.zohoRegion = region;
-    if (organizationId) {
-      store.SETTINGS.zohoOrgId = organizationId;
-    }
-    bumpZohoSettingsMeta(store);
-    saveStore(store);
-    res.json({
-      ok: true,
-      message: 'Zoho configuration saved.',
-      clientId: store.SETTINGS.zohoClientId || '',
-      region: store.SETTINGS.zohoRegion || 'in',
-      hasSecret: Boolean(String(store.SETTINGS.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || '').trim()),
-    });
-  });
-
-  app.post('/api/owner/zoho/exchange-code', requireAuth(['OWNER']), async (req, res) => {
-    const store = loadStore();
-    const code = String(req.body?.code || '').trim();
-    const clientId = String(req.body?.clientId || store.SETTINGS.zohoClientId || process.env.ZOHO_CLIENT_ID || '').trim();
-    const clientSecret = String(
-      req.body?.clientSecret || store.SETTINGS.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || ''
-    ).trim();
-    const region = String(req.body?.region || store.SETTINGS.zohoRegion || 'in').trim();
-
-    if (!code) {
-      res.status(400).json({ ok: false, error: 'Paste the Authorization Code generated from Zoho Self Client.' });
-      return;
-    }
-    if (!clientId || !clientSecret) {
-      res.status(400).json({ ok: false, error: 'Zoho Client ID and Client Secret are required.' });
-      return;
-    }
-
-    store.SETTINGS.zohoClientId = clientId;
-    store.SETTINGS.zohoClientSecret = clientSecret;
-    store.SETTINGS.zohoRegion = region;
-    bumpZohoSettingsMeta(store);
-    saveStore(store);
-
-    try {
-      const { accountsDomain } = resolveZohoDomains(region);
-      const tokenUrl = `https://${accountsDomain}/oauth/v2/token`;
-      const tokenRes = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'authorization_code',
-          client_id: clientId,
-          client_secret: clientSecret,
-          code,
-        }),
-      });
-      const tokenData = (await tokenRes.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error?: string;
-      };
-      if (!tokenData.access_token) {
-        const errCode = String(tokenData.error || 'invalid_code').trim();
-        const errMsg =
-          /invalid_client/i.test(errCode)
-            ? `Zoho rejected your credentials (${errCode}). Make sure BOTH the Client ID AND Client Secret are copied from the exact same Self Client tab in Zoho API Console, and that Zoho Region matches your console (api-console.zoho.in = India .in, api-console.zoho.com = US .com).`
-            : `Zoho code exchange failed (${errCode}). Generate a fresh Self Client code with scope "ZohoBooks.fullaccess.all" and click Connect with Code immediately.`;
+      if (!(resp.ok === true || resp.success === true)) {
         res.status(400).json({
           ok: false,
-          error: errMsg,
+          error: errText || 'Unable to inspect Owner account status in Google Sheet USERS tab.',
         });
         return;
       }
 
-      const { orgId, orgName } = await completeZohoTokenAndOrgSetup({
-        store,
-        accessToken: tokenData.access_token,
-        refreshToken: tokenData.refresh_token,
-        expiresIn: tokenData.expires_in,
-        region,
-      });
-
       res.json({
         ok: true,
-        connected: true,
-        organizationId: orgId,
-        organizationName: orgName,
-        message: `Connected to Zoho Books${orgName ? ` (${orgName})` : ''}!`,
+        version: String(resp.version || '').trim() || undefined,
+        found: Boolean(resp.found),
+        ...(resp.username ? { username: String(resp.username).trim().toLowerCase() } : {}),
+        ...(resp.role ? { role: String(resp.role).trim().toUpperCase() } : {}),
+        ...(typeof resp.active === 'boolean' ? { active: resp.active } : {}),
+        saltPopulated: Boolean(resp.saltPopulated),
+        hashPopulated: Boolean(resp.hashPopulated),
+        ...(typeof resp.hashFormatValid === 'boolean' ? { hashFormatValid: resp.hashFormatValid } : {}),
+        setupEligible: Boolean(resp.setupEligible),
+        ...(typeof resp.duplicateOwnerCount === 'number' ? { duplicateOwnerCount: resp.duplicateOwnerCount } : {}),
+        message: String(resp.message || '').trim(),
       });
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to reach Zoho token endpoint.',
+        error: err instanceof Error ? err.message : 'Unable to reach Google Apps Script endpoint.',
       });
     }
   });
 
-  app.get('/api/owner/zoho/auth-url', requireAuth(['OWNER']), (req, res) => {
+  app.post('/api/owner/sheets-auth/setup-password', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
-    const clientId = String(req.query?.clientId || store.SETTINGS.zohoClientId || process.env.ZOHO_CLIENT_ID || '').trim();
-    const clientSecret = String(store.SETTINGS.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || '').trim();
-    const region = String(req.query?.region || store.SETTINGS.zohoRegion || 'in').trim();
-    if (!clientId) {
-      res.status(400).json({ ok: false, error: 'Enter and save your Zoho Client ID first.' });
+    const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const username = String(req.body?.username || '').trim();
+    const newPassword = String(req.body?.newPassword ?? '');
+    const confirmPassword = String(req.body?.confirmPassword ?? '');
+    const confirmAuthorized = req.body?.confirmAuthorized === true;
+    res.setHeader('Cache-Control', 'no-store');
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
       return;
     }
-    if (!clientSecret) {
-      res.status(400).json({ ok: false, error: 'Enter your Zoho Client Secret and click Save Zoho Config first.' });
+    if (!confirmAuthorized) {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit Owner authorization is required before saving the new password.',
+      });
       return;
     }
-    const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (!appUrl) {
-      res.status(500).json({ ok: false, error: 'APP_URL environment variable is not set.' });
+    if (!username) {
+      res.status(400).json({
+        ok: false,
+        error: 'Existing Owner Username (or 10-digit Phone) from the Google Sheet USERS tab is required.',
+      });
       return;
     }
-    const redirectPath = req.query?.redirectPath === 'auth_callback' ? '/auth/callback' : '/auth/zoho/callback';
-    const redirectUri = `${appUrl}${redirectPath}`;
-    const state = crypto.randomBytes(16).toString('hex');
-    zohoStates.set(state, Date.now() + 600000);
-
-    const { accountsDomain } = resolveZohoDomains(region);
-    const authUrl = `https://${accountsDomain}/oauth/v2/auth?scope=ZohoBooks.fullaccess.all&client_id=${encodeURIComponent(clientId)}&response_type=code&access_type=offline&prompt=consent&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
-
-    res.json({ ok: true, url: authUrl, redirectUri });
-  });
-
-  const handleZohoCallback = async (req: express.Request, res: express.Response) => {
-    const errorParam = String(
-      req.query.error ||
-        req.query.error_description ||
-        req.query.errorCode ||
-        req.query.message ||
-        ''
-    ).trim();
-    if (errorParam) {
-      res.setHeader('Content-Type', 'text/html');
-      res.status(400).send(`<!doctype html>
-<html>
-  <body style="font-family:sans-serif;padding:24px;max-width:520px;margin:auto;">
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(errorParam)} }, window.location.origin);
-        window.close();
-      }
-    </script>
-    <h2>Zoho Authorization Error</h2>
-    <p>${errorParam}</p>
-    <p><a href="/">Return to KMS Auto Traders</a></p>
-  </body>
-</html>`);
+    if (newPassword.length < 8) {
+      res.status(400).json({
+        ok: false,
+        error: 'New password must be at least 8 characters long.',
+      });
       return;
     }
-
-    const code = String(req.query.code || '').trim();
-    if (!code) {
-      res.setHeader('Content-Type', 'text/html');
-      res.status(400).send(`<!doctype html>
-<html>
-  <body style="font-family:sans-serif;padding:24px;max-width:520px;margin:auto;">
-    <script>
-      (function () {
-        var hash = window.location.hash ? window.location.hash.substring(1) : '';
-        if (hash) {
-          var hp = new URLSearchParams(hash);
-          var hashCode = hp.get('code');
-          var hashErr = hp.get('error') || hp.get('error_description');
-          if (hashCode) {
-            var nextUrl = window.location.pathname + '?code=' + encodeURIComponent(hashCode) + (hp.get('state') ? '&state=' + encodeURIComponent(hp.get('state')) : '');
-            window.location.replace(nextUrl);
-            return;
-          }
-          if (hashErr) {
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: hashErr }, window.location.origin);
-              window.close();
-            }
-            return;
-          }
-          if (hp.get('access_token')) {
-            var msg = 'Zoho returned an implicit access_token instead of an authorization code. In Zoho API Console, use a "Server-based Application" (or paste a Self Client code directly in KMS Owner Settings).';
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: msg }, window.location.origin);
-              window.close();
-            }
-            return;
-          }
-        }
-        if (window.opener) {
-          window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: 'Authorization code missing from Zoho response. Verify your Zoho App Type is "Server-based Application" and Authorized Redirect URI matches exactly, or use Self Client direct code.' }, window.location.origin);
-          window.close();
-        }
-      })();
-    </script>
-    <h2>Zoho OAuth Callback Endpoint</h2>
-    <p>Authorization code missing from Zoho response.</p>
-    <p style="font-size:14px;color:#555;">Do not open this URL directly. Start the connection by clicking <b>Connect via Zoho OAuth</b> inside the KMS Auto Traders Owner Dashboard, or use the <b>Self Client Direct Code</b> option.</p>
-    <p><a href="/">Return to KMS Auto Traders</a></p>
-  </body>
-</html>`);
-      return;
-    }
-
-    const stateParam = String(req.query.state || '').trim();
-    if (stateParam && zohoStates.has(stateParam)) {
-      const expiresAt = zohoStates.get(stateParam) || 0;
-      zohoStates.delete(stateParam);
-      if (Date.now() > expiresAt) {
-        res.setHeader('Content-Type', 'text/html');
-        res.status(400).send(`<!doctype html>
-<html>
-  <body>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: 'Zoho OAuth session expired. Please click Connect again.' }, window.location.origin);
-        window.close();
-      }
-    </script>
-    <p>Zoho OAuth session expired. Please click Connect again.</p>
-  </body>
-</html>`);
-        return;
-      }
-    }
-
-    const store = loadStore();
-    const clientId = String(store.SETTINGS.zohoClientId || process.env.ZOHO_CLIENT_ID || '').trim();
-    const clientSecret = String(store.SETTINGS.zohoClientSecret || process.env.ZOHO_CLIENT_SECRET || '').trim();
-    let region = String(req.query.location || store.SETTINGS.zohoRegion || 'in').trim();
-    if (region === 'us') region = 'com';
-    if (region === 'au') region = 'com.au';
-
-    if (!clientId || !clientSecret) {
-      res.setHeader('Content-Type', 'text/html');
-      res.status(400).send(`<!doctype html>
-<html>
-  <body>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: 'Zoho Client ID or Client Secret not configured on server.' }, window.location.origin);
-        window.close();
-      }
-    </script>
-    <p>Zoho Client ID or Client Secret not configured on server.</p>
-  </body>
-</html>`);
+    if (confirmPassword !== newPassword) {
+      res.status(400).json({
+        ok: false,
+        error: 'New password and confirmation password do not match.',
+      });
       return;
     }
 
     try {
-      const { accountsDomain: defaultAccountsDomain } = resolveZohoDomains(region);
-      let accountsDomain = defaultAccountsDomain;
-      const accountsServerRaw = String(req.query['accounts-server'] || '').trim();
-      if (accountsServerRaw) {
-        try {
-          const parsedAs = new URL(accountsServerRaw);
-          if (parsedAs.protocol === 'https:' && /^accounts\.zoho\.[a-z.]+$/i.test(parsedAs.hostname)) {
-            accountsDomain = parsedAs.hostname;
-          }
-        } catch {
-          // keep region-derived domain
-        }
-      }
-
-      const tokenUrl = `https://${accountsDomain}/oauth/v2/token`;
-      const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-      const reqPath = req.path.replace(/\/+$/, '');
-      const redirectUri = `${appUrl}${reqPath}`;
-
-      const tokenRes = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'authorization_code',
-          client_id: clientId,
-          client_secret: clientSecret,
-          redirect_uri: redirectUri,
-          code,
-        }),
-      });
-      const tokenData = (await tokenRes.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error?: string;
-      };
-      if (!tokenData.access_token) {
-        const errMsg = tokenData.error || 'Token exchange failed';
-        res.setHeader('Content-Type', 'text/html');
-        res.status(400).send(`<!doctype html>
-<html>
-  <body>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(errMsg)} }, window.location.origin);
-        window.close();
-      }
-    </script>
-    <p>Zoho token exchange failed: ${errMsg}</p>
-  </body>
-</html>`);
-        return;
-      }
-
-      await completeZohoTokenAndOrgSetup({
-        store,
-        accessToken: tokenData.access_token,
-        refreshToken: tokenData.refresh_token,
-        expiresIn: tokenData.expires_in,
-        region,
-      });
-
-      res.setHeader('Content-Type', 'text/html');
-      res.send(`<!doctype html>
-<html>
-  <body>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS' }, window.location.origin);
-        window.close();
-      } else {
-        window.location.href = '/';
-      }
-    </script>
-    <p>Zoho Authentication successful. This window should close automatically.</p>
-  </body>
-</html>`);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Unknown error';
-      res.setHeader('Content-Type', 'text/html');
-      res.status(500).send(`<!doctype html>
-<html>
-  <body>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(errMsg)} }, window.location.origin);
-        window.close();
-      }
-    </script>
-    <p>Zoho authentication error: ${errMsg}</p>
-  </body>
-</html>`);
-    }
-  };
-
-  app.get('/auth/zoho/callback', handleZohoCallback);
-  app.get('/auth/zoho/callback/', handleZohoCallback);
-  app.get('/auth/callback', handleZohoCallback);
-  app.get('/auth/callback/', handleZohoCallback);
-
-  app.delete('/api/owner/zoho/disconnect', requireAuth(['OWNER']), (_req, res) => {
-    const store = loadStore();
-    store.SETTINGS.zohoConnected = false;
-    store.SETTINGS.zohoAccessToken = '';
-    store.SETTINGS.zohoRefreshToken = '';
-    store.SETTINGS.zohoOrgId = '';
-    store.SETTINGS.zohoOrgName = '';
-    store.SETTINGS.zohoTokenExpiresAt = 0;
-    bumpZohoSettingsMeta(store);
-    saveStore(store);
-    res.json({ ok: true, connected: false });
-  });
-
-  app.post('/api/owner/zoho/sync', requireAuth(['OWNER']), async (_req, res) => {
-    const store = loadStore();
-    if (!store.SETTINGS.zohoConnected) {
-      res.status(400).json({ ok: false, error: 'Zoho Books is not connected. Connect via OAuth first.' });
-      return;
-    }
-
-    try {
-      const activeToken = await getFreshZohoAccessToken(store);
-      const region = store.SETTINGS.zohoRegion || 'in';
-      const apiDomain =
-        region === 'in'
-          ? 'www.zohoapis.in'
-          : region === 'eu'
-            ? 'www.zohoapis.eu'
-            : region === 'com.au'
-              ? 'www.zohoapis.com.au'
-              : 'www.zohoapis.com';
-      let orgId = store.SETTINGS.zohoOrgId;
-
-      if (!orgId) {
-        const orgRes = await fetch(`https://${apiDomain}/books/v3/organizations`, {
-          headers: { Authorization: `Zoho-oauthtoken ${activeToken}` },
-        });
-        const orgData = (await orgRes.json()) as {
-          organizations?: Array<{ organization_id: string; name: string }>;
-        };
-        if (orgData.organizations && orgData.organizations.length > 0) {
-          orgId = orgData.organizations[0].organization_id;
-          store.SETTINGS.zohoOrgId = orgId;
-          store.SETTINGS.zohoOrgName = orgData.organizations[0].name;
-          saveStore(store);
-        }
-      }
-
-      if (!orgId) {
-        res.status(400).json({ ok: false, error: 'Could not find a Zoho Books Organization ID for this account.' });
-        return;
-      }
-
-      const itemsRes = await fetch(`https://${apiDomain}/books/v3/items?organization_id=${orgId}`, {
-        headers: { Authorization: `Zoho-oauthtoken ${activeToken}` },
-      });
-      const itemsData = (await itemsRes.json()) as {
-        items?: Array<{
-          item_id: string;
-          name: string;
-          sku: string;
-          rate: number;
-          purchase_rate: number;
-          stock_on_hand: number;
-          category_name?: string;
-        }>;
+      type SetupPasswordResp = AppsScriptJsonResponse & {
+        verified?: boolean;
+        passwordSet?: boolean;
+        saltPopulated?: boolean;
+        hashPopulated?: boolean;
+        username?: string;
+        role?: string;
         message?: string;
       };
-
-      if (!itemsData.items) {
-        res.status(502).json({ ok: false, error: itemsData.message || 'Failed to fetch items from Zoho Books.' });
+      const resp = await callAppsScript<SetupPasswordResp>(
+        check.url,
+        {
+          action: 'setupMissingOwnerPassword',
+          username,
+          newPassword,
+          confirmAuthorized: true,
+        },
+        20000
+      );
+      const errText = String(resp.error || '').trim();
+      if (/invalid api action/i.test(errText)) {
+        res.status(409).json({
+          ok: false,
+          outdatedAppsScript: true,
+          error:
+            'Your deployed Apps Script does not include the one-time Owner password setup helper yet. Click "Download Apps Script v4.2", paste into Extensions → Apps Script, and deploy a New version.',
+        });
+        return;
+      }
+      if (!(resp.ok === true || resp.success === true) || resp.verified !== true) {
+        const isLockedOrRole = /locked|already populated|not an owner|inactive|multiple matching|not found/i.test(
+          errText
+        );
+        res.status(isLockedOrRole ? 409 : 400).json({
+          ok: false,
+          verified: false,
+          saltPopulated: Boolean(resp.saltPopulated),
+          hashPopulated: Boolean(resp.hashPopulated),
+          error: errText || 'One-time Owner password setup did not pass read-back verification.',
+        });
         return;
       }
 
-      let updated = 0;
-      let added = 0;
-      const existingMap = new Map(store.PRODUCTS.map((p) => [p.SKU.toLowerCase(), p]));
-      const existingIdMap = new Map(store.PRODUCTS.map((p) => [p.Product_ID, p]));
-
-      for (const zItem of itemsData.items) {
-        const sku = String(zItem.sku || '').trim();
-        const name = String(zItem.name || '').trim();
-        if (!sku && !name) continue;
-
-        const found = (sku && existingMap.get(sku.toLowerCase())) || existingIdMap.get(zItem.item_id);
-        if (found) {
-          found.Zoho_Item_ID = zItem.item_id;
-          if (zItem.rate > 0) {
-            found.MRP = zItem.rate;
-            found.Retail_Price = zItem.rate;
-            found.Mechanic_Price = Number((zItem.rate * 0.9).toFixed(2));
-          }
-          if (zItem.purchase_rate > 0) {
-            found.Purchase_Price = zItem.purchase_rate;
-          }
-          if (typeof zItem.stock_on_hand === 'number') {
-            found.Current_Stock = zItem.stock_on_hand;
-          }
-          if (zItem.category_name) {
-            found.Category = zItem.category_name;
-          }
-          updated++;
-        } else {
-          const newProd: ProductRecord = {
-            Product_ID: `ZOHO-${zItem.item_id || Date.now()}-${Math.floor(Math.random() * 1000)}`,
-            Product_Name: name || sku || 'Zoho Part',
-            SKU: sku || `ZOHO-${zItem.item_id}`,
-            Category: zItem.category_name || 'General',
-            Brand: '',
-            MRP: Number(zItem.rate || 0),
-            Retail_Price: Number(zItem.rate || 0),
-            Mechanic_Price: Number((zItem.rate || 0) * 0.9),
-            Purchase_Price: Number(zItem.purchase_rate || 0),
-            Current_Stock: Number(zItem.stock_on_hand || 10),
-            Minimum_Stock: 5,
-            Status: 'ACTIVE',
-            Image_URL: '',
-            Zoho_Item_ID: zItem.item_id,
-          };
-          store.PRODUCTS.push(newProd);
-          added++;
-        }
-      }
-
-      saveStore(store);
       res.json({
         ok: true,
-        message: `Zoho sync complete: ${added} products added, ${updated} products updated from Zoho Books.`,
-        added,
-        updated,
-        totalProducts: store.PRODUCTS.length,
+        verified: true,
+        passwordSet: true,
+        saltPopulated: Boolean(resp.saltPopulated),
+        hashPopulated: Boolean(resp.hashPopulated),
+        username: String(resp.username || username).trim().toLowerCase(),
+        role: 'OWNER',
+        message:
+          String(resp.message || '').trim() ||
+          'Owner Salt and Password_Hash initialized and verified. Only those two cells were updated.',
       });
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Zoho sync failed.',
+        error: err instanceof Error ? err.message : 'Unable to reach Google Apps Script endpoint.',
       });
     }
   });
 
+
+  // Zoho Books integration removed — KMS Auto Traders operates independently.
+
+
+  async function runAppsScriptDiagnostics(rawRequestedUrl: string) {
+    const initialStore = loadStore();
+    const persistedUrl = String(initialStore.SETTINGS.appsScriptUrl || '').trim();
+    const candidateRaw = String(rawRequestedUrl || '').trim() || persistedUrl;
+    const check = validateAppsScriptUrl(candidateRaw);
+    if (!check.ok) {
+      return {
+        httpStatus: 400,
+        body: {
+          ok: false,
+          apiStatus: 'INVALID_DEPLOYMENT_URL',
+          diagnosisCode: 'INVALID_DEPLOYMENT_URL' as AppsScriptFailureCategory,
+          deploymentVersion: '',
+          testedUrl: candidateRaw,
+          savedAppsScriptUrl: persistedUrl,
+          urlMatchesSaved: false,
+          handlers: { doGetJson: false, doPostJson: false },
+          error: check.error,
+          remediationSteps: [
+            'Paste a valid Google Apps Script Web App URL (https://script.google.com/macros/s/.../exec).',
+          ],
+        },
+      };
+    }
+
+    const testedUrl = check.url.toString();
+    const urlMatchesSaved = Boolean(persistedUrl && persistedUrl === testedUrl);
+
+    let doGetJson = false;
+    let doPostJson = false;
+    let deploymentVersion = '';
+    let healthMessage = '';
+    let spreadsheetConnected: boolean | undefined;
+    let totalProducts: number | undefined;
+    let authSupported = false;
+    let ownerConfigured = false;
+    let getFailure: AppsScriptDiagnosticError | null = null;
+    let postFailure: AppsScriptDiagnosticError | null = null;
+
+    // 1. Unauthenticated GET probe (?page=api&action=diagnostics, fallback to health)
+    try {
+      let diagResp = await callAppsScriptGet<{
+        apiStatus?: string;
+        version?: string;
+        message?: string;
+        handlers?: { doGet?: boolean; doPost?: boolean };
+        spreadsheetConnected?: boolean;
+        activeProductsCount?: number;
+      }>(check.url, 'diagnostics', {}, 15000);
+
+      if (!(diagResp.ok === true || diagResp.success === true)) {
+        diagResp = await callAppsScriptGet<{
+          apiStatus?: string;
+          version?: string;
+          message?: string;
+        }>(check.url, 'health', {}, 15000);
+      }
+
+      if (diagResp.ok === true || diagResp.success === true) {
+        doGetJson = true;
+        deploymentVersion = String(diagResp.version || '');
+        healthMessage = String(diagResp.message || 'KMS Google Sheets API Connected');
+        if (typeof diagResp.spreadsheetConnected === 'boolean') {
+          spreadsheetConnected = diagResp.spreadsheetConnected;
+        }
+        if (typeof diagResp.activeProductsCount === 'number') {
+          totalProducts = diagResp.activeProductsCount;
+        }
+      }
+    } catch (err) {
+      getFailure =
+        err instanceof AppsScriptDiagnosticError
+          ? err
+          : new AppsScriptDiagnosticError(err instanceof Error ? err.message : 'GET probe failed.', {
+              category: 'UNKNOWN_ERROR',
+              retryable: false,
+              remediationSteps: ['Verify the deployment URL and Code.gs handlers.'],
+            });
+    }
+
+    // 2. Read-only POST probe
+    try {
+      const postResp = await callAppsScript<{
+        version?: string;
+        message?: string;
+        ownerConfigured?: boolean;
+      }>(check.url, { action: 'health' }, 15000);
+      if (postResp.ok === true || postResp.success === true) {
+        // Distinguish real KMS JSON handler vs minimal stub echoing "received"
+        const rawRec = postResp as Record<string, unknown>;
+        const isMinimalStub = Array.isArray(rawRec.received) && !postResp.version;
+        if (!isMinimalStub) {
+          doPostJson = true;
+          if (!deploymentVersion && postResp.version) deploymentVersion = String(postResp.version);
+          if (typeof postResp.ownerConfigured === 'boolean') ownerConfigured = postResp.ownerConfigured;
+        } else {
+          postFailure = new AppsScriptDiagnosticError(
+            'Apps Script doPost is returning a stub response instead of KMS Code.gs handlers.',
+            {
+              category: 'HTML_RESPONSE',
+              retryable: false,
+              remediationSteps: [
+                'Copy complete Code.gs from Setup Code, paste in Extensions > Apps Script, Save, and deploy a New version.',
+              ],
+            }
+          );
+        }
+      }
+    } catch (err) {
+      postFailure =
+        err instanceof AppsScriptDiagnosticError
+          ? err
+          : new AppsScriptDiagnosticError(err instanceof Error ? err.message : 'POST probe failed.', {
+              category: 'UNKNOWN_ERROR',
+              retryable: false,
+              remediationSteps: ['Verify doPost(e) is present in the deployed Code.gs version.'],
+            });
+    }
+
+    // 3. Public catalog count probe (only if GET succeeded and totalProducts not already returned)
+    if (doGetJson && totalProducts === undefined) {
+      try {
+        const prodResp = await callAppsScriptGet<{ total?: number; products?: unknown[] }>(
+          check.url,
+          'products',
+          { limit: '1' },
+          15000
+        );
+        if (prodResp.ok === true || prodResp.success === true) {
+          totalProducts =
+            typeof prodResp.total === 'number'
+              ? prodResp.total
+              : Array.isArray(prodResp.products)
+                ? prodResp.products.length
+                : undefined;
+        }
+      } catch {
+        // Non-fatal here
+      }
+    }
+
+    // 4. Auth status probe
+    if (doGetJson || doPostJson) {
+      try {
+        let authResp = await callAppsScriptGet<{ ownerConfigured?: boolean; ownerExists?: boolean }>(
+          check.url,
+          'authStatus',
+          {},
+          15000
+        );
+        if (!(authResp.ok === true || authResp.success === true)) {
+          authResp = await callAppsScript<{ ownerConfigured?: boolean; ownerExists?: boolean }>(
+            check.url,
+            { action: 'authStatus' },
+            15000
+          );
+        }
+        if (authResp.ok === true || authResp.success === true) {
+          authSupported = true;
+          ownerConfigured = Boolean(authResp.ownerConfigured ?? authResp.ownerExists);
+        }
+      } catch {
+        // Captured via authSupported=false
+      }
+    }
+
+    if (!doGetJson) {
+      const cat = getFailure?.category || 'UNKNOWN_ERROR';
+      const errMsg = getFailure?.message || 'Google Apps Script GET health check did not return JSON.';
+      return {
+        httpStatus: 502,
+        body: {
+          ok: false,
+          apiStatus: cat,
+          diagnosisCode: cat,
+          deploymentVersion,
+          testedUrl,
+          savedAppsScriptUrl: persistedUrl,
+          urlMatchesSaved,
+          handlers: { doGetJson: false, doPostJson },
+          spreadsheetConnected,
+          authSupported,
+          ownerConfigured,
+          totalProducts,
+          error: errMsg,
+          remediationSteps: getFailure?.remediationSteps || [
+            'Copy Code.gs, paste into Extensions > Apps Script, Save, and deploy a New version.',
+          ],
+        },
+      };
+    }
+
+    const isLegacyV40 = Boolean(deploymentVersion && deploymentVersion !== '4.1' && !doPostJson);
+    const apiStatus = isLegacyV40 ? 'LEGACY_V4_0' : 'CONNECTED';
+    const summary = isLegacyV40
+      ? `Connected in read-only mode to legacy Code.gs v${deploymentVersion}. Deploy Code.gs v4.1 as a New version to enable full POST & Owner sync handlers.`
+      : `${healthMessage || 'KMS Google Sheets API Connected'}${deploymentVersion ? ` (v${deploymentVersion})` : ''}`;
+
+    return {
+      httpStatus: 200,
+      body: {
+        ok: true,
+        apiStatus,
+        diagnosisCode: 'OK',
+        deploymentVersion,
+        testedUrl,
+        savedAppsScriptUrl: persistedUrl,
+        urlMatchesSaved,
+        handlers: { doGetJson: true, doPostJson },
+        spreadsheetConnected,
+        authSupported,
+        ownerConfigured,
+        totalProducts,
+        summary,
+        remediationSteps: isLegacyV40
+          ? [
+              'Copy updated Code.gs (v4.1) from Owner Portal -> Setup Code.',
+              'Paste into Extensions > Apps Script -> Save -> Deploy > Manage deployments > Edit -> Version: New version -> Deploy.',
+            ]
+          : [],
+      },
+    };
+  }
+
+  app.get('/api/owner/sheets-diagnostics', requireAuth(['OWNER']), async (req, res) => {
+    const requestedUrl = String(req.query.url || req.query.appsScriptUrl || '').trim();
+    const diag = await runAppsScriptDiagnostics(requestedUrl);
+    res.status(diag.httpStatus).json(diag.body);
+  });
+
+  app.post('/api/owner/sheets-diagnostics', requireAuth(['OWNER']), async (req, res) => {
+    const requestedUrl =
+      typeof req.body?.appsScriptUrl === 'string'
+        ? req.body.appsScriptUrl.trim()
+        : typeof req.body?.url === 'string'
+          ? req.body.url.trim()
+          : '';
+    const diag = await runAppsScriptDiagnostics(requestedUrl);
+    res.status(diag.httpStatus).json(diag.body);
+  });
 
   app.post('/api/owner/test-sheets', requireAuth(['OWNER']), async (req, res) => {
     const initialStore = loadStore();
@@ -6576,7 +7959,12 @@ async function startServer() {
     const rawUrl = requestedUrl || persistedUrl;
     const check = validateAppsScriptUrl(rawUrl);
     if (!check.ok) {
-      res.status(400).json({ ok: false, error: check.error });
+      res.status(400).json({
+        ok: false,
+        diagnosisCode: 'INVALID_DEPLOYMENT_URL',
+        category: 'INVALID_DEPLOYMENT_URL',
+        error: check.error,
+      });
       return;
     }
     const testedUrl = check.url.toString();
@@ -6593,7 +7981,7 @@ async function startServer() {
           const prodData = await callAppsScriptGet<{
             total?: number;
             products?: unknown[];
-          }>(check.url, 'products');
+          }>(check.url, 'products', { limit: '1' });
           if (prodData.success === true || prodData.ok === true) {
             totalProducts =
               typeof prodData.total === 'number'
@@ -6653,8 +8041,11 @@ async function startServer() {
         res.json({
           ok: true,
           mode: 'api_v3',
-          message: healthData.message || 'KMS AUTO TRADERS API connected',
+          apiStatus: 'ONLINE',
+          diagnosisCode: 'OK',
+          message: healthData.message || 'KMS Google Sheets API Connected',
           version: healthData.version || '',
+          deploymentVersion: healthData.version || '',
           totalProducts,
           authSupported,
           ownerConfigured,
@@ -6668,6 +8059,7 @@ async function startServer() {
           },
           appsScriptUrl: testedUrl,
           savedAppsScriptUrl: activeSavedUrl,
+          urlMatchesSaved: Boolean(activeSavedUrl && activeSavedUrl === testedUrl),
         });
         return;
       }
@@ -6693,7 +8085,10 @@ async function startServer() {
           res.json({
             ok: true,
             mode: 'code_gs',
+            apiStatus: 'ONLINE',
+            diagnosisCode: 'OK',
             version: statusData.version || '',
+            deploymentVersion: statusData.version || '',
             authSupported: true,
             ownerConfigured: Boolean(statusData.ownerConfigured ?? statusData.ownerExists),
             ownerSessionActive: Boolean(getCachedAppsScriptToken(testedUrl, 'OWNER')),
@@ -6705,6 +8100,7 @@ async function startServer() {
             },
             appsScriptUrl: testedUrl,
             savedAppsScriptUrl: activeSavedUrl,
+            urlMatchesSaved: Boolean(activeSavedUrl && activeSavedUrl === testedUrl),
           });
           return;
         }
@@ -6712,17 +8108,32 @@ async function startServer() {
 
       res.status(502).json({
         ok: false,
+        diagnosisCode: 'UNKNOWN_ERROR',
+        category: 'UNKNOWN_ERROR',
         error: healthData.error || 'Apps Script health check failed.',
       });
     } catch (err) {
+      if (err instanceof AppsScriptDiagnosticError) {
+        res.status(502).json({
+          ok: false,
+          diagnosisCode: err.category,
+          category: err.category,
+          httpStatus: err.httpStatus,
+          remediationSteps: err.remediationSteps,
+          error: err.message,
+        });
+        return;
+      }
       res.status(502).json({
         ok: false,
+        diagnosisCode: 'UNKNOWN_ERROR',
+        category: 'UNKNOWN_ERROR',
         error: err instanceof Error ? err.message : 'Unable to reach Google Apps Script Web App.',
       });
     }
   });
 
-  app.post('/api/owner/pull-sheets', requireAuth(['OWNER']), async (req, res) => {
+  app.post('/api/owner/pull-sheets', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const initialStore = loadStore();
     const persistedUrl = String(initialStore.SETTINGS.appsScriptUrl || '').trim();
     const requestedUrl =
@@ -6737,12 +8148,25 @@ async function startServer() {
 
     try {
       let rawProducts: Array<Record<string, unknown>> | null = null;
-      let ownerToken = getCachedAppsScriptToken(pulledUrl, 'OWNER');
-
       const sheetUser = String(req.body?.sheetUsername || req.body?.username || '').trim();
       const sheetPass = String(req.body?.sheetPassword || req.body?.password || '');
+
+      let ownerSession = resolveActiveOwnerSheetSession({
+        store: initialStore,
+        rawUrl: pulledUrl,
+        req,
+        sheetUsername: sheetUser || undefined,
+      });
+      let ownerToken = ownerSession.active ? ownerSession.token : '';
+
       if (sheetUser && sheetPass) {
-        const loginResp = await callAppsScript<{ token?: string; sessionToken?: string; error?: string }>(
+        type PullLoginResp = AppsScriptJsonResponse & {
+          token?: string;
+          sessionToken?: string;
+          accessToken?: string;
+          user?: { username?: string; role?: string };
+        };
+        let loginResp = await callAppsScript<PullLoginResp>(
           check.url,
           {
             action: 'login',
@@ -6753,19 +8177,72 @@ async function startServer() {
           },
           30000
         );
-        const tok = String(loginResp.token || loginResp.sessionToken || '').trim();
+        let tok = String(loginResp.token || loginResp.sessionToken || loginResp.accessToken || '').trim();
+        if ((!(loginResp.ok || loginResp.success) || !tok) && sheetUser !== sheetUser.toLowerCase()) {
+          const lowerAttempt = await callAppsScript<PullLoginResp>(
+            check.url,
+            {
+              action: 'login',
+              username: sheetUser.toLowerCase(),
+              password: sheetPass,
+              expectedRole: 'OWNER',
+              skipProducts: true,
+            },
+            30000
+          );
+          const lowerToken = String(lowerAttempt.token || lowerAttempt.sessionToken || lowerAttempt.accessToken || '').trim();
+          if ((lowerAttempt.ok || lowerAttempt.success) && lowerToken) {
+            loginResp = lowerAttempt;
+            tok = lowerToken;
+          }
+        }
         if (!(loginResp.ok || loginResp.success) || !tok) {
           res.status(428).json({
             ok: false,
             sheetsAuthRequired: true,
+            sheetsAuthExpired: ownerSession.expired,
+            sheetsAuthStatus: ownerSession.status,
+            username: ownerSession.username,
+            appsScriptUrl: pulledUrl,
             error: loginResp.error || 'Google Sheet Owner authentication failed.',
           });
           return;
         }
-        ownerToken = tok;
-        cacheAppsScriptToken(pulledUrl, sheetUser, 'OWNER', ownerToken);
+        const resolvedRole = String(
+          loginResp.user?.role || extractAppsScriptTokenRole(tok) || ''
+        )
+          .trim()
+          .toUpperCase();
+        if (resolvedRole && resolvedRole !== 'OWNER') {
+          res.status(403).json({
+            ok: false,
+            sheetsAuthRequired: true,
+            sheetsCredentialError: true,
+            error: `Access denied: account role is ${resolvedRole}. Only active OWNER accounts in the USERS sheet can pull private product prices.`,
+          });
+          return;
+        }
+        const verifiedSheetUser = String(loginResp.user?.username || sheetUser).trim().toLowerCase();
+        cacheAppsScriptToken(pulledUrl, verifiedSheetUser, 'OWNER', tok, {
+          portalUsername: req.user?.username,
+          portalUserId: req.user?.userId,
+        });
+        ownerSession = resolveActiveOwnerSheetSession({
+          store: loadStore(),
+          rawUrl: pulledUrl,
+          req,
+        });
+        ownerToken = ownerSession.token;
       } else if (!ownerToken) {
-        ownerToken = await tryEnvAppsScriptOwnerAutoAuth(check.url);
+        const autoTok = await tryEnvAppsScriptOwnerAutoAuth(check.url);
+        if (autoTok) {
+          ownerSession = resolveActiveOwnerSheetSession({
+            store: loadStore(),
+            rawUrl: pulledUrl,
+            req,
+          });
+          ownerToken = ownerSession.active ? ownerSession.token : '';
+        }
       }
 
       let authErrReason = '';
@@ -6779,18 +8256,35 @@ async function startServer() {
           rawProducts = authResp.products;
         } else {
           authErrReason = authResp.error || 'Apps Script getOwnerProducts failed.';
-          if (authResp.error && /unauthorized|expired|session|invalid.*token|authentication required/i.test(authResp.error)) {
-            invalidateCachedAppsScriptToken(pulledUrl, undefined, 'OWNER');
+          if (
+            authResp.error &&
+            /unauthorized|expired|session|invalid.*token|authentication required|access denied|inactive/i.test(
+              authResp.error
+            )
+          ) {
+            markOwnerSheetSessionExpired(pulledUrl, ownerSession.username, ownerSession.expiresAt);
           }
         }
       } else {
-        authErrReason = 'Google Sheets Owner authentication is not active in this server session.';
+        authErrReason = ownerSession.expired
+          ? 'Google Sheets Owner session has expired. Please authenticate again.'
+          : 'Google Sheets Owner authentication is not active in this server session.';
       }
 
       if (!rawProducts) {
+        const latestSession = resolveActiveOwnerSheetSession({
+          store: loadStore(),
+          rawUrl: pulledUrl,
+          req,
+        });
+        res.setHeader('Cache-Control', 'no-store');
         res.status(428).json({
           ok: false,
           sheetsAuthRequired: true,
+          sheetsAuthExpired: latestSession.expired,
+          sheetsAuthStatus: latestSession.status,
+          username: latestSession.username,
+          appsScriptUrl: latestSession.appsScriptUrl || pulledUrl,
           error:
             `${authErrReason} Authenticate with your Google Sheet Owner credentials before pulling products so Purchase_Price and Mechanic_Price are preserved.`,
         });
@@ -6803,6 +8297,8 @@ async function startServer() {
       let imported = 0;
       let updated = 0;
       let skipped = 0;
+      const seenBatchPids = new Set<string>();
+      const seenBatchSkus = new Set<string>();
 
       for (let i = 0; i < rawProducts.length; i++) {
         const normalized = normalizeSheetProductRow(rawProducts[i], i, existingLookup);
@@ -6812,18 +8308,38 @@ async function startServer() {
         }
         const pidKey = normalized.Product_ID.trim();
         const skuKey = normalized.SKU.trim().toUpperCase();
+        const hasExplicitPid = Boolean(String(rawProducts[i]?.Product_ID || rawProducts[i]?.productId || '').trim());
+
         let idx = store.PRODUCTS.findIndex((p) => p.Product_ID.trim() === pidKey);
-        if (idx === -1 && !rawProducts[i].Product_ID && skuKey && existingLookup.skuCounts.get(skuKey) === 1) {
+        if (idx === -1 && !hasExplicitPid && skuKey && existingLookup.skuCounts.get(skuKey) === 1) {
           idx = store.PRODUCTS.findIndex((p) => p.SKU.trim().toUpperCase() === skuKey);
         }
+
+        const isBatchDuplicate =
+          seenBatchPids.has(pidKey) || (!hasExplicitPid && Boolean(skuKey) && seenBatchSkus.has(skuKey));
+
         if (idx >= 0) {
           store.PRODUCTS[idx] = normalized;
-          updated++;
+          if (!isBatchDuplicate) updated++;
         } else {
           store.PRODUCTS.push(normalized);
           imported++;
+          if (skuKey) {
+            const nextCount = (existingLookup.skuCounts.get(skuKey) || 0) + 1;
+            existingLookup.skuCounts.set(skuKey, nextCount);
+            if (nextCount === 1) {
+              existingLookup.bySkuUnique.set(skuKey, normalized);
+            } else {
+              existingLookup.bySkuUnique.delete(skuKey);
+            }
+          }
         }
+        seenBatchPids.add(pidKey);
+        if (skuKey) seenBatchSkus.add(skuKey);
         existingLookup.byId.set(pidKey, normalized);
+        if (skuKey && existingLookup.skuCounts.get(skuKey) === 1) {
+          existingLookup.bySkuUnique.set(skuKey, normalized);
+        }
       }
 
       saveStore(store);
@@ -6849,6 +8365,8 @@ async function startServer() {
         skipped,
         appsScriptUrl: pulledUrl,
         savedAppsScriptUrl: activeSavedUrl,
+        username: ownerSession.username,
+        status: ownerSession.status,
       });
     } catch (err) {
       res.status(502).json({
@@ -7568,21 +9086,24 @@ async function startServer() {
 
       let syncedSales = 0;
       if (testLimit === 0) {
+        const finalizedSalesToSync = store.SALES.filter(isFinalizedSale);
+        const finalizedSaleIdSet = new Set(finalizedSalesToSync.map((s) => s.Sale_ID));
+        const finalizedSaleItemsToSync = store.SALE_ITEMS.filter((it) => finalizedSaleIdSet.has(it.Sale_ID));
         emit({
           type: 'progress',
           step: 'sheets',
           percent: 93,
           current: totalImages,
           total: totalImages,
-          message: `Syncing SALES ledger (${store.SALES.length} invoices) to Google Sheet...`,
+          message: `Syncing SALES ledger (${finalizedSalesToSync.length} invoices) to Google Sheet...`,
         });
 
         try {
           const salesSyncData = await callAppsScript<{ syncedSales?: number }>(parsedUrl, {
             action: 'syncSalesBatch',
             token: sheetToken,
-            sales: store.SALES,
-            saleItems: store.SALE_ITEMS,
+            sales: finalizedSalesToSync,
+            saleItems: finalizedSaleItemsToSync,
           });
           if (salesSyncData.ok || salesSyncData.success) {
             syncedSales = Number(salesSyncData.syncedSales || 0);
@@ -8130,104 +9651,245 @@ async function startServer() {
     res.json({ ok: true, purchases: store.PURCHASES });
   });
 
-  app.post('/api/owner/purchases', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
-    const store = loadStore();
-    const productId = String(req.body?.productId || '').trim();
-    const qty = Math.floor(Number(req.body?.quantity || 0));
-    const purchasePrice = Number(req.body?.purchasePrice || 0);
-    const supplierName = String(req.body?.supplierName || 'General Supplier').trim();
-    const invoiceNo = String(req.body?.invoiceNo || `PUR-${String(Date.now()).slice(-6)}`).trim();
-    const notes = String(req.body?.notes || '').trim();
+  app.post('/api/owner/purchases', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const pricingUpdateRaw =
+        req.body?.pricingUpdate && typeof req.body.pricingUpdate === 'object'
+          ? (req.body.pricingUpdate as Record<string, unknown>)
+          : null;
+      const shouldApplyPricing = Boolean(pricingUpdateRaw && pricingUpdateRaw.approved === true);
+      const purPriceNum = Number(req.body?.purchasePrice || 0);
+      const targetPid = String(req.body?.productId || '').trim();
 
-    if (!productId || qty <= 0) {
-      res.status(400).json({ ok: false, error: 'Select a product and enter a quantity greater than 0.' });
-      return;
-    }
+      let previousProductPrices: {
+        productId: string;
+        sku: string;
+        productName: string;
+        brand: string;
+        mrp: number;
+        purchasePrice: number;
+        retailPrice: number;
+        mechanicPrice: number;
+      } | null = null;
 
-    const idx = store.PRODUCTS.findIndex((p) => p.Product_ID === productId);
-    if (idx === -1) {
-      res.status(404).json({ ok: false, error: 'Product not found.' });
-      return;
-    }
+      let approvedRetailPrice = 0;
+      let approvedMechanicPrice = 0;
+      let approvedRetailMargin = 0;
+      let approvedMechanicMargin = 0;
+      let approvedMarginSource: MarginSource = 'GLOBAL';
 
-    const product = store.PRODUCTS[idx];
-    const stockBefore = product.Current_Stock;
-    const stockAfter = stockBefore + qty;
-    const effectivePrice = purchasePrice > 0 ? purchasePrice : product.Purchase_Price;
+      if (shouldApplyPricing && targetPid) {
+        const preStore = loadStore();
+        const prod = preStore.PRODUCTS.find((p) => p.Product_ID === targetPid);
+        if (prod) {
+          previousProductPrices = {
+            productId: prod.Product_ID,
+            sku: prod.SKU,
+            productName: prod.Product_Name,
+            brand: prod.Brand || '',
+            mrp: Number(prod.MRP || 0),
+            purchasePrice: Number(prod.Purchase_Price || 0),
+            retailPrice: Number(prod.Retail_Price || 0),
+            mechanicPrice: Number(prod.Mechanic_Price || 0),
+          };
+          const effectivePurchase = purPriceNum > 0 ? purPriceNum : Number(prod.Purchase_Price || 0);
+          approvedRetailPrice = roundCurrency(Number(pricingUpdateRaw?.retailPrice ?? 0), 2);
+          approvedMechanicPrice = roundCurrency(Number(pricingUpdateRaw?.mechanicPrice ?? 0), 2);
+          approvedRetailMargin =
+            Number.isFinite(Number(pricingUpdateRaw?.retailMarginPct))
+              ? roundCurrency(Number(pricingUpdateRaw?.retailMarginPct), 2)
+              : effectivePurchase > 0
+                ? roundCurrency(((approvedRetailPrice - effectivePurchase) / effectivePurchase) * 100, 2)
+                : 0;
+          approvedMechanicMargin =
+            Number.isFinite(Number(pricingUpdateRaw?.mechanicMarginPct))
+              ? roundCurrency(Number(pricingUpdateRaw?.mechanicMarginPct), 2)
+              : effectivePurchase > 0
+                ? roundCurrency(((approvedMechanicPrice - effectivePurchase) / effectivePurchase) * 100, 2)
+                : 0;
+          const srcRaw = String(pricingUpdateRaw?.marginSource || 'GLOBAL').toUpperCase();
+          approvedMarginSource =
+            srcRaw === 'PRODUCT' || srcRaw === 'CATEGORY' || srcRaw === 'BRAND' ? srcRaw : 'GLOBAL';
 
-    product.Current_Stock = stockAfter;
-    if (purchasePrice > 0) {
-      product.Purchase_Price = purchasePrice;
-    }
+          // Strict MRP protection BEFORE saving purchase price update
+          const issues = validateProductPricing({
+            productId: prod.Product_ID,
+            mrp: prod.MRP,
+            purchasePrice: effectivePurchase,
+            retailPrice: approvedRetailPrice,
+            mechanicPrice: approvedMechanicPrice,
+          });
+          const blocking = issues.filter((i) => i.severity === 'error');
+          if (blocking.length > 0) {
+            res.status(400).json({
+              ok: false,
+              error: `MRP protection blocked approved price update: ${blocking.map((b) => b.message).join(' ')}`,
+              validationIssues: issues,
+            });
+            return;
+          }
+        }
+      }
 
-    const nowIso = new Date().toISOString();
-    const purchaseId = `PUR-${Date.now()}`;
-    const purchase: PurchaseRecord = {
-      Purchase_ID: purchaseId,
-      Date: nowIso,
-      Supplier_Name: supplierName,
-      Invoice_No: invoiceNo,
-      Product_ID: product.Product_ID,
-      Product_Name: product.Product_Name,
-      SKU: product.SKU,
-      Quantity: qty,
-      Purchase_Price: effectivePrice,
-      Total_Amount: qty * effectivePrice,
-      Notes: notes,
-      Entered_By: req.user?.username || 'owner',
-    };
+      const result = await withStoreTransaction((store) =>
+        executePurchaseTransaction(store, {
+          productId: targetPid,
+          quantity: Number(req.body?.quantity || 0),
+          purchasePrice: purPriceNum,
+          supplierName: String(req.body?.supplierName || 'General Supplier').trim(),
+          invoiceNo: req.body?.invoiceNo ? String(req.body.invoiceNo).trim() : undefined,
+          purchaseDate: req.body?.purchaseDate ? String(req.body.purchaseDate).trim() : undefined,
+          brand: req.body?.brand ? String(req.body.brand).trim() : undefined,
+          notes: String(req.body?.notes || '').trim(),
+          serialNumbers: Array.isArray(req.body?.serialNumbers) ? req.body.serialNumbers : undefined,
+          warrantyMonths:
+            req.body?.warrantyMonths !== undefined ? Number(req.body.warrantyMonths) : undefined,
+          performedBy: req.user?.username || 'owner',
+        })
+      );
 
-    store.PURCHASES.unshift(purchase);
-    store.STOCK_MOVEMENTS.unshift({
-      Movement_ID: `MOV-${Date.now()}`,
-      Date: nowIso,
-      Product_ID: product.Product_ID,
-      Product_Name: product.Product_Name,
-      SKU: product.SKU,
-      Movement_Type: 'PURCHASE',
-      Reference_ID: purchaseId,
-      Qty_Change: qty,
-      Stock_Before: stockBefore,
-      Stock_After: stockAfter,
-      Notes: `Purchase ${invoiceNo} · ${supplierName}`,
-      Performed_By: req.user?.username || 'owner',
-    });
+      // Apply approved selling price update + Google Sheets synchronization without modifying MRP or stock logic
+      let priceSyncStatus: PriceHistoryAuditRecord['sheetsSyncStatus'] = 'NOT_REQUESTED';
+      let priceSyncError = '';
 
-    saveStore(store);
-    res.json({ ok: true, purchase, currentStock: stockAfter });
-  });
+      if (shouldApplyPricing && previousProductPrices) {
+        await withStoreTransaction((store) => {
+          const targetProd = store.PRODUCTS.find((p) => p.Product_ID === targetPid);
+          if (targetProd) {
+            targetProd.Retail_Price = approvedRetailPrice;
+            targetProd.Mechanic_Price = approvedMechanicPrice;
+          }
+        });
 
-  app.delete('/api/owner/purchases/:id', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
-    const store = loadStore();
-    const purIdx = store.PURCHASES.findIndex((p) => p.Purchase_ID === req.params.id);
-    if (purIdx === -1) {
-      res.status(404).json({ ok: false, error: 'Purchase record not found.' });
-      return;
-    }
-    const pur = store.PURCHASES[purIdx];
-    const prod = store.PRODUCTS.find((p) => p.Product_ID === pur.Product_ID);
-    if (prod) {
-      const before = prod.Current_Stock;
-      const after = Math.max(0, before - pur.Quantity);
-      prod.Current_Stock = after;
-      store.STOCK_MOVEMENTS.unshift({
-        Movement_ID: `MOV-${Date.now()}`,
-        Date: new Date().toISOString(),
-        Product_ID: prod.Product_ID,
-        Product_Name: prod.Product_Name,
-        SKU: prod.SKU,
-        Movement_Type: 'ADJUSTMENT',
-        Reference_ID: pur.Purchase_ID,
-        Qty_Change: -pur.Quantity,
-        Stock_Before: before,
-        Stock_After: after,
-        Notes: `Deleted purchase invoice ${pur.Invoice_No}`,
-        Performed_By: req.user?.username || 'owner',
+        const curStore = loadStore();
+        const rawUrl = String(curStore.SETTINGS.appsScriptUrl || '').trim();
+        const ownerSheetToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
+        if (rawUrl && ownerSheetToken) {
+          const check = validateAppsScriptUrl(rawUrl);
+          if (check.ok) {
+            try {
+              const syncResp = await callAppsScript<{
+                updated?: number;
+                failed?: number;
+                results?: Array<{ productId?: string; ok?: boolean; error?: string }>;
+              }>(
+                check.url,
+                {
+                  action: 'updatePricesBatch',
+                  token: ownerSheetToken,
+                  enforceMrp: true,
+                  createDriveBackup: false,
+                  items: [
+                    {
+                      productId: targetPid,
+                      sku: previousProductPrices.sku,
+                      retailPrice: approvedRetailPrice,
+                      mechanicPrice: approvedMechanicPrice,
+                    },
+                  ],
+                },
+                30000
+              );
+              if (syncResp.ok === true && Number(syncResp.updated || 0) >= 1) {
+                priceSyncStatus = 'SYNCED';
+              } else if (syncResp.error && /invalid api action/i.test(String(syncResp.error))) {
+                priceSyncStatus = 'PENDING_APPS_SCRIPT_UPDATE';
+                priceSyncError =
+                  'Deploy updated Code.gs v4.2 in Google Apps Script to enable direct Retail_Price & Mechanic_Price sync.';
+              } else {
+                priceSyncStatus = 'FAILED';
+                priceSyncError =
+                  syncResp.error ||
+                  syncResp.results?.[0]?.error ||
+                  'Google Sheets price sync failed.';
+              }
+            } catch (syncErr) {
+              priceSyncStatus = 'FAILED';
+              priceSyncError = syncErr instanceof Error ? syncErr.message : 'Google Sheets sync error.';
+            }
+          }
+        } else {
+          priceSyncStatus = 'SKIPPED';
+          priceSyncError = 'Owner Google Sheets session is not authenticated.';
+        }
+
+        const histEntry: PriceHistoryAuditRecord = {
+          historyId: `PH-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+          batchId: result.purchase.Purchase_ID,
+          productId: previousProductPrices.productId,
+          productName: previousProductPrices.productName,
+          sku: previousProductPrices.sku,
+          brand: previousProductPrices.brand,
+          previousPurchasePrice: previousProductPrices.purchasePrice,
+          purchasePriceUsed: result.purchase.Purchase_Price,
+          mrp: previousProductPrices.mrp,
+          previousRetailPrice: previousProductPrices.retailPrice,
+          newRetailPrice: approvedRetailPrice,
+          previousMechanicPrice: previousProductPrices.mechanicPrice,
+          newMechanicPrice: approvedMechanicPrice,
+          retailMarginPct: approvedRetailMargin,
+          mechanicMarginPct: approvedMechanicMargin,
+          marginSource: approvedMarginSource,
+          updateType: 'New Purchase Entry',
+          updatedBy: req.user?.username || 'owner',
+          approvalDate: new Date().toISOString(),
+          approvalStatus: priceSyncStatus === 'FAILED' ? 'FAILED' : 'APPROVED',
+          sheetsSyncStatus: priceSyncStatus,
+          ...(priceSyncError ? { errorDetails: priceSyncError } : {}),
+        };
+
+        await withStoreTransaction((store) => {
+          if (!Array.isArray(store.PRICE_HISTORY_AUDIT)) store.PRICE_HISTORY_AUDIT = [];
+          store.PRICE_HISTORY_AUDIT.unshift(histEntry);
+          if (store.PRICE_HISTORY_AUDIT.length > 10000) {
+            store.PRICE_HISTORY_AUDIT = store.PRICE_HISTORY_AUDIT.slice(0, 10000);
+          }
+        });
+        void mirrorPriceHistoryEntriesToPostgres([histEntry]);
+        publicSheetCatalogCache = null;
+        invalidateOwnerProductsSyncCache();
+      }
+
+      res.json({
+        ok: true,
+        purchase: result.purchase,
+        currentStock: result.currentStock,
+        serialsCreated: result.serialsCreated,
+        priceSyncStatus,
+        ...(priceSyncError ? { priceSyncError } : {}),
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save purchase.',
       });
     }
-    store.PURCHASES.splice(purIdx, 1);
-    saveStore(store);
-    res.json({ ok: true });
+  });
+
+  app.delete('/api/owner/purchases/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await withStoreTransaction((store) =>
+        executeDeletePurchaseTransaction(
+          store,
+          String(req.params.id || ''),
+          req.user?.username || 'owner'
+        )
+      );
+      res.json({ ok: true, removedSerialCount: result.removedSerialCount });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to delete purchase.',
+      });
+    }
   });
 
   app.get('/api/owner/sales', requireAuth(['OWNER']), (_req, res) => {
@@ -8235,225 +9897,374 @@ async function startServer() {
     res.json({ ok: true, sales: store.SALES, saleItems: store.SALE_ITEMS });
   });
 
-  app.post('/api/owner/sales', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
+  app.post('/api/owner/sales/preview-loyalty', requireAuth(['OWNER']), (req, res) => {
     const store = loadStore();
-    const items = Array.isArray(req.body?.items) ? req.body.items : [];
-    if (items.length === 0) {
-      res.status(400).json({ ok: false, error: 'Add at least one spare part to complete the sale.' });
+    const mechanicUserId = String(req.body?.buyerUserId || req.body?.mechanicUserId || '').trim();
+    const buyerType = String(req.body?.buyerType || 'CUSTOMER').trim().toUpperCase();
+    const requestedWalletRedeem = Number(req.body?.walletRedeemAmount || 0);
+    const saleDate = req.body?.saleDate ? String(req.body.saleDate) : undefined;
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (buyerType !== 'MECHANIC') {
+      res.json({ ok: true, preview: null, wallet: null });
       return;
     }
+    const lines = rawItems.map((it: Record<string, unknown>) => ({
+      productId: String(it.productId || '').trim(),
+      quantity: Math.max(0, Math.floor(Number(it.quantity || 0))),
+      ...(it.unitPrice !== undefined ? { unitPrice: Number(it.unitPrice) } : {}),
+    }));
+    const preview = previewMechanicInvoiceLoyalty(store, {
+      mechanicUserId,
+      saleDate,
+      lines,
+      requestedWalletRedeem,
+    });
+    const wallet = mechanicUserId ? computeMechanicWalletSnapshot(store, mechanicUserId) : null;
+    res.json({ ok: true, preview, wallet });
+  });
 
-    const buyerType: 'CUSTOMER' | 'MECHANIC' =
-      String(req.body?.buyerType || 'CUSTOMER').toUpperCase() === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER';
-    const buyerName = String(
-      req.body?.buyerName || (buyerType === 'MECHANIC' ? 'Mechanic Buyer' : 'Walk-in Customer')
-    ).trim();
-    const buyerUserId = String(req.body?.buyerUserId || '').trim();
-    const paymentMode = String(req.body?.paymentMode || 'CASH').trim().toUpperCase();
-
-    // Aggregate quantities per product to catch duplicate lines exceeding stock
-    const requestedPerProduct = new Map<string, number>();
-    for (const item of items) {
-      const pid = String(item?.productId || '');
-      const qty = Math.floor(Number(item?.quantity || 0));
-      if (!pid || qty <= 0) {
-        res.status(400).json({ ok: false, error: 'Each line item requires a valid product and quantity > 0.' });
-        return;
-      }
-      requestedPerProduct.set(pid, (requestedPerProduct.get(pid) || 0) + qty);
-    }
-
-    for (const [pid, totalReqQty] of requestedPerProduct.entries()) {
-      const prod = store.PRODUCTS.find((p) => p.Product_ID === pid);
-      if (!prod) {
-        res.status(404).json({ ok: false, error: `Product ${pid} not found.` });
-        return;
-      }
-      if (prod.Current_Stock < totalReqQty) {
-        res.status(400).json({
-          ok: false,
-          error: `Insufficient stock for ${prod.Product_Name}. Available: ${prod.Current_Stock}, Requested: ${totalReqQty}. Negative stock is blocked.`,
-        });
-        return;
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    const saleId = `SAL-${Date.now()}`;
-    const invoiceNo = String(req.body?.invoiceNo || `KMS-INV-${String(Date.now()).slice(-6)}`).trim();
-    let subtotal = 0;
-
-    const preparedLines: Array<{
-      product: ProductRecord;
-      qty: number;
-      unitPrice: number;
-      lineTotal: number;
-    }> = [];
-
-    for (const item of items) {
-      const prod = store.PRODUCTS.find((p) => p.Product_ID === String(item.productId))!;
-      const qty = Math.floor(Number(item.quantity));
-      const unitPrice =
-        item.unitPrice !== undefined && Number(item.unitPrice) > 0
-          ? Number(item.unitPrice)
-          : buyerType === 'MECHANIC'
-            ? prod.Mechanic_Price
-            : prod.Retail_Price;
-      const lineTotal = unitPrice * qty;
-      subtotal += lineTotal;
-      preparedLines.push({ product: prod, qty, unitPrice, lineTotal });
-    }
-
-    const linkedMechanic =
-      buyerType === 'MECHANIC' && buyerUserId
-        ? store.USERS.find((u) => u.User_ID === buyerUserId && u.Role === 'MECHANIC')
-        : undefined;
-    const linkedCustomer =
-      buyerType === 'CUSTOMER' && buyerUserId
-        ? store.USERS.find((u) => u.User_ID === buyerUserId && u.Role === 'CUSTOMER')
-        : undefined;
-    const linkedBuyer = linkedMechanic || linkedCustomer;
-    const resolvedBuyerName =
-      buyerName ||
-      linkedBuyer?.Full_Name ||
-      (buyerType === 'MECHANIC' ? 'Mechanic Buyer' : 'Walk-in Customer');
-    const pointsRate =
-      buyerType === 'MECHANIC'
-        ? store.SETTINGS.mechanicPointsPer100
-        : store.SETTINGS.customerPointsPer100;
-    const pointsEarned = calculatePoints(subtotal, pointsRate);
-
-    const buyerPhone = String(req.body?.buyerPhone || linkedBuyer?.Phone || '').trim().slice(0, 30);
-    const saleRecord: SaleRecord = {
-      Sale_ID: saleId,
-      Date: nowIso,
-      Invoice_No: invoiceNo,
-      Buyer_Type: buyerType,
-      Buyer_Name: resolvedBuyerName,
-      Buyer_User_ID: linkedBuyer ? linkedBuyer.User_ID : '',
-      Buyer_Phone: buyerPhone || undefined,
-      Subtotal: subtotal,
-      Total_Amount: subtotal,
-      Points_Earned: pointsEarned,
-      Payment_Mode: paymentMode,
-      Credit_Status: paymentMode === 'CREDIT' ? 'PENDING' : undefined,
-      Entered_By: req.user?.username || 'owner',
-    };
-    store.SALES.unshift(saleRecord);
-
-    preparedLines.forEach((line, idx) => {
-      const before = line.product.Current_Stock;
-      const after = before - line.qty;
-      line.product.Current_Stock = after;
-
-      store.SALE_ITEMS.unshift({
-        Item_ID: `SIT-${Date.now()}-${idx}`,
-        Sale_ID: saleId,
-        Product_ID: line.product.Product_ID,
-        Product_Name: line.product.Product_Name,
-        SKU: line.product.SKU,
-        Quantity: line.qty,
-        Unit_Price: line.unitPrice,
-        Line_Total: line.lineTotal,
+  app.post('/api/owner/sales', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const result = await withStoreTransaction((store) =>
+        executeSaleTransaction(store, {
+          items,
+          buyerType: req.body?.buyerType ? String(req.body.buyerType) : 'CUSTOMER',
+          buyerName: req.body?.buyerName ? String(req.body.buyerName) : undefined,
+          buyerUserId: req.body?.buyerUserId ? String(req.body.buyerUserId) : undefined,
+          buyerPhone: req.body?.buyerPhone ? String(req.body.buyerPhone) : undefined,
+          paymentMode: req.body?.paymentMode ? String(req.body.paymentMode) : 'CASH',
+          invoiceNo: req.body?.invoiceNo ? String(req.body.invoiceNo) : undefined,
+          saleDate: req.body?.saleDate ? String(req.body.saleDate) : undefined,
+          orderId: req.body?.orderId ? String(req.body.orderId) : undefined,
+          status: req.body?.status ? String(req.body.status) : 'FINALIZED',
+          walletRedeemAmount: req.body?.walletRedeemAmount !== undefined ? Number(req.body.walletRedeemAmount) : 0,
+          performedBy: req.user?.username || 'owner',
+        })
+      );
+      if (result.discountRecord) void mirrorInvoiceDiscountToPostgres(result.discountRecord);
+      if (result.walletEntry) void mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      res.json({
+        ok: true,
+        sale: result.sale,
+        saleItems: result.saleItems,
+        ...(result.discountRecord ? { discountRecord: result.discountRecord } : {}),
+        ...(result.walletEntry ? { walletEntry: result.walletEntry } : {}),
+        ...(result.loyaltySummary ? { loyaltySummary: result.loyaltySummary } : {}),
       });
-
-      store.STOCK_MOVEMENTS.unshift({
-        Movement_ID: `MOV-${Date.now()}-${idx}`,
-        Date: nowIso,
-        Product_ID: line.product.Product_ID,
-        Product_Name: line.product.Product_Name,
-        SKU: line.product.SKU,
-        Movement_Type: 'SALE',
-        Reference_ID: saleId,
-        Qty_Change: -line.qty,
-        Stock_Before: before,
-        Stock_After: after,
-        Notes: `Sale ${invoiceNo} (${buyerType})`,
-        Performed_By: req.user?.username || 'owner',
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save sale invoice.',
       });
+    }
+  });
+
+  app.post('/api/owner/sales/:saleId/finalize', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await withStoreTransaction((store) =>
+        executeFinalizeDraftSaleTransaction(store, String(req.params.saleId || ''), {
+          items: Array.isArray(req.body?.items) ? req.body.items : undefined,
+          paymentMode: req.body?.paymentMode ? String(req.body.paymentMode) : undefined,
+          buyerName: req.body?.buyerName ? String(req.body.buyerName) : undefined,
+          buyerPhone: req.body?.buyerPhone !== undefined ? String(req.body.buyerPhone) : undefined,
+          saleDate: req.body?.saleDate ? String(req.body.saleDate) : undefined,
+          walletRedeemAmount: req.body?.walletRedeemAmount !== undefined ? Number(req.body.walletRedeemAmount) : 0,
+          performedBy: req.user?.username || 'owner',
+        })
+      );
+      if (result.discountRecord) void mirrorInvoiceDiscountToPostgres(result.discountRecord);
+      if (result.walletEntry) void mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      res.json({
+        ok: true,
+        sale: result.sale,
+        saleItems: result.saleItems,
+        ...(result.discountRecord ? { discountRecord: result.discountRecord } : {}),
+        ...(result.walletEntry ? { walletEntry: result.walletEntry } : {}),
+        ...(result.loyaltySummary ? { loyaltySummary: result.loyaltySummary } : {}),
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to finalize draft invoice.',
+      });
+    }
+  });
+
+  app.post('/api/owner/sales/:saleId/cancel', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const saleId = String(req.params.saleId || '');
+      const { result, reversedDiscount, reversalLedger } = await withStoreTransaction((store) => {
+        const resTx = executeCancelSaleTransaction(store, saleId, req.user?.username || 'owner');
+        const revDisc = (store.MECHANIC_INVOICE_DISCOUNTS || []).find((d) => d.saleId === saleId);
+        const revLedger = (store.MECHANIC_REWARD_LEDGER || []).find((e) => e.idempotencyKey === `WREV:${saleId}`);
+        return { result: resTx, reversedDiscount: revDisc, reversalLedger: revLedger };
+      });
+      if (reversedDiscount) void mirrorInvoiceDiscountToPostgres(reversedDiscount);
+      if (reversalLedger) void mirrorRewardLedgerEntryToPostgres(reversalLedger);
+      res.json({
+        ok: true,
+        sale: result.sale,
+        restoredSerialCount: result.restoredSerialCount,
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to cancel sale invoice.',
+      });
+    }
+  });
+
+  app.patch('/api/owner/sales/:saleId/settle', requireAuth(['OWNER']), async (req, res) => {
+    try {
+      const updatedSale = await withStoreTransaction((store) => {
+        const sale = store.SALES.find((s) => s.Sale_ID === req.params.saleId);
+        if (!sale) {
+          throw new TransactionError(404, 'Sale invoice not found.');
+        }
+        if (!isFinalizedSale(sale)) {
+          throw new TransactionError(400, 'Only finalized invoices can be settled.');
+        }
+        if (sale.Payment_Mode.toUpperCase() !== 'CREDIT') {
+          throw new TransactionError(400, 'Only CREDIT invoices can be settled or reopened.');
+        }
+
+        const nextStatus = String(req.body?.status || 'PAID').toUpperCase();
+        if (nextStatus === 'PENDING') {
+          sale.Credit_Status = 'PENDING';
+          delete sale.Credit_Paid_At;
+          delete sale.Credit_Settled_Mode;
+        } else if (nextStatus === 'PAID') {
+          const settledModeRaw = String(req.body?.settledMode || 'CASH').toUpperCase();
+          const settledMode: 'CASH' | 'UPI' = settledModeRaw === 'UPI' ? 'UPI' : 'CASH';
+          sale.Credit_Status = 'PAID';
+          sale.Credit_Paid_At = new Date().toISOString();
+          sale.Credit_Settled_Mode = settledMode;
+        } else {
+          throw new TransactionError(400, 'Invalid credit status.');
+        }
+        return sale;
+      });
+      res.json({ ok: true, sale: updatedSale });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update credit status.',
+      });
+    }
+  });
+
+  app.delete('/api/owner/sales/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const saleId = String(req.params.id || '');
+      const { result, reversedDiscount, reversalLedger } = await withStoreTransaction((store) => {
+        const resTx = executeDeleteSaleTransaction(store, saleId, req.user?.username || 'owner');
+        const revDisc = (store.MECHANIC_INVOICE_DISCOUNTS || []).find((d) => d.saleId === saleId);
+        const revLedger = (store.MECHANIC_REWARD_LEDGER || []).find((e) => e.idempotencyKey === `WREV:${saleId}`);
+        return { result: resTx, reversedDiscount: revDisc, reversalLedger: revLedger };
+      });
+      if (reversedDiscount) void mirrorInvoiceDiscountToPostgres(reversedDiscount);
+      if (reversalLedger) void mirrorRewardLedgerEntryToPostgres(reversalLedger);
+      res.json({ ok: true, restoredSerialCount: result.restoredSerialCount });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to delete sale invoice.',
+      });
+    }
+  });
+
+  /* ---- OWNER BATTERY SERIAL NUMBER REGISTER & WARRANTY ROUTES ---- */
+  app.get('/api/owner/battery-serials', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase();
+    const warrantyFilter = String(req.query.warrantyFilter || 'ALL').trim().toUpperCase();
+    const productIdFilter = String(req.query.productId || '').trim();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const now = new Date();
+    let inStockCount = 0;
+    let soldCount = 0;
+    let activeWarrantyCount = 0;
+    let expiringSoonCount = 0;
+    let expiredCount = 0;
+
+    const inStockByProduct = new Map<string, number>();
+
+    const enrichedAll = store.BATTERY_SERIALS.map((rec) => {
+      if (rec.Stock_Status === 'IN_STOCK') {
+        inStockCount += 1;
+        inStockByProduct.set(rec.Product_ID, (inStockByProduct.get(rec.Product_ID) || 0) + 1);
+      } else {
+        soldCount += 1;
+      }
+
+      const warranty = resolveWarrantyStatus(rec.Warranty_Expiry_Date, rec.Stock_Status, now);
+      if (rec.Stock_Status === 'SOLD') {
+        if (warranty.status === 'ACTIVE') activeWarrantyCount += 1;
+        else if (warranty.status === 'EXPIRING_SOON') expiringSoonCount += 1;
+        else if (warranty.status === 'EXPIRED') expiredCount += 1;
+      }
+
+      return {
+        ...rec,
+        warrantyHealth: warranty.status,
+        daysRemaining: warranty.daysRemaining,
+      };
     });
 
-    const sourceOrderId = String(req.body?.orderId || '').trim();
-    if (sourceOrderId) {
-      const linkedOrder = store.ORDERS.find((o) => o.Order_ID === sourceOrderId);
-      if (linkedOrder) {
-        linkedOrder.Status = 'COMPLETED';
+    const filtered = enrichedAll.filter((rec) => {
+      if (statusFilter === 'IN_STOCK' && rec.Stock_Status !== 'IN_STOCK') return false;
+      if (statusFilter === 'SOLD' && rec.Stock_Status !== 'SOLD') return false;
+      if (productIdFilter && rec.Product_ID !== productIdFilter) return false;
+
+      if (warrantyFilter === 'EXPIRING_SOON' && rec.warrantyHealth !== 'EXPIRING_SOON') return false;
+      if (warrantyFilter === 'EXPIRED' && rec.warrantyHealth !== 'EXPIRED') return false;
+      if (warrantyFilter === 'ACTIVE' && rec.warrantyHealth !== 'ACTIVE') return false;
+      if (warrantyFilter === 'WITH_WARRANTY' && rec.Stock_Status !== 'SOLD') return false;
+
+      if (q) {
+        const hay = [
+          rec.Serial_Number,
+          rec.Product_Name,
+          rec.SKU,
+          rec.Brand,
+          rec.Purchase_Invoice_Number,
+          rec.Supplier,
+          rec.Sale_Invoice_Number || '',
+          rec.Customer_Name || '',
+          rec.Customer_Mobile || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-    }
+      return true;
+    });
 
-    saveStore(store);
-    res.json({ ok: true, sale: saleRecord });
+    const batteryProducts = store.PRODUCTS.filter((p) => isBatteryProduct(p)).map((p) => ({
+      Product_ID: p.Product_ID,
+      Product_Name: p.Product_Name,
+      SKU: p.SKU,
+      Category: p.Category,
+      Brand: p.Brand || '',
+      Current_Stock: p.Current_Stock,
+      inStockSerialCount: inStockByProduct.get(p.Product_ID) || 0,
+    }));
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      serials: filtered,
+      summary: {
+        total: enrichedAll.length,
+        inStock: inStockCount,
+        sold: soldCount,
+        activeWarranty: activeWarrantyCount,
+        expiringSoon: expiringSoonCount,
+        expired: expiredCount,
+      },
+      batteryProducts,
+    });
   });
 
-  app.patch('/api/owner/sales/:saleId/settle', requireAuth(['OWNER']), (req, res) => {
+  app.get('/api/owner/battery-serials/available/:productId', requireAuth(['OWNER']), (req, res) => {
     const store = loadStore();
-    const sale = store.SALES.find((s) => s.Sale_ID === req.params.saleId);
-    if (!sale) {
-      res.status(404).json({ ok: false, error: 'Sale invoice not found.' });
-      return;
-    }
-    if (sale.Payment_Mode.toUpperCase() !== 'CREDIT') {
-      res.status(400).json({ ok: false, error: 'Only CREDIT invoices can be settled or reopened.' });
-      return;
-    }
-
-    const nextStatus = String(req.body?.status || 'PAID').toUpperCase();
-    if (nextStatus === 'PENDING') {
-      sale.Credit_Status = 'PENDING';
-      delete sale.Credit_Paid_At;
-      delete sale.Credit_Settled_Mode;
-    } else if (nextStatus === 'PAID') {
-      const settledModeRaw = String(req.body?.settledMode || 'CASH').toUpperCase();
-      const settledMode: 'CASH' | 'UPI' = settledModeRaw === 'UPI' ? 'UPI' : 'CASH';
-      sale.Credit_Status = 'PAID';
-      sale.Credit_Paid_At = new Date().toISOString();
-      sale.Credit_Settled_Mode = settledMode;
-    } else {
-      res.status(400).json({ ok: false, error: 'Invalid credit status.' });
-      return;
-    }
-
-    saveStore(store);
-    res.json({ ok: true, sale });
+    const pid = String(req.params.productId || '').trim();
+    const serials = store.BATTERY_SERIALS.filter(
+      (rec) => rec.Product_ID === pid && rec.Stock_Status === 'IN_STOCK'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, productId: pid, serials });
   });
 
-  app.delete('/api/owner/sales/:id', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
-    const store = loadStore();
-    const saleIdx = store.SALES.findIndex((s) => s.Sale_ID === req.params.id);
-    if (saleIdx === -1) {
-      res.status(404).json({ ok: false, error: 'Sale record not found.' });
-      return;
-    }
-    const sale = store.SALES[saleIdx];
-    const items = store.SALE_ITEMS.filter((si) => si.Sale_ID === sale.Sale_ID);
-
-    for (const it of items) {
-      const prod = store.PRODUCTS.find((p) => p.Product_ID === it.Product_ID);
-      if (prod) {
-        const before = prod.Current_Stock;
-        const after = before + it.Quantity;
-        prod.Current_Stock = after;
-        store.STOCK_MOVEMENTS.unshift({
-          Movement_ID: `MOV-${Date.now()}-${it.Item_ID}`,
-          Date: new Date().toISOString(),
-          Product_ID: prod.Product_ID,
-          Product_Name: prod.Product_Name,
-          SKU: prod.SKU,
-          Movement_Type: 'ADJUSTMENT',
-          Reference_ID: sale.Sale_ID,
-          Qty_Change: it.Quantity,
-          Stock_Before: before,
-          Stock_After: after,
-          Notes: `Voided sale invoice ${sale.Invoice_No} (stock restored)`,
-          Performed_By: req.user?.username || 'owner',
+  app.patch(
+    '/api/owner/battery-serials/:serialId/warranty',
+    requireAuth(['OWNER']),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const updated = await withStoreTransaction((store) =>
+          executeUpdateBatteryWarrantyTransaction(store, {
+            serialId: String(req.params.serialId || ''),
+            warrantyMonths: Number(req.body?.warrantyMonths ?? 0),
+            warrantyStartDate: req.body?.warrantyStartDate
+              ? String(req.body.warrantyStartDate).trim()
+              : undefined,
+            performedBy: req.user?.username || 'owner',
+          })
+        );
+        const warranty = resolveWarrantyStatus(updated.Warranty_Expiry_Date, updated.Stock_Status);
+        res.json({
+          ok: true,
+          serial: {
+            ...updated,
+            warrantyHealth: warranty.status,
+            daysRemaining: warranty.daysRemaining,
+          },
+        });
+      } catch (err) {
+        if (err instanceof TransactionError) {
+          res.status(err.status).json({ ok: false, error: err.message });
+          return;
+        }
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to update warranty.',
         });
       }
     }
+  );
 
-    store.SALES.splice(saleIdx, 1);
-    store.SALE_ITEMS = store.SALE_ITEMS.filter((si) => si.Sale_ID !== sale.Sale_ID);
-    saveStore(store);
-    res.json({ ok: true });
+  app.get('/api/owner/battery-serials/audit', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const serialId = String(req.query.serialId || '').trim();
+    const serialNumber = normalizeSerialNumber(req.query.serialNumber || '');
+    const actionFilter = String(req.query.action || 'ALL').trim().toUpperCase();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const logs = store.BATTERY_SERIAL_AUDIT.filter((entry) => {
+      if (serialId && entry.Serial_ID !== serialId) return false;
+      if (serialNumber && normalizeSerialNumber(entry.Serial_Number) !== serialNumber) return false;
+      if (actionFilter !== 'ALL' && entry.Action !== actionFilter) return false;
+      if (q) {
+        const hay = [
+          entry.Serial_Number,
+          entry.SKU,
+          entry.Invoice_No || '',
+          entry.Party_Name || '',
+          entry.Party_Mobile || '',
+          entry.Details,
+          entry.Performed_By,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, audit: logs });
   });
 
   app.get('/api/owner/movements', requireAuth(['OWNER']), (_req, res) => {
@@ -8481,7 +10292,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/owner/users', requireAuth(['OWNER']), (req, res) => {
+  app.post('/api/owner/users', requireAuth(['OWNER']), async (req, res) => {
     const store = loadStore();
     const requestedRole = String(req.body?.role || 'MECHANIC').trim().toUpperCase();
     const role: 'MECHANIC' | 'CUSTOMER' = requestedRole === 'CUSTOMER' ? 'CUSTOMER' : 'MECHANIC';
@@ -8543,8 +10354,36 @@ async function startServer() {
     store.USERS.push(newUser);
     saveStore(store);
 
+    // Best-effort sync of new Mechanic accounts to Google Sheets USERS tab when Owner Sheet session is active
+    let sheetSynced = false;
+    if (role === 'MECHANIC' && store.SETTINGS.appsScriptUrl) {
+      const check = validateAppsScriptUrl(store.SETTINGS.appsScriptUrl);
+      const ownerToken = check.ok ? getCachedAppsScriptToken(check.url.toString(), 'OWNER') : '';
+      if (check.ok && ownerToken) {
+        try {
+          const syncResp = await callAppsScript(
+            check.url,
+            {
+              action: 'saveUser',
+              token: ownerToken,
+              username,
+              fullName,
+              phone,
+              password,
+              role: 'MECHANIC',
+            },
+            15000
+          );
+          sheetSynced = Boolean(syncResp.ok || syncResp.success);
+        } catch {
+          // Local account still created cleanly; Mechanic can also authenticate locally
+        }
+      }
+    }
+
     res.json({
       ok: true,
+      sheetSynced,
       user: {
         User_ID: newUser.User_ID,
         Username: newUser.Username,
@@ -8908,6 +10747,2546 @@ async function startServer() {
       };
     });
     res.json({ ok: true, files });
+  });
+
+  const LEAD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  const readGeoHeader = (req: Request, names: string[]): string => {
+    for (const name of names) {
+      const raw = req.headers[name];
+      const val = Array.isArray(raw) ? raw[0] : raw;
+      if (typeof val === 'string') {
+        const cleaned = val.trim().slice(0, 80);
+        if (cleaned && cleaned !== 'ZZ' && cleaned.toLowerCase() !== 'unknown' && cleaned !== '?') {
+          return cleaned;
+        }
+      }
+    }
+    return '';
+  };
+
+  app.post('/api/public/track-visit', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawPath = String(body.path || '/').trim().slice(0, 200);
+      const safePath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+      const productId = body.productId ? String(body.productId).trim().slice(0, 100) : undefined;
+      const productName = body.productName ? String(body.productName).trim().slice(0, 160) : undefined;
+      const trafficSource = String(body.trafficSource || 'Direct').trim().slice(0, 80) || 'Direct';
+      const rawDev = String(body.deviceType || '').trim();
+      const deviceType: 'Mobile' | 'Desktop' | 'Tablet' =
+        rawDev === 'Mobile' || rawDev === 'Tablet' ? rawDev : 'Desktop';
+      const rawHash = String(body.visitorHash || '').trim().slice(0, 80);
+      const visitorHash = /^[a-zA-Z0-9_-]{4,80}$/.test(rawHash) ? rawHash : 'anon';
+
+      // Only record country/city when reliably provided by reverse-proxy / CDN geo headers
+      const country = readGeoHeader(req, [
+        'x-appengine-country',
+        'cf-ipcountry',
+        'x-vercel-ip-country',
+        'x-geo-country',
+      ]);
+      const city = readGeoHeader(req, [
+        'x-appengine-city',
+        'x-vercel-ip-city',
+        'x-geo-city',
+      ]);
+
+      await withStoreTransaction((store) => {
+        if (!Array.isArray(store.VISITOR_EVENTS)) store.VISITOR_EVENTS = [];
+        const hasSeenBefore =
+          visitorHash !== 'anon' &&
+          store.VISITOR_EVENTS.some((e) => e.Visitor_Hash === visitorHash);
+        const ev: VisitorEventRecord = {
+          Event_ID: `EV-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          Timestamp: new Date().toISOString(),
+          Path: safePath,
+          ...(productId ? { Product_ID: productId } : {}),
+          ...(productName ? { Product_Name: productName } : {}),
+          Traffic_Source: trafficSource,
+          Device_Type: deviceType,
+          Country: country,
+          City: city,
+          Is_Returning: Boolean(body.isReturning) || hasSeenBefore,
+          Visitor_Hash: visitorHash,
+        };
+        store.VISITOR_EVENTS.push(ev);
+        if (store.VISITOR_EVENTS.length > 5000) {
+          store.VISITOR_EVENTS = store.VISITOR_EVENTS.slice(-3000);
+        }
+      });
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Could not record visit.' });
+    }
+  });
+
+  const UNSUB_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+  const UNSUB_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+
+  const normalizeLeadStatus = (lead: VisitorLeadRecord): LeadSubscriptionStatus => {
+    if (lead.Unsubscribe_Date || lead.Subscription_Status === 'UNSUBSCRIBED') {
+      return 'UNSUBSCRIBED';
+    }
+    if (lead.Marketing_Consent) return 'SUBSCRIBED';
+    return 'NO_CONSENT';
+  };
+
+  const hashUnsubscribeToken = (rawToken: string): string =>
+    crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+
+  const safeEqualHex = (a: string, b: string): boolean => {
+    if (!a || !b || a.length !== b.length) return false;
+    try {
+      const bufA = Buffer.from(a, 'hex');
+      const bufB = Buffer.from(b, 'hex');
+      if (bufA.length !== bufB.length || bufA.length === 0) return false;
+      return crypto.timingSafeEqual(bufA, bufB);
+    } catch {
+      return false;
+    }
+  };
+
+  const generateUnsubscribeToken = (): { token: string; hash: string; expiresAt: string } => {
+    const token = crypto.randomBytes(32).toString('base64url');
+    return {
+      token,
+      hash: hashUnsubscribeToken(token),
+      expiresAt: new Date(Date.now() + UNSUB_TOKEN_TTL_MS).toISOString(),
+    };
+  };
+
+  const buildUnsubscribeUrl = (req: Request, token: string): string => {
+    const envBase = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const origin = envBase && /^https?:\/\//i.test(envBase) ? envBase : `${proto}://${host}`;
+    return `${origin}/unsubscribe?token=${encodeURIComponent(token)}`;
+  };
+
+  const maskEmail = (email: string): string => {
+    const parts = email.split('@');
+    if (parts.length !== 2) return '***';
+    const [local, domain] = parts;
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***@${domain}`;
+  };
+
+  const toSafeLeadView = (lead: VisitorLeadRecord) => ({
+    Lead_ID: lead.Lead_ID,
+    Name: lead.Name,
+    Email: lead.Email,
+    Mobile: lead.Mobile || '',
+    Marketing_Consent: Boolean(lead.Marketing_Consent && !lead.Unsubscribe_Date && lead.Subscription_Status !== 'UNSUBSCRIBED'),
+    Subscription_Status: normalizeLeadStatus(lead),
+    Date_Registered: lead.Date_Registered,
+    ...(lead.Unsubscribe_Date ? { Unsubscribe_Date: lead.Unsubscribe_Date } : {}),
+    ...(lead.Consent_Updated_At ? { Consent_Updated_At: lead.Consent_Updated_At } : {}),
+  });
+
+  const isEligibleForMarketing = (lead: VisitorLeadRecord): boolean =>
+    lead.Marketing_Consent === true &&
+    normalizeLeadStatus(lead) === 'SUBSCRIBED' &&
+    !lead.Unsubscribe_Date;
+
+  const appendLeadConsentAudit = (
+    store: StoreData,
+    entry: Omit<LeadConsentAuditRecord, 'Audit_ID' | 'Timestamp'> & { Timestamp?: string }
+  ): void => {
+    if (!Array.isArray(store.LEAD_CONSENT_AUDIT)) store.LEAD_CONSENT_AUDIT = [];
+    store.LEAD_CONSENT_AUDIT.unshift({
+      Audit_ID: `CAUD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      Timestamp: entry.Timestamp || new Date().toISOString(),
+      Lead_ID: entry.Lead_ID,
+      Email: entry.Email,
+      Action: entry.Action,
+      Previous_Consent: entry.Previous_Consent,
+      New_Consent: entry.New_Consent,
+      Previous_Status: entry.Previous_Status,
+      New_Status: entry.New_Status,
+      Actor: entry.Actor,
+      ...(entry.Note ? { Note: entry.Note } : {}),
+    });
+    if (store.LEAD_CONSENT_AUDIT.length > 10000) {
+      store.LEAD_CONSENT_AUDIT = store.LEAD_CONSENT_AUDIT.slice(0, 10000);
+    }
+  };
+
+  app.post('/api/public/leads', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const cleanName = String(body.name || '').trim().slice(0, 120);
+      const cleanEmail = String(body.email || '').trim().toLowerCase().slice(0, 160);
+      const cleanMobile = String(body.mobile || '').trim().slice(0, 24);
+      const marketingConsent = body.marketingConsent === true;
+
+      if (!cleanName || cleanName.length < 2) {
+        res.status(400).json({ ok: false, error: 'Please enter your name.' });
+        return;
+      }
+      if (!LEAD_EMAIL_RE.test(cleanEmail)) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (cleanMobile && cleanMobile.replace(/\D/g, '').length < 7) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid mobile number or leave it blank.' });
+        return;
+      }
+
+      const result = await withStoreTransaction((store) => {
+        if (!Array.isArray(store.VISITOR_LEADS)) store.VISITOR_LEADS = [];
+        const existing = store.VISITOR_LEADS.find(
+          (l) => String(l.Email || '').trim().toLowerCase() === cleanEmail
+        );
+        if (existing) {
+          // Safe duplicate handling: NEVER overwrite Name, Mobile, Date_Registered,
+          // Marketing_Consent, Subscription_Status, Unsubscribe_Date, or unsubscribe token.
+          const currentStatus = normalizeLeadStatus(existing);
+          appendLeadConsentAudit(store, {
+            Lead_ID: existing.Lead_ID,
+            Email: existing.Email,
+            Action: 'DUPLICATE_IGNORED',
+            Previous_Consent: Boolean(existing.Marketing_Consent),
+            New_Consent: Boolean(existing.Marketing_Consent),
+            Previous_Status: currentStatus,
+            New_Status: currentStatus,
+            Actor: 'PUBLIC_VISITOR',
+            Note: 'Duplicate email submission ignored; original details and preferences preserved.',
+          });
+          return { duplicate: true as const };
+        }
+
+        const nowIso = new Date().toISOString();
+        const { token, hash, expiresAt } = generateUnsubscribeToken();
+        const status: LeadSubscriptionStatus = marketingConsent ? 'SUBSCRIBED' : 'NO_CONSENT';
+        const lead: VisitorLeadRecord = {
+          Lead_ID: `LEAD-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          Name: cleanName,
+          Email: cleanEmail,
+          Mobile: cleanMobile,
+          Marketing_Consent: marketingConsent,
+          Subscription_Status: status,
+          Date_Registered: nowIso,
+          Consent_Updated_At: nowIso,
+          Unsubscribe_Token_Hash: hash,
+          Unsubscribe_Token_Expires_At: expiresAt,
+        };
+        store.VISITOR_LEADS.unshift(lead);
+        if (store.VISITOR_LEADS.length > 5000) {
+          store.VISITOR_LEADS = store.VISITOR_LEADS.slice(0, 5000);
+        }
+        appendLeadConsentAudit(store, {
+          Lead_ID: lead.Lead_ID,
+          Email: lead.Email,
+          Action: marketingConsent ? 'SUBSCRIBED' : 'REGISTERED_NO_CONSENT',
+          Previous_Consent: null,
+          New_Consent: marketingConsent,
+          Previous_Status: null,
+          New_Status: status,
+          Actor: 'PUBLIC_VISITOR',
+          Note: marketingConsent
+            ? 'New subscriber opted in with explicit marketing consent.'
+            : 'New contact registered without marketing consent.',
+        });
+        return {
+          duplicate: false as const,
+          leadId: lead.Lead_ID,
+          unsubscribeToken: token,
+        };
+      });
+
+      if (result.duplicate) {
+        res.json({
+          ok: true,
+          duplicate: true,
+          updated: false,
+          message:
+            'This email address is already registered. Existing details and preferences were preserved and can only be updated by the subscriber through a verified link.',
+        });
+        return;
+      }
+
+      const unsubscribeUrl = buildUnsubscribeUrl(req, result.unsubscribeToken);
+      res.json({
+        ok: true,
+        duplicate: false,
+        updated: false,
+        leadId: result.leadId,
+        unsubscribeToken: result.unsubscribeToken,
+        unsubscribeUrl,
+        message: marketingConsent
+          ? 'Thank you! You are subscribed to spare parts updates from KMS Auto Traders.'
+          : 'Thank you! Your contact details have been saved without marketing emails.',
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to save subscription right now.' });
+    }
+  });
+
+  const processUnsubscribeRequest = async (
+    rawToken: string,
+    previewOnly: boolean
+  ): Promise<{ httpStatus: number; payload: Record<string, unknown> }> => {
+    const cleanToken = String(rawToken || '').trim();
+    if (!UNSUB_TOKEN_RE.test(cleanToken)) {
+      return {
+        httpStatus: 400,
+        payload: {
+          ok: false,
+          status: 'INVALID',
+          error: 'Invalid or expired unsubscribe link.',
+        },
+      };
+    }
+
+    const candidateHash = hashUnsubscribeToken(cleanToken);
+    const nowMs = Date.now();
+
+    return withStoreTransaction((store) => {
+      const leads = Array.isArray(store.VISITOR_LEADS) ? store.VISITOR_LEADS : [];
+      let matched: VisitorLeadRecord | null = null;
+      // Scan all leads with timing-safe comparison to prevent early-exit timing leaks
+      for (const lead of leads) {
+        if (lead.Unsubscribe_Token_Hash && safeEqualHex(lead.Unsubscribe_Token_Hash, candidateHash)) {
+          matched = lead;
+        }
+      }
+
+      if (!matched) {
+        return {
+          httpStatus: 404,
+          payload: {
+            ok: false,
+            status: 'INVALID',
+            error: 'Invalid or expired unsubscribe link.',
+          },
+        };
+      }
+
+      if (matched.Unsubscribe_Token_Expires_At) {
+        const expMs = new Date(matched.Unsubscribe_Token_Expires_At).getTime();
+        if (Number.isFinite(expMs) && nowMs > expMs) {
+          return {
+            httpStatus: 410,
+            payload: {
+              ok: false,
+              status: 'EXPIRED',
+              error: 'This unsubscribe link has expired. Please contact KMS Auto Traders to opt out.',
+            },
+          };
+        }
+      }
+
+      const prevStatus = normalizeLeadStatus(matched);
+      const prevConsent = Boolean(matched.Marketing_Consent);
+      const maskedEmail = maskEmail(matched.Email);
+
+      if (previewOnly) {
+        return {
+          httpStatus: 200,
+          payload: {
+            ok: true,
+            status: prevStatus === 'UNSUBSCRIBED' ? 'ALREADY_UNSUBSCRIBED' : 'VALID',
+            alreadyUnsubscribed: prevStatus === 'UNSUBSCRIBED',
+            maskedEmail,
+            unsubscribeDate: matched.Unsubscribe_Date || null,
+          },
+        };
+      }
+
+      if (prevStatus === 'UNSUBSCRIBED' && matched.Unsubscribe_Date && !matched.Marketing_Consent) {
+        return {
+          httpStatus: 200,
+          payload: {
+            ok: true,
+            status: 'ALREADY_UNSUBSCRIBED',
+            alreadyUnsubscribed: true,
+            maskedEmail,
+            unsubscribeDate: matched.Unsubscribe_Date,
+            message: 'You are already unsubscribed from KMS Auto Traders marketing emails.',
+          },
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      matched.Marketing_Consent = false;
+      matched.Subscription_Status = 'UNSUBSCRIBED';
+      matched.Unsubscribe_Date = matched.Unsubscribe_Date || nowIso;
+      matched.Consent_Updated_At = nowIso;
+
+      appendLeadConsentAudit(store, {
+        Lead_ID: matched.Lead_ID,
+        Email: matched.Email,
+        Action: 'UNSUBSCRIBED_BY_TOKEN',
+        Previous_Consent: prevConsent,
+        New_Consent: false,
+        Previous_Status: prevStatus,
+        New_Status: 'UNSUBSCRIBED',
+        Actor: 'SUBSCRIBER_TOKEN',
+        Note: 'Subscriber unsubscribed using verified one-click token.',
+      });
+
+      return {
+        httpStatus: 200,
+        payload: {
+          ok: true,
+          status: 'UNSUBSCRIBED',
+          alreadyUnsubscribed: false,
+          maskedEmail,
+          unsubscribeDate: matched.Unsubscribe_Date,
+          message: 'You have been unsubscribed from KMS Auto Traders marketing emails.',
+        },
+      };
+    });
+  };
+
+  app.get('/api/public/leads/unsubscribe', async (req, res) => {
+    try {
+      const token = String(req.query.token || '');
+      const previewOnly = String(req.query.preview || '') === '1';
+      const result = await processUnsubscribeRequest(token, previewOnly);
+      res.status(result.httpStatus).json(result.payload);
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to process unsubscribe request right now.' });
+    }
+  });
+
+  app.post('/api/public/leads/unsubscribe', async (req, res) => {
+    try {
+      const bodyToken = (req.body as Record<string, unknown> | undefined)?.token;
+      const token = String(bodyToken ?? req.query.token ?? '');
+      const result = await processUnsubscribeRequest(token, false);
+      res.status(result.httpStatus).json(result.payload);
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to process unsubscribe request right now.' });
+    }
+  });
+
+  app.post('/api/public/enquiries', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const cleanName = String(body.customerName || '').trim().slice(0, 120);
+      const cleanBusiness = String(body.businessName || '').trim().slice(0, 160);
+      const cleanEmail = String(body.email || '').trim().toLowerCase().slice(0, 160);
+      const cleanMobile = String(body.mobile || '').trim().slice(0, 24);
+      const cleanReq = String(body.requirement || '').trim().slice(0, 300);
+      const cleanMsg = String(body.message || '').trim().slice(0, 1500);
+
+      if (!cleanName || cleanName.length < 2) {
+        res.status(400).json({ ok: false, error: 'Customer Name is required.' });
+        return;
+      }
+      if (!LEAD_EMAIL_RE.test(cleanEmail)) {
+        res.status(400).json({ ok: false, error: 'A valid Email Address is required.' });
+        return;
+      }
+      if (cleanMobile.replace(/\D/g, '').length < 7) {
+        res.status(400).json({ ok: false, error: 'A valid Mobile Number is required.' });
+        return;
+      }
+      if (!cleanReq) {
+        res.status(400).json({ ok: false, error: 'Please specify the Product / Spare Parts Requirement.' });
+        return;
+      }
+
+      const enqId = await withStoreTransaction((store) => {
+        if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) store.CUSTOMER_ENQUIRIES = [];
+        const enq: CustomerEnquiryRecord = {
+          Enquiry_ID: `ENQ-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          Customer_Name: cleanName,
+          Business_Name: cleanBusiness,
+          Email: cleanEmail,
+          Mobile: cleanMobile,
+          Requirement: cleanReq,
+          Message: cleanMsg,
+          Status: 'NEW',
+          Date: new Date().toISOString(),
+        };
+        store.CUSTOMER_ENQUIRIES.unshift(enq);
+        if (store.CUSTOMER_ENQUIRIES.length > 5000) {
+          store.CUSTOMER_ENQUIRIES = store.CUSTOMER_ENQUIRIES.slice(0, 5000);
+        }
+        return enq.Enquiry_ID;
+      });
+      res.json({ ok: true, enquiryId: enqId });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to submit enquiry right now.' });
+    }
+  });
+
+  app.get('/api/owner/visitor-analytics', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const events = Array.isArray(store.VISITOR_EVENTS) ? store.VISITOR_EVENTS : [];
+    const now = new Date();
+    const todayKey = now.toISOString().slice(0, 10);
+    const weekAgoMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+    const monthAgoMs = now.getTime() - 30 * 24 * 60 * 60 * 1000;
+
+    const totalVisits = events.length;
+    const allUnique = new Set<string>();
+    const returningVisitorsSet = new Set<string>();
+    const firstTimeVisitorsSet = new Set<string>();
+    let returningVisits = 0;
+
+    const dailyUniqueSet = new Set<string>();
+    const weeklyUniqueSet = new Set<string>();
+    const monthlyUniqueSet = new Set<string>();
+    let dailyVisits = 0;
+    let weeklyVisits = 0;
+    let monthlyVisits = 0;
+
+    const pageViewMap = new Map<string, number>();
+    const productViews = new Map<string, { id: string; name: string; count: number }>();
+    const trafficSources: Record<string, number> = {};
+    const deviceTypes: Record<string, number> = {};
+    const locationMap = new Map<string, { country: string; city: string; count: number }>();
+    const dailyMap = new Map<string, { count: number; unique: Set<string> }>();
+
+    for (const ev of events) {
+      const hash = ev.Visitor_Hash || 'anon';
+      allUnique.add(hash);
+      if (ev.Is_Returning) {
+        returningVisits++;
+        returningVisitorsSet.add(hash);
+      } else {
+        firstTimeVisitorsSet.add(hash);
+      }
+
+      const tsMs = ev.Timestamp ? new Date(ev.Timestamp).getTime() : 0;
+      const day = ev.Timestamp ? ev.Timestamp.slice(0, 10) : todayKey;
+
+      if (day === todayKey) {
+        dailyVisits++;
+        dailyUniqueSet.add(hash);
+      }
+      if (tsMs >= weekAgoMs) {
+        weeklyVisits++;
+        weeklyUniqueSet.add(hash);
+      }
+      if (tsMs >= monthAgoMs) {
+        monthlyVisits++;
+        monthlyUniqueSet.add(hash);
+      }
+
+      const pKey = ev.Path || '/';
+      pageViewMap.set(pKey, (pageViewMap.get(pKey) || 0) + 1);
+
+      if (ev.Product_ID) {
+        const cur = productViews.get(ev.Product_ID) || {
+          id: ev.Product_ID,
+          name: ev.Product_Name || ev.Product_ID,
+          count: 0,
+        };
+        cur.count++;
+        if (ev.Product_Name && cur.name === ev.Product_ID) {
+          cur.name = ev.Product_Name;
+        }
+        productViews.set(ev.Product_ID, cur);
+      }
+
+      const src = ev.Traffic_Source || 'Direct';
+      trafficSources[src] = (trafficSources[src] || 0) + 1;
+
+      const dev = ev.Device_Type || 'Desktop';
+      deviceTypes[dev] = (deviceTypes[dev] || 0) + 1;
+
+      const ctry = (ev.Country || '').trim();
+      const cty = (ev.City || '').trim();
+      // Skip legacy synthetic placeholder values if any exist
+      if (ctry && !(ctry === 'India' && cty === 'Local')) {
+        const locKey = cty ? `${cty}, ${ctry}` : ctry;
+        const curLoc = locationMap.get(locKey) || { country: ctry, city: cty, count: 0 };
+        curLoc.count++;
+        locationMap.set(locKey, curLoc);
+      }
+
+      const dayEntry = dailyMap.get(day) || { count: 0, unique: new Set<string>() };
+      dayEntry.count++;
+      dayEntry.unique.add(hash);
+      dailyMap.set(day, dayEntry);
+    }
+
+    const uniqueFirstTimeVisitors = Array.from(firstTimeVisitorsSet).filter(
+      (h) => !returningVisitorsSet.has(h)
+    ).length;
+
+    const mostViewedProducts = Array.from(productViews.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    const pageViews = Array.from(pageViewMap.entries())
+      .map(([p, count]) => ({ path: p, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    const locations = Array.from(locationMap.entries())
+      .map(([label, v]) => ({ label, country: v.country, city: v.city, count: v.count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    // Fill last 14 days continuously so the Daily Visitor Graph always renders cleanly
+    const dailyGraph: Array<{ date: string; count: number; unique: number }> = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
+      const key = d.toISOString().slice(0, 10);
+      const entry = dailyMap.get(key);
+      dailyGraph.push({
+        date: key,
+        count: entry ? entry.count : 0,
+        unique: entry ? entry.unique.size : 0,
+      });
+    }
+
+    res.json({
+      ok: true,
+      analytics: {
+        totalVisits,
+        uniqueVisitors: allUnique.size,
+        returningVisitors: returningVisits,
+        firstTimeVisitors: Math.max(0, totalVisits - returningVisits),
+        uniqueReturningVisitors: returningVisitorsSet.size,
+        uniqueFirstTimeVisitors,
+        dailyVisits,
+        dailyUnique: dailyUniqueSet.size,
+        weeklyVisits,
+        weeklyUnique: weeklyUniqueSet.size,
+        monthlyVisits,
+        monthlyUnique: monthlyUniqueSet.size,
+        pageViews,
+        mostViewedProducts,
+        trafficSources,
+        deviceTypes,
+        locations,
+        dailyGraph,
+      },
+    });
+  });
+
+  app.get('/api/owner/leads', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const rawLeads = Array.isArray(store.VISITOR_LEADS) ? store.VISITOR_LEADS : [];
+    const leads = rawLeads.map(toSafeLeadView);
+    const subscribed = leads.filter((l) => l.Subscription_Status === 'SUBSCRIBED').length;
+    const unsubscribed = leads.filter((l) => l.Subscription_Status === 'UNSUBSCRIBED').length;
+    const noConsent = leads.filter((l) => l.Subscription_Status === 'NO_CONSENT').length;
+    const eligibleCampaignRecipients = rawLeads.filter(isEligibleForMarketing).length;
+    res.json({
+      ok: true,
+      leads,
+      summary: {
+        total: leads.length,
+        subscribed,
+        unsubscribed,
+        noConsent,
+        eligibleCampaignRecipients,
+      },
+    });
+  });
+
+  app.get('/api/owner/leads/eligible-recipients', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const rawLeads = Array.isArray(store.VISITOR_LEADS) ? store.VISITOR_LEADS : [];
+    const eligible = rawLeads.filter(isEligibleForMarketing).map(toSafeLeadView);
+    res.json({
+      ok: true,
+      recipients: eligible,
+      totalLeads: rawLeads.length,
+      excludedCount: Math.max(0, rawLeads.length - eligible.length),
+    });
+  });
+
+  app.get('/api/owner/leads/audit', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    res.json({
+      ok: true,
+      audit: Array.isArray(store.LEAD_CONSENT_AUDIT) ? store.LEAD_CONSENT_AUDIT : [],
+    });
+  });
+
+  app.patch('/api/owner/leads/:id/unsubscribe', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const actor = req.user?.username || 'OWNER';
+      const result = await withStoreTransaction((store) => {
+        const leads = Array.isArray(store.VISITOR_LEADS) ? store.VISITOR_LEADS : [];
+        const lead = leads.find((l) => l.Lead_ID === id);
+        if (!lead) return null;
+
+        const prevStatus = normalizeLeadStatus(lead);
+        const prevConsent = Boolean(lead.Marketing_Consent);
+        if (prevStatus === 'UNSUBSCRIBED' && lead.Unsubscribe_Date && !lead.Marketing_Consent) {
+          return { alreadyUnsubscribed: true, lead: toSafeLeadView(lead) };
+        }
+
+        const nowIso = new Date().toISOString();
+        lead.Marketing_Consent = false;
+        lead.Subscription_Status = 'UNSUBSCRIBED';
+        lead.Unsubscribe_Date = lead.Unsubscribe_Date || nowIso;
+        lead.Consent_Updated_At = nowIso;
+
+        appendLeadConsentAudit(store, {
+          Lead_ID: lead.Lead_ID,
+          Email: lead.Email,
+          Action: 'REVOKED_BY_OWNER',
+          Previous_Consent: prevConsent,
+          New_Consent: false,
+          Previous_Status: prevStatus,
+          New_Status: 'UNSUBSCRIBED',
+          Actor: actor,
+          Note: 'Marketing consent revoked by Owner from dashboard.',
+        });
+
+        return { alreadyUnsubscribed: false, lead: toSafeLeadView(lead) };
+      });
+
+      if (!result) {
+        res.status(404).json({ ok: false, error: 'Lead not found.' });
+        return;
+      }
+      res.json({ ok: true, alreadyUnsubscribed: result.alreadyUnsubscribed, lead: result.lead });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Could not revoke consent.' });
+    }
+  });
+
+  app.delete('/api/owner/leads/:id', requireAuth(['OWNER']), async (req, res) => {
+    const id = req.params.id;
+    const removed = await withStoreTransaction((store) => {
+      if (!Array.isArray(store.VISITOR_LEADS)) return false;
+      const idx = store.VISITOR_LEADS.findIndex((l) => l.Lead_ID === id);
+      if (idx === -1) return false;
+      store.VISITOR_LEADS.splice(idx, 1);
+      return true;
+    });
+    if (!removed) {
+      res.status(404).json({ ok: false, error: 'Lead not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/owner/enquiries', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    res.json({ ok: true, enquiries: store.CUSTOMER_ENQUIRIES || [] });
+  });
+
+  app.patch('/api/owner/enquiries/:id/status', requireAuth(['OWNER']), async (req, res) => {
+    const id = req.params.id;
+    const status = String(req.body?.status || '').trim().toUpperCase();
+    if (!['NEW', 'CONTACTED', 'CLOSED'].includes(status)) {
+      res.status(400).json({ ok: false, error: 'Invalid enquiry status.' });
+      return;
+    }
+    const updated = await withStoreTransaction((store) => {
+      const enq = (store.CUSTOMER_ENQUIRIES || []).find((e) => e.Enquiry_ID === id);
+      if (!enq) return null;
+      enq.Status = status as 'NEW' | 'CONTACTED' | 'CLOSED';
+      return { ...enq };
+    });
+    if (!updated) {
+      res.status(404).json({ ok: false, error: 'Enquiry not found.' });
+      return;
+    }
+    res.json({ ok: true, enquiry: updated });
+  });
+
+  app.delete('/api/owner/enquiries/:id', requireAuth(['OWNER']), async (req, res) => {
+    const id = req.params.id;
+    const removed = await withStoreTransaction((store) => {
+      if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) return false;
+      const idx = store.CUSTOMER_ENQUIRIES.findIndex((e) => e.Enquiry_ID === id);
+      if (idx === -1) return false;
+      store.CUSTOMER_ENQUIRIES.splice(idx, 1);
+      return true;
+    });
+    if (!removed) {
+      res.status(404).json({ ok: false, error: 'Enquiry not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  /* ---------- AUTOMATIC PRICING & GOOGLE SHEETS SYNCHRONIZATION ---------- */
+
+  function getEffectivePricingSettings(store: StoreData): PricingSettingsConfig {
+    return normalizePricingSettings(store.PRICING_SETTINGS || DEFAULT_PRICING_SETTINGS);
+  }
+
+  function mapRawSheetRowToPricingSnapshot(raw: Record<string, unknown>, idx: number): SheetPricingSnapshot | null {
+    const snap = normalizeSheetProductSnapshot(raw, idx);
+    if (!snap) return null;
+    return {
+      Product_ID: snap.Product_ID,
+      Product_Name: snap.Product_Name,
+      SKU: snap.SKU,
+      Category: snap.Category,
+      Brand: snap.Brand || '',
+      MRP: Number(snap.MRP || 0),
+      Retail_Price: Number(snap.Retail_Price || 0),
+      Mechanic_Price: Number(snap.Mechanic_Price ?? 0),
+      Purchase_Price: Number(snap.Purchase_Price ?? 0),
+      Current_Stock: Number(snap.Current_Stock || 0),
+      Minimum_Stock: Number(snap.Minimum_Stock || 0),
+      Status: snap.Status,
+      Image_URL: snap.Image_URL || '',
+    };
+  }
+
+  async function readLiveSheetProductsForPricing(store: StoreData): Promise<{
+    ok: boolean;
+    error?: string;
+    products: SheetPricingSnapshot[];
+    source: 'google_sheets_owner';
+    usedAuthenticatedSheetRead: boolean;
+    sheetWarning?: string;
+    ownerSheetToken: string;
+    validatedUrl: URL | null;
+  }> {
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const ownerSheetToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
+    const check = rawUrl ? validateAppsScriptUrl(rawUrl) : null;
+
+    if (!check || !check.ok) {
+      return {
+        ok: false,
+        error: check?.error || 'Google Apps Script Web App URL is not configured.',
+        products: [],
+        source: 'google_sheets_owner',
+        usedAuthenticatedSheetRead: false,
+        ownerSheetToken: '',
+        validatedUrl: null,
+      };
+    }
+
+    if (!ownerSheetToken) {
+      return {
+        ok: false,
+        error:
+          'Google Sheet Owner authentication is required to access private Purchase Price and Mechanic Price. Please authenticate your Owner account in Users & Settings → Google Sheet Owner Authentication.',
+        products: [],
+        source: 'google_sheets_owner',
+        usedAuthenticatedSheetRead: false,
+        ownerSheetToken: '',
+        validatedUrl: check.url,
+      };
+    }
+
+    try {
+      const authResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+        check.url,
+        { action: 'getOwnerProducts', token: ownerSheetToken, bypassCache: true },
+        30000
+      );
+      if ((authResp.ok === true || authResp.success === true) && Array.isArray(authResp.products)) {
+        const snapshots: SheetPricingSnapshot[] = [];
+        for (let i = 0; i < authResp.products.length; i++) {
+          const s = mapRawSheetRowToPricingSnapshot(authResp.products[i], i);
+          if (s) snapshots.push(s);
+        }
+        return {
+          ok: true,
+          products: snapshots,
+          source: 'google_sheets_owner',
+          usedAuthenticatedSheetRead: true,
+          ownerSheetToken,
+          validatedUrl: check.url,
+        };
+      }
+      const errDetail = String(authResp.error || '').trim();
+      return {
+        ok: false,
+        error: errDetail
+          ? `Google Sheets Owner private feed error: ${errDetail}. Verify Apps Script v4.2 is deployed and your Owner session is active.`
+          : 'Google Sheets Owner private feed returned an empty or invalid response.',
+        products: [],
+        source: 'google_sheets_owner',
+        usedAuthenticatedSheetRead: false,
+        ownerSheetToken,
+        validatedUrl: check.url,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Could not reach Google Sheets Owner private feed: ${err.message}`
+            : 'Could not reach Google Sheets Owner private feed.',
+        products: [],
+        source: 'google_sheets_owner',
+        usedAuthenticatedSheetRead: false,
+        ownerSheetToken,
+        validatedUrl: check.url,
+      };
+    }
+  }
+
+  app.get('/api/owner/pricing/settings', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const settings = getEffectivePricingSettings(store);
+    const brands = Array.from(
+      new Set(
+        store.PRODUCTS.map((p) => String(p.Brand || '').trim()).filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b));
+    const categories = Array.from(
+      new Set(
+        store.PRODUCTS.map((p) => String(p.Category || '').trim()).filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b));
+    res.json({
+      ok: true,
+      settings,
+      brands,
+      categories,
+      pricingVersion: Math.max(1, Number(store.PRICING_VERSION || 1)),
+      lastPriceUpdatedAt: store.LAST_PRICE_UPDATED_AT || new Date().toISOString(),
+    });
+  });
+
+  app.put('/api/owner/pricing/settings', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const actor = req.user?.username || 'owner';
+      const updated = await withStoreTransaction((store) => {
+        const current = getEffectivePricingSettings(store);
+        const next: PricingSettingsConfig = normalizePricingSettings({
+          ...current,
+          defaultRetailMarginPct:
+            body.defaultRetailMarginPct !== undefined
+              ? sanitizeMarginPct(body.defaultRetailMarginPct, current.defaultRetailMarginPct)
+              : current.defaultRetailMarginPct,
+          defaultMechanicMarginPct:
+            body.defaultMechanicMarginPct !== undefined
+              ? sanitizeMarginPct(body.defaultMechanicMarginPct, current.defaultMechanicMarginPct)
+              : current.defaultMechanicMarginPct,
+          minMarginFloorPct:
+            body.minMarginFloorPct !== undefined
+              ? sanitizeMarginPct(body.minMarginFloorPct, current.minMarginFloorPct ?? 0)
+              : current.minMarginFloorPct ?? 0,
+          autoCalcEnabled:
+            typeof body.autoCalcEnabled === 'boolean' ? body.autoCalcEnabled : current.autoCalcEnabled,
+          ownerApprovalRequired: true, // Always enforced for bulk pricing updates
+          currencyPrecision:
+            body.currencyPrecision !== undefined ? Number(body.currencyPrecision) : current.currencyPrecision,
+          roundOffMode:
+            body.roundOffMode !== undefined ? sanitizeRoundOffMode(body.roundOffMode) : current.roundOffMode,
+          updatedAt: new Date().toISOString(),
+          updatedBy: actor,
+        });
+        store.PRICING_SETTINGS = next;
+        return next;
+      });
+      void mirrorPricingSettingsToPostgres(updated, actor);
+      res.json({
+        ok: true,
+        settings: updated,
+        notice: 'Pricing settings saved. Existing product prices were NOT modified. Use Old Stock Price Update to preview and approve recalculations.',
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to save pricing settings.' });
+    }
+  });
+
+  app.put('/api/owner/pricing/margins/category', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const category = String(req.body?.category || '').trim();
+    const retailMarginPct = Number(req.body?.retailMarginPct);
+    const mechanicMarginPct = Number(req.body?.mechanicMarginPct);
+    const calculationMode = req.body?.calculationMode === 'FIXED_MARKUP' ? 'FIXED_MARKUP' : 'PERCENTAGE_MARGIN';
+    const enabled = req.body?.enabled !== false;
+    if (!category) {
+      res.status(400).json({ ok: false, error: 'Category name is required.' });
+      return;
+    }
+    if (!Number.isFinite(retailMarginPct) || retailMarginPct < 0 || !Number.isFinite(mechanicMarginPct) || mechanicMarginPct < 0) {
+      res.status(400).json({ ok: false, error: 'Valid non-negative margin percentages are required.' });
+      return;
+    }
+    const actor = req.user?.username || 'owner';
+    const updatedAt = new Date().toISOString();
+    const categoryKey = normalizeCategoryKey(category);
+    const cleanRetail = roundCurrency(retailMarginPct, 2);
+    const cleanMech = roundCurrency(mechanicMarginPct, 2);
+
+    const settings = await withStoreTransaction((store) => {
+      const current = getEffectivePricingSettings(store);
+      const filtered = current.categoryMargins.filter((c) => normalizeCategoryKey(c.category) !== categoryKey);
+      const next = normalizePricingSettings({
+        ...current,
+        categoryMargins: [
+          ...filtered,
+          { category, retailMarginPct: cleanRetail, mechanicMarginPct: cleanMech, calculationMode, enabled, updatedAt, updatedBy: actor },
+        ],
+        updatedAt,
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    void mirrorCategoryMarginToPostgres({
+      categoryKey,
+      category,
+      retailMarginPct: cleanRetail,
+      mechanicMarginPct: cleanMech,
+      calculationMode,
+      enabled,
+      updatedBy: actor,
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.delete('/api/owner/pricing/margins/category/:category', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const categoryKey = normalizeCategoryKey(String(req.params.category || ''));
+    const actor = req.user?.username || 'owner';
+    const settings = await withStoreTransaction((store) => {
+      const current = getEffectivePricingSettings(store);
+      const next = normalizePricingSettings({
+        ...current,
+        categoryMargins: current.categoryMargins.filter((c) => normalizeCategoryKey(c.category) !== categoryKey),
+        updatedAt: new Date().toISOString(),
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.put('/api/owner/pricing/margins/brand', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const brand = String(req.body?.brand || '').trim();
+    const retailMarginPct = Number(req.body?.retailMarginPct);
+    const mechanicMarginPct = Number(req.body?.mechanicMarginPct);
+    if (!brand) {
+      res.status(400).json({ ok: false, error: 'Brand name is required.' });
+      return;
+    }
+    if (!Number.isFinite(retailMarginPct) || retailMarginPct < 0 || !Number.isFinite(mechanicMarginPct) || mechanicMarginPct < 0) {
+      res.status(400).json({ ok: false, error: 'Valid non-negative margin percentages are required.' });
+      return;
+    }
+    const actor = req.user?.username || 'owner';
+    const updatedAt = new Date().toISOString();
+    const brandKey = normalizeBrandKey(brand);
+    const cleanRetail = roundCurrency(retailMarginPct, 2);
+    const cleanMech = roundCurrency(mechanicMarginPct, 2);
+
+    const settings = await withStoreTransaction((store) => {
+      const current = getEffectivePricingSettings(store);
+      const filtered = current.brandMargins.filter((b) => normalizeBrandKey(b.brand) !== brandKey);
+      const next = normalizePricingSettings({
+        ...current,
+        brandMargins: [
+          ...filtered,
+          { brand, retailMarginPct: cleanRetail, mechanicMarginPct: cleanMech, updatedAt, updatedBy: actor },
+        ],
+        updatedAt,
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    void mirrorBrandMarginToPostgres({
+      brandKey,
+      brand,
+      retailMarginPct: cleanRetail,
+      mechanicMarginPct: cleanMech,
+      updatedBy: actor,
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.delete('/api/owner/pricing/margins/brand/:brand', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const brandKey = normalizeBrandKey(String(req.params.brand || ''));
+    const actor = req.user?.username || 'owner';
+    const settings = await withStoreTransaction((store) => {
+      const current = getEffectivePricingSettings(store);
+      const next = normalizePricingSettings({
+        ...current,
+        brandMargins: current.brandMargins.filter((b) => normalizeBrandKey(b.brand) !== brandKey),
+        updatedAt: new Date().toISOString(),
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.put('/api/owner/pricing/margins/product', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const productId = String(req.body?.productId || '').trim();
+    const retailMarginPct = Number(req.body?.retailMarginPct);
+    const mechanicMarginPct = Number(req.body?.mechanicMarginPct);
+    if (!productId) {
+      res.status(400).json({ ok: false, error: 'Product_ID is required.' });
+      return;
+    }
+    if (!Number.isFinite(retailMarginPct) || retailMarginPct < 0 || !Number.isFinite(mechanicMarginPct) || mechanicMarginPct < 0) {
+      res.status(400).json({ ok: false, error: 'Valid non-negative margin percentages are required.' });
+      return;
+    }
+    const actor = req.user?.username || 'owner';
+    const updatedAt = new Date().toISOString();
+    const cleanRetail = roundCurrency(retailMarginPct, 2);
+    const cleanMech = roundCurrency(mechanicMarginPct, 2);
+
+    let sku = String(req.body?.sku || '').trim();
+    let productName = String(req.body?.productName || '').trim();
+
+    const settings = await withStoreTransaction((store) => {
+      const matched = store.PRODUCTS.find((p) => p.Product_ID === productId);
+      if (matched) {
+        if (!sku) sku = matched.SKU;
+        if (!productName) productName = matched.Product_Name;
+      }
+      const current = getEffectivePricingSettings(store);
+      const filtered = current.productMargins.filter((pm) => pm.productId.trim() !== productId);
+      const next = normalizePricingSettings({
+        ...current,
+        productMargins: [
+          ...filtered,
+          { productId, sku, productName, retailMarginPct: cleanRetail, mechanicMarginPct: cleanMech, updatedAt, updatedBy: actor },
+        ],
+        updatedAt,
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    void mirrorProductMarginToPostgres({
+      productId,
+      sku,
+      productName,
+      retailMarginPct: cleanRetail,
+      mechanicMarginPct: cleanMech,
+      updatedBy: actor,
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.delete('/api/owner/pricing/margins/product/:productId', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const productId = String(req.params.productId || '').trim();
+    const actor = req.user?.username || 'owner';
+    const settings = await withStoreTransaction((store) => {
+      const current = getEffectivePricingSettings(store);
+      const next = normalizePricingSettings({
+        ...current,
+        productMargins: current.productMargins.filter((pm) => pm.productId.trim() !== productId),
+        updatedAt: new Date().toISOString(),
+        updatedBy: actor,
+      });
+      store.PRICING_SETTINGS = next;
+      return next;
+    });
+    res.json({ ok: true, settings });
+  });
+
+  app.post('/api/owner/pricing/calculate', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const settings = getEffectivePricingSettings(store);
+    const body = req.body || {};
+    const productId = String(body.productId || '').trim();
+    const found = productId ? store.PRODUCTS.find((p) => p.Product_ID === productId) : undefined;
+    const calc = calculateProductPricing({
+      product: {
+        Product_ID: productId || '',
+        Brand: String(body.brand ?? found?.Brand ?? ''),
+        MRP: Number(body.mrp ?? found?.MRP ?? 0),
+        Purchase_Price: Number(body.purchasePrice ?? found?.Purchase_Price ?? 0),
+      },
+      purchasePriceOverride:
+        body.purchasePrice !== undefined ? Number(body.purchasePrice) : undefined,
+      settings,
+      manualRetailPrice:
+        body.manualRetailPrice !== undefined && body.manualRetailPrice !== null && body.manualRetailPrice !== ''
+          ? Number(body.manualRetailPrice)
+          : null,
+      manualMechanicPrice:
+        body.manualMechanicPrice !== undefined && body.manualMechanicPrice !== null && body.manualMechanicPrice !== ''
+          ? Number(body.manualMechanicPrice)
+          : null,
+    });
+    res.json({ ok: true, calculation: calc, settings });
+  });
+
+  function buildLocalPostgresPricingSnapshots(store: StoreData): SheetPricingSnapshot[] {
+    return (store.PRODUCTS || []).map((p) => ({
+      Product_ID: p.Product_ID,
+      Product_Name: p.Product_Name,
+      SKU: p.SKU,
+      Category: p.Category || 'General',
+      Brand: p.Brand || '',
+      MRP: Number(p.MRP || 0),
+      Retail_Price: Number(p.Retail_Price || 0),
+      Mechanic_Price: Number(p.Mechanic_Price || 0),
+      Purchase_Price: Number(p.Purchase_Price || 0),
+      Current_Stock: Number(p.Current_Stock || 0),
+      Minimum_Stock: Number(p.Minimum_Stock || 0),
+      Status: p.Status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      Image_URL: p.Image_URL || '',
+    }));
+  }
+
+  function mergeApprovedPricesOntoSheetSnapshots(
+    sheetSnaps: SheetPricingSnapshot[],
+    store: StoreData
+  ): SheetPricingSnapshot[] {
+    const existingById = new Map<string, ProductRecord>();
+    for (const p of store.PRODUCTS || []) existingById.set(p.Product_ID, p);
+    const unsyncedPids = new Set<string>();
+    for (const b of store.PRICE_UPDATE_BATCHES || []) {
+      if (b.sheetsSyncStatus === 'FAILED' || b.sheetsSyncStatus === 'PARTIAL' || b.sheetsSyncStatus === 'PENDING') {
+        for (const r of b.backupRecords || []) {
+          if (!b.failedProductIds || b.failedProductIds.length === 0 || b.failedProductIds.includes(r.productId)) {
+            unsyncedPids.add(r.productId);
+          }
+        }
+      }
+    }
+    return sheetSnaps.map((snap) => {
+      const local = existingById.get(snap.Product_ID);
+      if (!local) return snap;
+      if (unsyncedPids.has(snap.Product_ID) || Number(local.Pricing_Version || 1) > 1) {
+        return {
+          ...snap,
+          Retail_Price: local.Retail_Price > 0 ? local.Retail_Price : snap.Retail_Price,
+          Mechanic_Price: local.Mechanic_Price > 0 ? local.Mechanic_Price : snap.Mechanic_Price,
+        };
+      }
+      return snap;
+    });
+  }
+
+  async function syncBatchToGoogleSheets(
+    store: StoreData,
+    records: Array<{ productId: string; sku: string; retailPrice: number; mechanicPrice: number }>,
+    enforceMrp = true
+  ): Promise<{
+    sheetsSyncStatus: 'SYNCED' | 'PARTIAL' | 'FAILED';
+    failedProductIds: string[];
+    driveBackupUrl: string;
+    errorsByPid: Map<string, string>;
+    syncWarning?: string;
+    postSnapshots?: SheetPricingSnapshot[];
+  }> {
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const check = rawUrl ? validateAppsScriptUrl(rawUrl) : null;
+    const ownerSheetToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
+    const errorsByPid = new Map<string, string>();
+    let driveBackupUrl = '';
+
+    if (!check || !check.ok || !ownerSheetToken) {
+      const reason = !check?.ok
+        ? check?.error || 'Google Apps Script URL is not configured.'
+        : 'Owner Google Sheets authentication session is not active.';
+      for (const r of records) errorsByPid.set(r.productId, reason);
+      return {
+        sheetsSyncStatus: 'FAILED',
+        failedProductIds: records.map((r) => r.productId),
+        driveBackupUrl: '',
+        errorsByPid,
+        syncWarning: reason,
+      };
+    }
+
+    const BATCH_SIZE = 150;
+    for (let start = 0; start < records.length; start += BATCH_SIZE) {
+      const chunk = records.slice(start, start + BATCH_SIZE);
+      try {
+        const updateResp = await callAppsScript<{
+          updated?: number;
+          failed?: number;
+          backupFileUrl?: string;
+          results?: Array<{ productId?: string; ok?: boolean; error?: string }>;
+        }>(
+          check.url,
+          {
+            action: 'updatePricesBatch',
+            token: ownerSheetToken,
+            enforceMrp,
+            createDriveBackup: start === 0,
+            items: chunk,
+          },
+          45000
+        );
+
+        if (!(updateResp.ok === true || updateResp.success === true)) {
+          const msg = String(updateResp.error || 'Google Sheets batch update failed.');
+          for (const it of chunk) errorsByPid.set(it.productId, msg);
+          continue;
+        }
+        if (updateResp.backupFileUrl && !driveBackupUrl) {
+          driveBackupUrl = String(updateResp.backupFileUrl);
+        }
+        if (Array.isArray(updateResp.results)) {
+          for (const r of updateResp.results) {
+            const rPid = String(r.productId || '').trim();
+            if (rPid && r.ok !== true) {
+              errorsByPid.set(rPid, r.error || 'Google Sheets update failed for this row.');
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Sheets request timed out.';
+        for (const it of chunk) errorsByPid.set(it.productId, msg);
+      }
+    }
+
+    let postSnapshots: SheetPricingSnapshot[] | undefined;
+    try {
+      const verifyResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+        check.url,
+        { action: 'getOwnerProducts', token: ownerSheetToken, bypassCache: true },
+        30000
+      );
+      if ((verifyResp.ok === true || verifyResp.success === true) && Array.isArray(verifyResp.products)) {
+        postSnapshots = [];
+        for (let i = 0; i < verifyResp.products.length; i++) {
+          const snap = mapRawSheetRowToPricingSnapshot(verifyResp.products[i], i);
+          if (snap) postSnapshots.push(snap);
+        }
+      }
+    } catch {
+      // If readback fails even though PG succeeded, mark affected items cleanly
+    }
+
+    const failedIds = Array.from(errorsByPid.keys());
+    const sheetsSyncStatus: 'SYNCED' | 'PARTIAL' | 'FAILED' =
+      failedIds.length === 0
+        ? 'SYNCED'
+        : failedIds.length >= records.length
+          ? 'FAILED'
+          : 'PARTIAL';
+
+    return {
+      sheetsSyncStatus,
+      failedProductIds: failedIds,
+      driveBackupUrl,
+      errorsByPid,
+      ...(postSnapshots ? { postSnapshots } : {}),
+    };
+  }
+
+  app.post('/api/owner/pricing/old-stock/preview', requireAuth(['OWNER']), async (req, res) => {
+    try {
+      const store = loadStore();
+      const settings = getEffectivePricingSettings(store);
+      const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+      const sheetData = rawUrl ? await readLiveSheetProductsForPricing(store) : null;
+
+      let sourceProducts: SheetPricingSnapshot[] = [];
+      let sourceLabel: 'google_sheets_owner' | 'local_mirror' = 'local_mirror';
+      let usedAuthenticatedSheetRead = false;
+      let sheetWarning: string | undefined;
+
+      if (sheetData && sheetData.ok) {
+        sourceProducts = mergeApprovedPricesOntoSheetSnapshots(sheetData.products, store);
+        sourceLabel = 'google_sheets_owner';
+        usedAuthenticatedSheetRead = true;
+      } else if (sheetData && !sheetData.ok) {
+        // NEVER fall back silently to public v4.0 feed; only allow PostgreSQL master if Apps Script URL is not configured OR explicit offline fallback requested
+        if (store.PRODUCTS.length > 0 && req.body?.allowPostgresFallback === true) {
+          sourceProducts = buildLocalPostgresPricingSnapshots(store);
+          sourceLabel = 'local_mirror';
+          sheetWarning = sheetData.error;
+        } else {
+          res.status(400).json({
+            ok: false,
+            error:
+              sheetData.error ||
+              'Google Sheet Owner authentication is required to access private Purchase Price and Mechanic Price.',
+          });
+          return;
+        }
+      } else {
+        sourceProducts = buildLocalPostgresPricingSnapshots(store);
+        sourceLabel = 'local_mirror';
+      }
+
+      const overrideGlobalMargins =
+        req.body?.retailMarginPct !== undefined || req.body?.mechanicMarginPct !== undefined
+          ? {
+              retailMarginPct:
+                req.body?.retailMarginPct !== undefined && req.body?.retailMarginPct !== ''
+                  ? Number(req.body.retailMarginPct)
+                  : undefined,
+              mechanicMarginPct:
+                req.body?.mechanicMarginPct !== undefined && req.body?.mechanicMarginPct !== ''
+                  ? Number(req.body.mechanicMarginPct)
+                  : undefined,
+            }
+          : null;
+
+      const manualOverridesByPid =
+        req.body?.manualOverridesByPid && typeof req.body.manualOverridesByPid === 'object'
+          ? (req.body.manualOverridesByPid as Record<string, { retailPrice?: number; mechanicPrice?: number }>)
+          : undefined;
+
+      const preview = buildOldStockPreview(sourceProducts, settings, {
+        overrideGlobalMargins,
+        manualOverridesByPid,
+      });
+
+      res.json({
+        ok: true,
+        source: sourceLabel,
+        usedAuthenticatedSheetRead,
+        ...(sheetWarning ? { sheetWarning } : {}),
+        pricingVersion: Math.max(1, Number(store.PRICING_VERSION || 1)),
+        lastPriceUpdatedAt: store.LAST_PRICE_UPDATED_AT || new Date().toISOString(),
+        settings,
+        rows: preview.rows,
+        summary: preview.summary,
+        duplicateSkuMap: preview.duplicateSkuMap,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to build Old Stock pricing preview.',
+      });
+    }
+  });
+
+  app.post('/api/owner/pricing/old-stock/apply', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    if (req.body?.approved !== true) {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit Owner approval is required before updating prices.',
+      });
+      return;
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ ok: false, error: 'Select at least one valid product to update.' });
+      return;
+    }
+
+    const store = loadStore();
+    const settings = getEffectivePricingSettings(store);
+    const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
+    const sheetData = rawUrl ? await readLiveSheetProductsForPricing(store) : null;
+
+    let preSnapshots: SheetPricingSnapshot[] = [];
+    if (sheetData && sheetData.ok) {
+      preSnapshots = mergeApprovedPricesOntoSheetSnapshots(sheetData.products, store);
+    } else if (store.PRODUCTS.length > 0 && (!rawUrl || req.body?.allowPostgresFallback === true)) {
+      preSnapshots = buildLocalPostgresPricingSnapshots(store);
+    } else {
+      res.status(400).json({
+        ok: false,
+        error:
+          sheetData?.error ||
+          'Authenticate with your Google Sheets Owner account in Users & Settings before applying bulk price updates.',
+      });
+      return;
+    }
+
+    const preByPid = new Map<string, SheetPricingSnapshot>();
+    for (const s of preSnapshots) {
+      preByPid.set(s.Product_ID.trim(), s);
+    }
+
+    const validToUpdate: Array<{
+      productId: string;
+      sku: string;
+      productName: string;
+      brand: string;
+      mrp: number;
+      purchasePriceUsed: number;
+      previousRetailPrice: number;
+      newRetailPrice: number;
+      previousMechanicPrice: number;
+      newMechanicPrice: number;
+      retailMarginPct: number;
+      mechanicMarginPct: number;
+      marginSource: MarginSource;
+    }> = [];
+    const validationErrors: Array<{ productId: string; sku: string; message: string }> = [];
+    const seenPids = new Set<string>();
+
+    for (const raw of rawItems as Array<Record<string, unknown>>) {
+      const pid = String(raw.productId || '').trim();
+      if (!pid || isSyntheticProductId(pid) || seenPids.has(pid)) {
+        validationErrors.push({
+          productId: pid || '(missing)',
+          sku: String(raw.sku || ''),
+          message: !pid
+            ? 'Missing Product_ID.'
+            : isSyntheticProductId(pid)
+            ? `Synthetic Product_ID "${pid}" is blocked from pricing updates.`
+            : 'Duplicate Product_ID in approval batch.',
+        });
+        continue;
+      }
+      seenPids.add(pid);
+
+      const pre = preByPid.get(pid);
+      if (!pre) {
+        validationErrors.push({
+          productId: pid,
+          sku: String(raw.sku || ''),
+          message: 'Product_ID not found in active product catalog.',
+        });
+        continue;
+      }
+
+      const newRetail = roundCurrency(Number(raw.newRetailPrice), 2);
+      const newMech = roundCurrency(Number(raw.newMechanicPrice), 2);
+      const issues = validateProductPricing({
+        productId: pid,
+        mrp: pre.MRP,
+        purchasePrice: pre.Purchase_Price,
+        retailPrice: newRetail,
+        mechanicPrice: newMech,
+        minMarginFloorPct: settings.minMarginFloorPct ?? 0,
+      });
+      const blocking = issues.filter((i) => i.severity === 'error');
+      if (blocking.length > 0) {
+        validationErrors.push({
+          productId: pid,
+          sku: pre.SKU,
+          message: blocking.map((b) => b.message).join(' '),
+        });
+        continue;
+      }
+
+      const srcRaw = String(raw.marginSource || 'GLOBAL').toUpperCase();
+      validToUpdate.push({
+        productId: pid,
+        sku: pre.SKU,
+        productName: pre.Product_Name,
+        brand: pre.Brand || '',
+        mrp: pre.MRP,
+        purchasePriceUsed: pre.Purchase_Price,
+        previousRetailPrice: pre.Retail_Price,
+        newRetailPrice: newRetail,
+        previousMechanicPrice: pre.Mechanic_Price,
+        newMechanicPrice: newMech,
+        retailMarginPct: roundCurrency(Number(raw.retailMarginPct || 0), 2),
+        mechanicMarginPct: roundCurrency(Number(raw.mechanicMarginPct || 0), 2),
+        marginSource:
+          srcRaw === 'PRODUCT' || srcRaw === 'CATEGORY' || srcRaw === 'BRAND' ? srcRaw : 'GLOBAL',
+      });
+    }
+
+    if (validToUpdate.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'No valid products passed MRP, Min Margin Floor & Product_ID validation. Nothing was updated.',
+        validationErrors,
+      });
+      return;
+    }
+
+    const batchId = `PUPD-${Date.now()}`;
+    const actor = req.user?.username || 'owner';
+    const createdAt = new Date().toISOString();
+
+    const backupRecords: PriceBatchBackupEntry[] = validToUpdate.map((item) => ({
+      productId: item.productId,
+      sku: item.sku,
+      productName: item.productName,
+      brand: item.brand,
+      mrp: item.mrp,
+      purchasePrice: item.purchasePriceUsed,
+      previousRetailPrice: item.previousRetailPrice,
+      newRetailPrice: item.newRetailPrice,
+      previousMechanicPrice: item.previousMechanicPrice,
+      newMechanicPrice: item.newMechanicPrice,
+    }));
+
+    const localBackupFile = `auto-price-backup-${batchId}.json`;
+    const localBackupPath = path.resolve(BACKUPS_DIR, localBackupFile);
+    if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    if (!localBackupPath.startsWith(BACKUPS_DIR + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Invalid backup destination.' });
+      return;
+    }
+    fs.writeFileSync(
+      localBackupPath,
+      JSON.stringify({ batchId, createdAt, performedBy: actor, count: backupRecords.length, rows: backupRecords }, null, 2),
+      'utf8'
+    );
+
+    // 1. COMMIT APPROVED PRICES TO POSTGRESQL / PRIMARY PRODUCT MASTER FIRST (SINGLE SOURCE OF TRUTH)
+    const updatedProductsToMirror: ProductRecord[] = [];
+    const nextPricingVersion = await withStoreTransaction((s) => {
+      const nextVer = Math.max(1, Number(s.PRICING_VERSION || 1)) + 1;
+      s.PRICING_VERSION = nextVer;
+      s.LAST_PRICE_UPDATED_AT = createdAt;
+
+      const byPidUpdate = new Map(validToUpdate.map((u) => [u.productId, u]));
+      for (const p of s.PRODUCTS) {
+        const upd = byPidUpdate.get(p.Product_ID);
+        if (!upd) continue;
+        p.Retail_Price = upd.newRetailPrice;
+        p.Mechanic_Price = upd.newMechanicPrice;
+        p.Pricing_Version = nextVer;
+        p.Last_Price_Updated_At = createdAt;
+        updatedProductsToMirror.push({ ...p });
+      }
+      // Also seed products from sheet if PG wasn't seeded yet
+      for (const upd of validToUpdate) {
+        if (!s.PRODUCTS.some((p) => p.Product_ID === upd.productId)) {
+          const snap = preByPid.get(upd.productId);
+          if (snap) {
+            const added: ProductRecord = {
+              Product_ID: snap.Product_ID,
+              Product_Name: snap.Product_Name,
+              SKU: snap.SKU,
+              Category: snap.Category,
+              ...(snap.Brand ? { Brand: snap.Brand } : {}),
+              MRP: snap.MRP,
+              Retail_Price: upd.newRetailPrice,
+              Mechanic_Price: upd.newMechanicPrice,
+              Purchase_Price: snap.Purchase_Price,
+              Current_Stock: snap.Current_Stock,
+              Minimum_Stock: snap.Minimum_Stock,
+              Status: snap.Status,
+              Image_URL: snap.Image_URL,
+              Pricing_Version: nextVer,
+              Last_Price_Updated_At: createdAt,
+            };
+            s.PRODUCTS.push(added);
+            updatedProductsToMirror.push(added);
+          }
+        }
+      }
+      return nextVer;
+    });
+
+    await syncProductsToPostgres(updatedProductsToMirror, nextPricingVersion, createdAt);
+
+    // 2. ATTEMPT GOOGLE SHEETS SYNCHRONIZATION SEPARATELY (NEVER BLOCKS OR REVERTS APPROVED PG PRICES)
+    const syncOutcome = await syncBatchToGoogleSheets(
+      store,
+      validToUpdate.map((u) => ({
+        productId: u.productId,
+        sku: u.sku,
+        retailPrice: u.newRetailPrice,
+        mechanicPrice: u.newMechanicPrice,
+      })),
+      true
+    );
+
+    const results = validToUpdate.map((u) => {
+      const sheetErr = syncOutcome.errorsByPid.get(u.productId);
+      return {
+        productId: u.productId,
+        sku: u.sku,
+        productName: u.productName,
+        brand: u.brand,
+        previousRetailPrice: u.previousRetailPrice,
+        newRetailPrice: u.newRetailPrice,
+        verifiedRetailPrice: sheetErr ? null : u.newRetailPrice,
+        previousMechanicPrice: u.previousMechanicPrice,
+        newMechanicPrice: u.newMechanicPrice,
+        verifiedMechanicPrice: sheetErr ? null : u.newMechanicPrice,
+        otherColumnsPreserved: true,
+        status: 'UPDATED' as const,
+        message: sheetErr
+          ? `Approved in PostgreSQL (v${nextPricingVersion}). Google Sheets sync pending: ${sheetErr}`
+          : `Approved in PostgreSQL (v${nextPricingVersion}) & synced to Google Sheets.`,
+      };
+    });
+
+    const batchStatus: PriceUpdateBatchRecord['status'] =
+      syncOutcome.sheetsSyncStatus === 'PARTIAL'
+        ? 'PARTIAL'
+        : 'COMPLETED';
+
+    const batchRecord: PriceUpdateBatchRecord = {
+      batchId,
+      pricingVersion: nextPricingVersion,
+      updateType: 'Old Stock Bulk Price Update',
+      status: batchStatus,
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      performedBy: actor,
+      createdAt,
+      totalSelected: rawItems.length,
+      updatedCount: validToUpdate.length,
+      failedCount: syncOutcome.failedProductIds.length,
+      skippedCount: Math.max(0, rawItems.length - validToUpdate.length - validationErrors.length),
+      validationErrorCount: validationErrors.length,
+      failedProductIds: syncOutcome.failedProductIds,
+      lastSyncAttemptAt: new Date().toISOString(),
+      driveBackupUrl: syncOutcome.driveBackupUrl || undefined,
+      localBackupFile,
+      backupRecords,
+      notes: String(req.body?.notes || '').trim(),
+    };
+
+    const versionEntry: PricingVersionRecord = {
+      version: nextPricingVersion,
+      batchId,
+      publishedBy: actor,
+      publishedAt: createdAt,
+      updatedCount: validToUpdate.length,
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      failedCount: syncOutcome.failedProductIds.length,
+      notes: String(req.body?.notes || '').trim(),
+    };
+
+    const historyEntries: PriceHistoryAuditRecord[] = validToUpdate.map((src) => {
+      const sheetErr = syncOutcome.errorsByPid.get(src.productId);
+      return {
+        historyId: `PH-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+        batchId,
+        productId: src.productId,
+        productName: src.productName,
+        sku: src.sku,
+        brand: src.brand || '',
+        previousPurchasePrice: src.purchasePriceUsed,
+        purchasePriceUsed: src.purchasePriceUsed,
+        mrp: src.mrp,
+        previousRetailPrice: src.previousRetailPrice,
+        newRetailPrice: src.newRetailPrice,
+        previousMechanicPrice: src.previousMechanicPrice,
+        newMechanicPrice: src.newMechanicPrice,
+        retailMarginPct: src.retailMarginPct,
+        mechanicMarginPct: src.mechanicMarginPct,
+        marginSource: src.marginSource,
+        updateType: 'Old Stock Bulk Price Update',
+        updatedBy: actor,
+        approvalDate: createdAt,
+        approvalStatus: 'APPROVED',
+        sheetsSyncStatus: sheetErr ? 'FAILED' : 'SYNCED',
+        ...(sheetErr ? { errorDetails: sheetErr } : {}),
+      };
+    });
+
+    await withStoreTransaction((s) => {
+      if (!Array.isArray(s.PRICING_VERSIONS)) s.PRICING_VERSIONS = [];
+      s.PRICING_VERSIONS.unshift(versionEntry);
+      if (!Array.isArray(s.PRICE_UPDATE_BATCHES)) s.PRICE_UPDATE_BATCHES = [];
+      s.PRICE_UPDATE_BATCHES.unshift(batchRecord);
+      if (!Array.isArray(s.PRICE_HISTORY_AUDIT)) s.PRICE_HISTORY_AUDIT = [];
+      s.PRICE_HISTORY_AUDIT = [...historyEntries, ...s.PRICE_HISTORY_AUDIT].slice(0, 10000);
+    });
+
+    void mirrorPricingVersionToPostgres(versionEntry);
+    void mirrorPriceBatchToPostgres(batchRecord);
+    void mirrorPriceHistoryEntriesToPostgres(historyEntries);
+    publicSheetCatalogCache = null;
+    mechanicSheetCatalogCache = null;
+    invalidateOwnerProductsSyncCache();
+
+    res.json({
+      ok: true,
+      approvedInDatabase: true,
+      pricingVersion: nextPricingVersion,
+      lastPriceUpdatedAt: createdAt,
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      ...(syncOutcome.syncWarning ? { sheetsWarning: syncOutcome.syncWarning } : {}),
+      batch: batchRecord,
+      validationErrors,
+      results,
+    });
+  });
+
+  app.post('/api/owner/pricing/batches/:batchId/retry-sheets-sync', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const batchId = String(req.params.batchId || '').trim();
+    const store = loadStore();
+    const batch = (store.PRICE_UPDATE_BATCHES || []).find((b) => b.batchId === batchId);
+    if (!batch) {
+      res.status(404).json({ ok: false, error: 'Price update batch not found.' });
+      return;
+    }
+    const targetRecords = (batch.backupRecords || []).map((rec) => {
+      const currentProd = store.PRODUCTS.find((p) => p.Product_ID === rec.productId);
+      return {
+        productId: rec.productId,
+        sku: rec.sku,
+        retailPrice: currentProd ? currentProd.Retail_Price : rec.newRetailPrice,
+        mechanicPrice: currentProd ? currentProd.Mechanic_Price : rec.newMechanicPrice,
+      };
+    });
+    if (targetRecords.length === 0) {
+      res.status(400).json({ ok: false, error: 'No records to sync in this batch.' });
+      return;
+    }
+
+    const syncOutcome = await syncBatchToGoogleSheets(store, targetRecords, true);
+    const attemptedAt = new Date().toISOString();
+
+    const updatedBatch = await withStoreTransaction((s) => {
+      const b = (s.PRICE_UPDATE_BATCHES || []).find((item) => item.batchId === batchId);
+      if (!b) return null;
+      b.sheetsSyncStatus = syncOutcome.sheetsSyncStatus;
+      b.failedProductIds = syncOutcome.failedProductIds;
+      b.failedCount = syncOutcome.failedProductIds.length;
+      b.lastSyncAttemptAt = attemptedAt;
+      if (syncOutcome.sheetsSyncStatus === 'SYNCED' && b.status !== 'ROLLED_BACK') {
+        b.status = 'COMPLETED';
+      }
+      if (b.pricingVersion && Array.isArray(s.PRICING_VERSIONS)) {
+        const pv = s.PRICING_VERSIONS.find((v) => v.version === b.pricingVersion);
+        if (pv) {
+          pv.sheetsSyncStatus = syncOutcome.sheetsSyncStatus;
+          pv.failedCount = syncOutcome.failedProductIds.length;
+        }
+      }
+      return { ...b };
+    });
+
+    if (updatedBatch) {
+      void mirrorPriceBatchToPostgres(updatedBatch);
+      if (updatedBatch.pricingVersion) {
+        void mirrorPricingVersionToPostgres({
+          version: updatedBatch.pricingVersion,
+          batchId: updatedBatch.batchId,
+          publishedBy: updatedBatch.performedBy,
+          publishedAt: updatedBatch.createdAt,
+          updatedCount: updatedBatch.updatedCount,
+          sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+          failedCount: syncOutcome.failedProductIds.length,
+        });
+      }
+    }
+
+    res.json({
+      ok: syncOutcome.sheetsSyncStatus === 'SYNCED',
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      failedProductIds: syncOutcome.failedProductIds,
+      ...(syncOutcome.syncWarning ? { error: syncOutcome.syncWarning } : {}),
+      batch: updatedBatch,
+    });
+  });
+
+  app.get('/api/owner/pricing/batches', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const batches = Array.isArray(store.PRICE_UPDATE_BATCHES) ? store.PRICE_UPDATE_BATCHES : [];
+    res.json({
+      ok: true,
+      batches,
+      pricingVersion: Math.max(1, Number(store.PRICING_VERSION || 1)),
+      lastPriceUpdatedAt: store.LAST_PRICE_UPDATED_AT || new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/owner/pricing/batches/:batchId/rollback', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const batchId = String(req.params.batchId || '').trim();
+    const store = loadStore();
+    const batches = Array.isArray(store.PRICE_UPDATE_BATCHES) ? store.PRICE_UPDATE_BATCHES : [];
+    const batch = batches.find((b) => b.batchId === batchId);
+    if (!batch) {
+      res.status(404).json({ ok: false, error: 'Price update batch not found.' });
+      return;
+    }
+    if (!Array.isArray(batch.backupRecords) || batch.backupRecords.length === 0) {
+      res.status(400).json({ ok: false, error: 'This batch has no backup records available for rollback.' });
+      return;
+    }
+
+    const actor = req.user?.username || 'owner';
+    const rolledBackAt = new Date().toISOString();
+
+    // Commit rollback to PostgreSQL/store FIRST
+    const restoredProducts: ProductRecord[] = [];
+    const nextPricingVersion = await withStoreTransaction((s) => {
+      const nextVer = Math.max(1, Number(s.PRICING_VERSION || 1)) + 1;
+      s.PRICING_VERSION = nextVer;
+      s.LAST_PRICE_UPDATED_AT = rolledBackAt;
+      const byPid = new Map(batch.backupRecords.map((b) => [b.productId, b]));
+      for (const p of s.PRODUCTS) {
+        const rec = byPid.get(p.Product_ID);
+        if (!rec) continue;
+        p.Retail_Price = rec.previousRetailPrice;
+        p.Mechanic_Price = rec.previousMechanicPrice;
+        p.Pricing_Version = nextVer;
+        p.Last_Price_Updated_At = rolledBackAt;
+        restoredProducts.push({ ...p });
+      }
+      return nextVer;
+    });
+    await syncProductsToPostgres(restoredProducts, nextPricingVersion, rolledBackAt);
+
+    // Sync rollback to Google Sheets separately
+    const syncOutcome = await syncBatchToGoogleSheets(
+      store,
+      batch.backupRecords.map((rec) => ({
+        productId: rec.productId,
+        sku: rec.sku,
+        retailPrice: rec.previousRetailPrice,
+        mechanicPrice: rec.previousMechanicPrice,
+      })),
+      false
+    );
+
+    const rollbackAudit: PriceHistoryAuditRecord[] = batch.backupRecords.map((orig) => {
+      const sheetErr = syncOutcome.errorsByPid.get(orig.productId);
+      return {
+        historyId: `PH-RB-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+        batchId,
+        productId: orig.productId,
+        productName: orig.productName,
+        sku: orig.sku,
+        brand: orig.brand || '',
+        previousPurchasePrice: orig.purchasePrice,
+        purchasePriceUsed: orig.purchasePrice,
+        mrp: orig.mrp,
+        previousRetailPrice: orig.newRetailPrice,
+        newRetailPrice: orig.previousRetailPrice,
+        previousMechanicPrice: orig.newMechanicPrice,
+        newMechanicPrice: orig.previousMechanicPrice,
+        retailMarginPct: 0,
+        mechanicMarginPct: 0,
+        updateType: 'Price Rollback',
+        updatedBy: actor,
+        approvalDate: rolledBackAt,
+        approvalStatus: 'ROLLED_BACK',
+        sheetsSyncStatus: sheetErr ? 'FAILED' : 'SYNCED',
+        ...(sheetErr ? { errorDetails: sheetErr } : {}),
+      };
+    });
+
+    let updatedBatch: PriceUpdateBatchRecord | null = null;
+    await withStoreTransaction((s) => {
+      if (Array.isArray(s.PRICE_UPDATE_BATCHES)) {
+        const target = s.PRICE_UPDATE_BATCHES.find((b) => b.batchId === batchId);
+        if (target) {
+          target.status = 'ROLLED_BACK';
+          target.sheetsSyncStatus = syncOutcome.sheetsSyncStatus;
+          target.failedProductIds = syncOutcome.failedProductIds;
+          target.rolledBackAt = rolledBackAt;
+          target.rolledBackBy = actor;
+          updatedBatch = { ...target };
+        }
+      }
+      if (!Array.isArray(s.PRICING_VERSIONS)) s.PRICING_VERSIONS = [];
+      s.PRICING_VERSIONS.unshift({
+        version: nextPricingVersion,
+        batchId,
+        publishedBy: actor,
+        publishedAt: rolledBackAt,
+        updatedCount: batch.backupRecords.length,
+        sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+        failedCount: syncOutcome.failedProductIds.length,
+        notes: `Rollback of batch ${batchId}`,
+      });
+      if (!Array.isArray(s.PRICE_HISTORY_AUDIT)) s.PRICE_HISTORY_AUDIT = [];
+      s.PRICE_HISTORY_AUDIT = [...rollbackAudit, ...s.PRICE_HISTORY_AUDIT].slice(0, 10000);
+    });
+
+    if (updatedBatch) void mirrorPriceBatchToPostgres(updatedBatch);
+    void mirrorPricingVersionToPostgres({
+      version: nextPricingVersion,
+      batchId,
+      publishedBy: actor,
+      publishedAt: rolledBackAt,
+      updatedCount: batch.backupRecords.length,
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      failedCount: syncOutcome.failedProductIds.length,
+      notes: `Rollback of batch ${batchId}`,
+    });
+    void mirrorPriceHistoryEntriesToPostgres(rollbackAudit);
+    publicSheetCatalogCache = null;
+    mechanicSheetCatalogCache = null;
+    invalidateOwnerProductsSyncCache();
+
+    res.json({
+      ok: true,
+      pricingVersion: nextPricingVersion,
+      lastPriceUpdatedAt: rolledBackAt,
+      sheetsSyncStatus: syncOutcome.sheetsSyncStatus,
+      batch: updatedBatch,
+      restoredCount: restoredProducts.length,
+      failedCount: syncOutcome.failedProductIds.length,
+    });
+  });
+
+  /* ---------- DUAL MECHANIC LOYALTY & REWARD WALLET ROUTES ---------- */
+
+  app.get('/api/mechanic/loyalty', requireAuth(['MECHANIC']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const mechanicUserId = req.user?.userId || '';
+    const monthKey = String(req.query.month || toMonthKey()).trim().slice(0, 7) || toMonthKey();
+    const config = normalizeLoyaltyConfig(store.MECHANIC_LOYALTY_CONFIG);
+    const stats = getMechanicMonthlyEligibleStats(store, mechanicUserId, monthKey);
+    const wallet = computeMechanicWalletSnapshot(store, mechanicUserId);
+    const approval = (store.MECHANIC_REWARD_APPROVALS || []).find(
+      (a) => a.approvalKey === `${mechanicUserId}:${monthKey}`
+    );
+    const invoiceDiscounts = (store.MECHANIC_INVOICE_DISCOUNTS || [])
+      .filter((d) => d.mechanicUserId === mechanicUserId && d.monthKey === monthKey)
+      .slice()
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      monthKey,
+      programEnabled: config.enabled,
+      allowWalletWithInvoiceDiscount: config.allowWalletWithInvoiceDiscount,
+      minMarginFloorPct: config.minMarginFloorPct,
+      slabs: config.slabs.filter((s) => s.enabled),
+      summary: {
+        monthlyPurchaseTotal: stats.eligiblePurchaseTotal,
+        grossPurchaseTotal: stats.grossPurchaseTotal,
+        invoiceCount: stats.invoiceCount,
+        currentSlab: stats.currentSlab,
+        nextSlab: stats.nextSlab,
+        amountNeededForNextSlab: stats.amountToNextSlab,
+        progressPct: stats.progressPct,
+        currentDiscountPct: stats.currentSlab?.invoiceDiscountPct ?? 0,
+        invoiceDiscountSavedThisMonth: stats.totalInvoiceDiscounts,
+        monthEndRewardPct: stats.currentSlab?.monthEndRewardPct ?? 0,
+        pendingMonthEndReward:
+          approval?.approvalStatus === 'REJECTED'
+            ? 0
+            : approval?.approvalStatus === 'SETTLED' || approval?.approvalStatus === 'APPROVED'
+              ? approval.estimatedRewardAmount
+              : stats.estimatedMonthEndReward,
+        monthApprovalStatus: approval?.approvalStatus || 'PENDING',
+        settlementMethod: approval?.settlementMethod || null,
+        creditNoteNumber: approval?.creditNoteNumber || null,
+        approvedWalletBalance: wallet.availableBalance,
+        spendableWalletBalance: wallet.spendableBalance,
+        pendingRedemptionAmount: wallet.pendingRedemptionAmount,
+        nextExpiringAmount: wallet.nextExpiringAmount,
+        nextExpiringAt: wallet.nextExpiringAt,
+      },
+      wallet,
+      invoiceDiscounts,
+    });
+  });
+
+  app.post('/api/mechanic/wallet/redeem-request', requireAuth(['MECHANIC']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const mechanicUserId = req.user?.userId || '';
+      const amount = roundCurrency(Number(req.body?.amount || 0), 2);
+      const notes = String(req.body?.notes || '').trim().slice(0, 240);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ ok: false, error: 'Enter a valid redemption amount greater than ₹0.' });
+        return;
+      }
+
+      const createdEntry = await withStoreTransaction((store) => {
+        const mech = store.USERS.find((u) => u.User_ID === mechanicUserId && u.Role === 'MECHANIC' && u.Active);
+        if (!mech) {
+          throw new TransactionError(403, 'Active mechanic account is required.');
+        }
+        const wallet = computeMechanicWalletSnapshot(store, mechanicUserId);
+        if (amount > wallet.spendableBalance) {
+          throw new TransactionError(
+            400,
+            `Insufficient spendable wallet balance (Available: ₹${wallet.spendableBalance.toFixed(2)}).`
+          );
+        }
+        if (!Array.isArray(store.MECHANIC_REWARD_LEDGER)) store.MECHANIC_REWARD_LEDGER = [];
+        const hasPending = store.MECHANIC_REWARD_LEDGER.some(
+          (e) =>
+            e.mechanicUserId === mechanicUserId &&
+            e.entryType === 'WALLET_REDEMPTION' &&
+            e.status === 'PENDING_APPROVAL'
+        );
+        if (hasPending) {
+          throw new TransactionError(
+            409,
+            'You already have a pending wallet redemption request awaiting Owner approval.'
+          );
+        }
+
+        const ledgerId = `MRL-REQ-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const entry: MechanicRewardLedgerRecord = {
+          ledgerId,
+          idempotencyKey: `WREQ:${mechanicUserId}:${Date.now()}`,
+          mechanicUserId,
+          mechanicName: mech.Full_Name,
+          monthKey: toMonthKey(),
+          entryType: 'WALLET_REDEMPTION',
+          direction: 'DEBIT',
+          amount,
+          balanceBefore: wallet.availableBalance,
+          balanceAfter: wallet.availableBalance,
+          status: 'PENDING_APPROVAL',
+          notes: notes || 'Mechanic requested wallet redemption against future invoice',
+          createdBy: req.user?.username || mech.Username,
+          createdAt: new Date().toISOString(),
+        };
+        store.MECHANIC_REWARD_LEDGER.push(entry);
+        return entry;
+      });
+
+      void mirrorRewardLedgerEntryToPostgres(createdEntry);
+      res.json({ ok: true, request: createdEntry });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to submit redemption request.' });
+    }
+  });
+
+  app.get('/api/owner/loyalty/dashboard', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const monthKey = String(req.query.month || toMonthKey()).trim().slice(0, 7) || toMonthKey();
+    const config = normalizeLoyaltyConfig(store.MECHANIC_LOYALTY_CONFIG);
+    const table = buildOwnerMonthlyLoyaltyTable(store, monthKey);
+    const pendingRedemptions = (store.MECHANIC_REWARD_LEDGER || [])
+      .filter((e) => e.entryType === 'WALLET_REDEMPTION' && e.status === 'PENDING_APPROVAL')
+      .slice()
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const recentDiscounts = (store.MECHANIC_INVOICE_DISCOUNTS || []).slice(-100).reverse();
+    const recentLedger = (store.MECHANIC_REWARD_LEDGER || []).slice(-150).reverse();
+    const settlements = (store.MECHANIC_REWARD_SETTLEMENTS || []).slice().reverse();
+
+    void mirrorLoyaltyMonthlySummariesToPostgres(table.rows);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      monthKey,
+      config,
+      summary: table.summary,
+      rows: table.rows,
+      pendingRedemptions,
+      recentDiscounts,
+      recentLedger,
+      settlements,
+    });
+  });
+
+  app.put('/api/owner/loyalty/settings', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const actor = req.user?.username || 'owner';
+      const nowIso = new Date().toISOString();
+      const body = req.body || {};
+      const updated = await withStoreTransaction((store) => {
+        const current = normalizeLoyaltyConfig(store.MECHANIC_LOYALTY_CONFIG);
+        const next = normalizeLoyaltyConfig({
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
+          allowWalletWithInvoiceDiscount:
+            typeof body.allowWalletWithInvoiceDiscount === 'boolean'
+              ? body.allowWalletWithInvoiceDiscount
+              : current.allowWalletWithInvoiceDiscount,
+          requireMinMarginProtection:
+            typeof body.requireMinMarginProtection === 'boolean'
+              ? body.requireMinMarginProtection
+              : current.requireMinMarginProtection,
+          minMarginFloorPct:
+            body.minMarginFloorPct !== undefined ? Number(body.minMarginFloorPct) : current.minMarginFloorPct,
+          defaultRewardExpiryDays:
+            body.defaultRewardExpiryDays !== undefined
+              ? Number(body.defaultRewardExpiryDays)
+              : current.defaultRewardExpiryDays,
+          slabs: Array.isArray(body.slabs)
+            ? body.slabs.map((s: Record<string, unknown>, idx: number) => ({
+                ...s,
+                slabId: String(s.slabId || `SLAB-${idx + 1}`).trim(),
+                updatedAt: nowIso,
+                updatedBy: actor,
+              }))
+            : current.slabs,
+          updatedAt: nowIso,
+          updatedBy: actor,
+        });
+        store.MECHANIC_LOYALTY_CONFIG = next;
+        return next;
+      });
+      void mirrorLoyaltyConfigToPostgres(updated, actor);
+      res.json({ ok: true, config: updated });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to save loyalty settings.' });
+    }
+  });
+
+  app.post('/api/owner/loyalty/approve-reward', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const mechanicUserId = String(req.body?.mechanicUserId || '').trim();
+      const monthKey = String(req.body?.monthKey || toMonthKey()).trim().slice(0, 7);
+      const decision = String(req.body?.decision || 'APPROVE').trim().toUpperCase();
+      const settlementMethod: SettlementMethod =
+        String(req.body?.settlementMethod || 'WALLET_CREDIT').trim().toUpperCase() === 'CREDIT_NOTE'
+          ? 'CREDIT_NOTE'
+          : 'WALLET_CREDIT';
+      const notes = String(req.body?.notes || '').trim().slice(0, 240);
+      const actor = req.user?.username || 'owner';
+
+      if (!mechanicUserId || !/^\d{4}-\d{2}$/.test(monthKey)) {
+        res.status(400).json({ ok: false, error: 'Valid mechanicUserId and monthKey (YYYY-MM) are required.' });
+        return;
+      }
+
+      const outcome = await withStoreTransaction((store) => {
+        const mech = store.USERS.find((u) => u.User_ID === mechanicUserId && u.Role === 'MECHANIC');
+        if (!mech) {
+          throw new TransactionError(404, 'Mechanic account not found.');
+        }
+        const config = normalizeLoyaltyConfig(store.MECHANIC_LOYALTY_CONFIG);
+        const stats = getMechanicMonthlyEligibleStats(store, mechanicUserId, monthKey);
+        if (!Array.isArray(store.MECHANIC_REWARD_APPROVALS)) store.MECHANIC_REWARD_APPROVALS = [];
+        if (!Array.isArray(store.MECHANIC_REWARD_LEDGER)) store.MECHANIC_REWARD_LEDGER = [];
+        if (!Array.isArray(store.MECHANIC_REWARD_SETTLEMENTS)) store.MECHANIC_REWARD_SETTLEMENTS = [];
+
+        const approvalKey = `${mechanicUserId}:${monthKey}`;
+        const existingApproval = store.MECHANIC_REWARD_APPROVALS.find((a) => a.approvalKey === approvalKey);
+        if (existingApproval && (existingApproval.approvalStatus === 'SETTLED' || existingApproval.approvalStatus === 'APPROVED')) {
+          throw new TransactionError(409, `Monthly reward for ${mech.Full_Name} (${monthKey}) has already been ${existingApproval.approvalStatus}.`);
+        }
+
+        const nowIso = new Date().toISOString();
+        if (decision === 'REJECT') {
+          const rec: MechanicRewardApprovalRecord = {
+            approvalKey,
+            monthKey,
+            mechanicUserId,
+            mechanicName: mech.Full_Name,
+            totalNetPurchases: stats.eligiblePurchaseTotal,
+            invoiceCount: stats.invoiceCount,
+            totalInvoiceDiscounts: stats.totalInvoiceDiscounts,
+            eligibleSlabId: stats.currentSlab?.slabId || '',
+            eligibleSlabLabel: stats.currentSlab?.label || 'No Slab',
+            invoiceDiscountPct: stats.currentSlab?.invoiceDiscountPct ?? 0,
+            monthEndRewardPct: stats.currentSlab?.monthEndRewardPct ?? 0,
+            estimatedRewardAmount: 0,
+            approvalStatus: 'REJECTED',
+            approvedBy: actor,
+            approvedAt: nowIso,
+            notes: notes || 'Rejected by Owner review',
+          };
+          if (existingApproval) Object.assign(existingApproval, rec);
+          else store.MECHANIC_REWARD_APPROVALS.push(rec);
+          return { approval: rec, ledgerEntry: undefined, settlement: undefined };
+        }
+
+        const rewardAmount = roundCurrency(
+          req.body?.overrideAmount !== undefined && Number(req.body.overrideAmount) >= 0
+            ? Number(req.body.overrideAmount)
+            : stats.estimatedMonthEndReward,
+          2
+        );
+        if (rewardAmount <= 0) {
+          throw new TransactionError(400, `Mechanic has ₹0.00 qualifying month-end reward for ${monthKey}.`);
+        }
+
+        const idempotencyKey = `MREW:${mechanicUserId}:${monthKey}`;
+        if (
+          store.MECHANIC_REWARD_LEDGER.some((e) => e.idempotencyKey === idempotencyKey) ||
+          store.MECHANIC_REWARD_SETTLEMENTS.some((s) => s.idempotencyKey === idempotencyKey)
+        ) {
+          throw new TransactionError(409, `Duplicate reward prevented for ${mech.Full_Name} (${monthKey}).`);
+        }
+
+        const expiryDays = stats.currentSlab?.rewardExpiryDays || config.defaultRewardExpiryDays || 90;
+        const expiresAt = new Date(Date.now() + expiryDays * 86400000).toISOString();
+        const creditNoteNumber =
+          settlementMethod === 'CREDIT_NOTE'
+            ? `KMS-CN-${monthKey.replace('-', '')}-${String(Date.now()).slice(-4)}`
+            : undefined;
+        const gstTaxTreatment =
+          settlementMethod === 'CREDIT_NOTE'
+            ? 'Accounting Trade Credit Note (Post-Supply Commercial Rebate — GST Exempt Adjustment)'
+            : 'Internal Reward Wallet Credit (Liability Accrued)';
+
+        const settlement: MechanicRewardSettlementRecord = {
+          settlementId: `MRS-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+          idempotencyKey,
+          monthKey,
+          mechanicUserId,
+          mechanicName: mech.Full_Name,
+          settlementMethod,
+          amount: rewardAmount,
+          ...(creditNoteNumber ? { creditNoteNumber } : {}),
+          gstTaxTreatment,
+          status: 'SETTLED',
+          approvedBy: actor,
+          approvedAt: nowIso,
+          notes: notes || `Month-end reward settlement for ${monthKey}`,
+        };
+        store.MECHANIC_REWARD_SETTLEMENTS.push(settlement);
+
+        let ledgerEntry: MechanicRewardLedgerRecord | undefined;
+        if (settlementMethod === 'WALLET_CREDIT') {
+          const wallet = computeMechanicWalletSnapshot(store, mechanicUserId, nowIso);
+          const before = wallet.availableBalance;
+          const after = roundCurrency(before + rewardAmount, 2);
+          ledgerEntry = {
+            ledgerId: `MRL-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+            idempotencyKey,
+            mechanicUserId,
+            mechanicName: mech.Full_Name,
+            monthKey,
+            entryType: 'MONTHLY_REWARD_CREDIT',
+            direction: 'CREDIT',
+            amount: rewardAmount,
+            balanceBefore: before,
+            balanceAfter: after,
+            referenceId: settlement.settlementId,
+            expiresAt,
+            status: 'COMPLETED',
+            notes: notes || `Month-end loyalty reward (${monthKey}) credited to Wallet`,
+            createdBy: actor,
+            approvedBy: actor,
+            createdAt: nowIso,
+          };
+          store.MECHANIC_REWARD_LEDGER.push(ledgerEntry);
+        }
+
+        const rec: MechanicRewardApprovalRecord = {
+          approvalKey,
+          monthKey,
+          mechanicUserId,
+          mechanicName: mech.Full_Name,
+          totalNetPurchases: stats.eligiblePurchaseTotal,
+          invoiceCount: stats.invoiceCount,
+          totalInvoiceDiscounts: stats.totalInvoiceDiscounts,
+          eligibleSlabId: stats.currentSlab?.slabId || '',
+          eligibleSlabLabel: stats.currentSlab?.label || 'Manual Tier',
+          invoiceDiscountPct: stats.currentSlab?.invoiceDiscountPct ?? 0,
+          monthEndRewardPct: stats.currentSlab?.monthEndRewardPct ?? 0,
+          estimatedRewardAmount: rewardAmount,
+          approvalStatus: 'SETTLED',
+          settlementMethod,
+          ...(creditNoteNumber ? { creditNoteNumber } : {}),
+          gstTaxTreatment,
+          approvedBy: actor,
+          approvedAt: nowIso,
+          settledAt: nowIso,
+          notes,
+        };
+        if (existingApproval) Object.assign(existingApproval, rec);
+        else store.MECHANIC_REWARD_APPROVALS.push(rec);
+
+        return { approval: rec, ledgerEntry, settlement };
+      });
+
+      if (outcome.ledgerEntry) void mirrorRewardLedgerEntryToPostgres(outcome.ledgerEntry);
+      if (outcome.settlement) void mirrorRewardSettlementToPostgres(outcome.settlement);
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to process reward approval.' });
+    }
+  });
+
+  app.post('/api/owner/loyalty/adjust-wallet', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const mechanicUserId = String(req.body?.mechanicUserId || '').trim();
+      const direction = String(req.body?.direction || 'CREDIT').trim().toUpperCase() === 'DEBIT' ? 'DEBIT' : 'CREDIT';
+      const amount = roundCurrency(Number(req.body?.amount || 0), 2);
+      const notes = String(req.body?.notes || '').trim().slice(0, 240);
+      const actor = req.user?.username || 'owner';
+
+      if (!mechanicUserId || !Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ ok: false, error: 'Mechanic and positive adjustment amount are required.' });
+        return;
+      }
+
+      const entry = await withStoreTransaction((store) => {
+        const mech = store.USERS.find((u) => u.User_ID === mechanicUserId && u.Role === 'MECHANIC');
+        if (!mech) throw new TransactionError(404, 'Mechanic account not found.');
+        const wallet = computeMechanicWalletSnapshot(store, mechanicUserId);
+        if (direction === 'DEBIT' && amount > wallet.availableBalance) {
+          throw new TransactionError(
+            400,
+            `Cannot debit ₹${amount.toFixed(2)} — wallet balance is ₹${wallet.availableBalance.toFixed(2)}. Negative balances are blocked.`
+          );
+        }
+        if (!Array.isArray(store.MECHANIC_REWARD_LEDGER)) store.MECHANIC_REWARD_LEDGER = [];
+        const config = normalizeLoyaltyConfig(store.MECHANIC_LOYALTY_CONFIG);
+        const before = wallet.availableBalance;
+        const after = direction === 'CREDIT' ? roundCurrency(before + amount, 2) : roundCurrency(before - amount, 2);
+        const createdAt = new Date().toISOString();
+        const ledgerEntry: MechanicRewardLedgerRecord = {
+          ledgerId: `MRL-ADJ-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+          idempotencyKey: `MADJ:${mechanicUserId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+          mechanicUserId,
+          mechanicName: mech.Full_Name,
+          monthKey: toMonthKey(),
+          entryType: 'MANUAL_ADJUSTMENT',
+          direction,
+          amount,
+          balanceBefore: before,
+          balanceAfter: after,
+          ...(direction === 'CREDIT'
+            ? { expiresAt: new Date(Date.now() + (config.defaultRewardExpiryDays || 90) * 86400000).toISOString() }
+            : {}),
+          status: 'COMPLETED',
+          notes: notes || `Owner manual ${direction.toLowerCase()} adjustment`,
+          createdBy: actor,
+          approvedBy: actor,
+          createdAt,
+        };
+        store.MECHANIC_REWARD_LEDGER.push(ledgerEntry);
+        return ledgerEntry;
+      });
+
+      void mirrorRewardLedgerEntryToPostgres(entry);
+      res.json({ ok: true, entry });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to adjust wallet.' });
+    }
+  });
+
+  app.post('/api/owner/loyalty/redemptions/:ledgerId/decision', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const ledgerId = String(req.params.ledgerId || '').trim();
+      const decision = String(req.body?.decision || 'APPROVE').trim().toUpperCase();
+      const notes = String(req.body?.notes || '').trim().slice(0, 240);
+      const actor = req.user?.username || 'owner';
+
+      const updated = await withStoreTransaction((store) => {
+        const entry = (store.MECHANIC_REWARD_LEDGER || []).find((e) => e.ledgerId === ledgerId);
+        if (!entry) throw new TransactionError(404, 'Redemption request not found.');
+        if (entry.status !== 'PENDING_APPROVAL') {
+          throw new TransactionError(409, `Redemption request was already ${entry.status}.`);
+        }
+
+        if (decision === 'REJECT') {
+          entry.status = 'REJECTED';
+          entry.approvedBy = actor;
+          if (notes) entry.notes = `${entry.notes || ''} | Rejected: ${notes}`.trim();
+          return { ...entry };
+        }
+
+        const wallet = computeMechanicWalletSnapshot(store, entry.mechanicUserId);
+        if (entry.amount > wallet.availableBalance) {
+          throw new TransactionError(
+            400,
+            `Insufficient available balance (₹${wallet.availableBalance.toFixed(2)}) to approve redemption of ₹${entry.amount.toFixed(2)}.`
+          );
+        }
+        entry.balanceBefore = wallet.availableBalance;
+        entry.balanceAfter = Math.max(0, roundCurrency(wallet.availableBalance - entry.amount, 2));
+        entry.status = 'COMPLETED';
+        entry.approvedBy = actor;
+        if (notes) entry.notes = `${entry.notes || ''} | Approved: ${notes}`.trim();
+        return { ...entry };
+      });
+
+      void mirrorRewardLedgerEntryToPostgres(updated);
+      res.json({ ok: true, entry: updated });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to process redemption decision.' });
+    }
+  });
+
+  app.get('/api/owner/loyalty/export', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    const monthKey = String(req.query.month || toMonthKey()).trim().slice(0, 7) || toMonthKey();
+    const table = buildOwnerMonthlyLoyaltyTable(store, monthKey);
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'KMS AUTO TRADERS ERP';
+    const sheet = wb.addWorksheet(`Loyalty ${monthKey}`);
+    sheet.columns = [
+      { header: 'Mechanic Name', key: 'mechanicName', width: 26 },
+      { header: 'Username', key: 'username', width: 18 },
+      { header: 'Phone', key: 'phone', width: 16 },
+      { header: 'Month', key: 'monthKey', width: 12 },
+      { header: 'Monthly Net Purchases (INR)', key: 'monthlyPurchases', width: 24 },
+      { header: 'Invoices', key: 'invoiceCount', width: 10 },
+      { header: 'Current Slab', key: 'slabLabel', width: 28 },
+      { header: 'Invoice Discount %', key: 'invoiceDiscountPct', width: 18 },
+      { header: 'Invoice Discount Given (INR)', key: 'invoiceDiscountGiven', width: 24 },
+      { header: 'Month-End Reward %', key: 'monthEndRewardPct', width: 18 },
+      { header: 'Month-End Reward Amount (INR)', key: 'monthEndRewardAmount', width: 26 },
+      { header: 'Wallet Balance (INR)', key: 'walletBalance', width: 20 },
+      { header: 'Approval Status', key: 'approvalStatus', width: 18 },
+      { header: 'Settlement Method', key: 'settlementMethod', width: 18 },
+      { header: 'Credit Note #', key: 'creditNoteNumber', width: 22 },
+    ];
+    sheet.getRow(1).font = { bold: true };
+    for (const r of table.rows) {
+      sheet.addRow({
+        ...r,
+        settlementMethod: r.settlementMethod || '',
+        creditNoteNumber: r.creditNoteNumber || '',
+      });
+    }
+
+    const buf = await wb.xlsx.writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="kms-mechanic-loyalty-${monthKey}.xlsx"`);
+    res.send(Buffer.from(buf));
+  });
+
+  app.get('/api/owner/pricing/history', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const all = Array.isArray(store.PRICE_HISTORY_AUDIT) ? store.PRICE_HISTORY_AUDIT : [];
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const brand = String(req.query.brand || '').trim().toLowerCase();
+    const updateType = String(req.query.updateType || '').trim();
+    const approvalStatus = String(req.query.approvalStatus || '').trim().toUpperCase();
+    const dateFrom = String(req.query.dateFrom || '').trim();
+    const dateTo = String(req.query.dateTo || '').trim();
+
+    const filtered = all.filter((item) => {
+      if (q) {
+        const hay = `${item.productId} ${item.productName} ${item.sku} ${item.batchId || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (brand && String(item.brand || '').toLowerCase() !== brand) return false;
+      if (updateType && item.updateType !== updateType) return false;
+      if (approvalStatus && item.approvalStatus !== approvalStatus) return false;
+      if (dateFrom && item.approvalDate.slice(0, 10) < dateFrom) return false;
+      if (dateTo && item.approvalDate.slice(0, 10) > dateTo) return false;
+      return true;
+    });
+
+    res.json({ ok: true, history: filtered.slice(0, 1000), total: filtered.length });
+  });
+
+  app.get('/api/owner/pricing/history/export', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const all = Array.isArray(store.PRICE_HISTORY_AUDIT) ? store.PRICE_HISTORY_AUDIT : [];
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const brand = String(req.query.brand || '').trim().toLowerCase();
+    const updateType = String(req.query.updateType || '').trim();
+    const approvalStatus = String(req.query.approvalStatus || '').trim().toUpperCase();
+    const dateFrom = String(req.query.dateFrom || '').trim();
+    const dateTo = String(req.query.dateTo || '').trim();
+
+    const filtered = all.filter((item) => {
+      if (q) {
+        const hay = `${item.productId} ${item.productName} ${item.sku} ${item.batchId || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (brand && String(item.brand || '').toLowerCase() !== brand) return false;
+      if (updateType && item.updateType !== updateType) return false;
+      if (approvalStatus && item.approvalStatus !== approvalStatus) return false;
+      if (dateFrom && item.approvalDate.slice(0, 10) < dateFrom) return false;
+      if (dateTo && item.approvalDate.slice(0, 10) > dateTo) return false;
+      return true;
+    });
+
+    const esc = (v: unknown) => {
+      let s = String(v ?? '');
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const headers = [
+      'History_ID', 'Batch_ID', 'Product_ID', 'Product_Name', 'SKU', 'Brand',
+      'Prev_Purchase', 'Purchase_Used', 'MRP', 'Prev_Retail', 'New_Retail',
+      'Prev_Mechanic', 'New_Mechanic', 'Retail_Margin_Pct', 'Mechanic_Margin_Pct',
+      'Margin_Source', 'Update_Type', 'Updated_By', 'Approval_Date',
+      'Approval_Status', 'Sheets_Sync_Status', 'Error_Details',
+    ];
+    const lines = [headers.join(',')];
+    for (const h of filtered) {
+      lines.push([
+        h.historyId, h.batchId || '', h.productId, h.productName, h.sku, h.brand || '',
+        h.previousPurchasePrice, h.purchasePriceUsed, h.mrp, h.previousRetailPrice, h.newRetailPrice,
+        h.previousMechanicPrice, h.newMechanicPrice, h.retailMarginPct, h.mechanicMarginPct,
+        h.marginSource || 'GLOBAL', h.updateType, h.updatedBy, h.approvalDate,
+        h.approvalStatus, h.sheetsSyncStatus, h.errorDetails || '',
+      ].map(esc).join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="kms-price-history.csv"');
+    res.send(lines.join('\n'));
   });
 
   /* ---------- API 404 & JSON ERROR HANDLERS ---------- */

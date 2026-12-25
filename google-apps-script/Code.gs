@@ -14,7 +14,7 @@
  *   optional pagination, and execution-time monitoring).
  */
 
-var API_VERSION = '4.1';
+var API_VERSION = '4.2';
 var SAFE_EXECUTION_BUDGET_MS = 35000;
 var PRODUCTS_CACHE_TTL_SEC = 120;
 var PRODUCTS_CACHE_MAX_CHUNK_BYTES = 80000;
@@ -74,11 +74,28 @@ var READ_ONLY_POST_ACTIONS = {
   health: true,
   ping: true,
   testConnection: true,
+  diagnostics: true,
+  status: true,
+  version: true,
   authStatus: true,
+  checkOwnerPasswordStatus: true,
   login: true,
   mechanicLogin: true,
   verifySession: true,
   products: true,
+  getProducts: true,
+  getAllProducts: true,
+  product: true,
+  getProduct: true,
+  productDetails: true,
+  getProductDetails: true,
+  getProductBySku: true,
+  categories: true,
+  getCategories: true,
+  getProductCategories: true,
+  images: true,
+  productImages: true,
+  getProductImages: true,
   search: true,
   getCustomerProducts: true,
   getMechanicProducts: true,
@@ -91,7 +108,8 @@ var READ_ONLY_POST_ACTIONS = {
   getSettings: true,
   getOrders: true,
   getCustomerLedger: true,
-  getMechanicLedger: true
+  getMechanicLedger: true,
+  productImage: true
 };
 
 var CANONICAL_PRODUCT_HEADER_ALIASES = {
@@ -246,7 +264,9 @@ function getSpreadsheet_() {
     } catch (_) {}
   }
   if (!ss) {
-    throw new Error('Active Google Spreadsheet is unavailable.');
+    throw new Error(
+      'Active Google Spreadsheet is unavailable. Open your Google Sheet -> Extensions -> Apps Script to bind this script, or set Script Property SPREADSHEET_ID in Project Settings.'
+    );
   }
   ctx.spreadsheet = ss;
   return ss;
@@ -408,6 +428,14 @@ function parsePaginationInput_(req) {
     offset = (page - 1) * limit;
   }
   return { page: page, limit: limit, offset: offset };
+}
+
+function shouldOmitProductsPayload_(req) {
+  if (!req || typeof req !== 'object') return false;
+  if (req.metaOnly === true || String(req.metaOnly || '').trim().toLowerCase() === 'true') return true;
+  if (req.includeProducts === false || String(req.includeProducts || '').trim().toLowerCase() === 'false') return true;
+  if (req.limit !== undefined && String(req.limit).trim() !== '' && Number(req.limit) === 0) return true;
+  return false;
 }
 
 function paginateItems_(items, req) {
@@ -673,6 +701,76 @@ function setupSheets() {
 
 /* -------------------- HTTP ENTRYPOINTS -------------------- */
 
+function parsePostRequestBody_(e) {
+  var params = (e && e.parameter) || {};
+  var rawBody = (e && e.postData && typeof e.postData.contents === 'string') ? e.postData.contents : '';
+  var trimmed = rawBody.trim();
+
+  if (!trimmed) {
+    if (params.payload && typeof params.payload === 'string') {
+      try {
+        var fromParam = JSON.parse(params.payload);
+        if (fromParam && typeof fromParam === 'object') return fromParam;
+      } catch (_) {}
+    }
+    var outEmpty = {};
+    var pKeys = Object.keys(params);
+    for (var pk = 0; pk < pKeys.length; pk++) {
+      outEmpty[pKeys[pk]] = params[pKeys[pk]];
+    }
+    return outEmpty;
+  }
+
+  try {
+    var parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      return parsed;
+    }
+    throw new Error('Request body must be a JSON object.');
+  } catch (jsonErr) {
+    var postType = String((e && e.postData && e.postData.type) || '').toLowerCase();
+    var looksForm = postType.indexOf('application/x-www-form-urlencoded') !== -1 ||
+      (trimmed.indexOf('=') !== -1 && trimmed.charAt(0) !== '{' && trimmed.charAt(0) !== '[');
+    if (looksForm) {
+      var formObj = {};
+      var pairs = trimmed.split('&');
+      for (var i = 0; i < pairs.length; i++) {
+        var pair = pairs[i];
+        if (!pair) continue;
+        var eqIdx = pair.indexOf('=');
+        var rawK = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+        var rawV = eqIdx === -1 ? '' : pair.slice(eqIdx + 1);
+        var k = decodeURIComponent(rawK.replace(/\+/g, ' '));
+        var v = decodeURIComponent(rawV.replace(/\+/g, ' '));
+        formObj[k] = v;
+      }
+      if (formObj.payload) {
+        try {
+          var nested = JSON.parse(formObj.payload);
+          if (nested && typeof nested === 'object') return nested;
+        } catch (_) {}
+      }
+      return formObj;
+    }
+    throw jsonErr;
+  }
+}
+
+function dispatchProductListAction_(token, req, fallbackQuery) {
+  var q = String((req && (req.q || req.query)) || fallbackQuery || '').trim();
+  if (token) {
+    var authPayload = verifyToken(token, ['OWNER', 'MECHANIC']);
+    if (String(authPayload.role).toUpperCase() === 'OWNER') {
+      return handleOwnerProducts(token, req);
+    }
+    return handleMechanicProducts(token, req);
+  }
+  if (typeof handleApiProducts === 'function') {
+    return handleApiProducts(q, req);
+  }
+  return attachTimingMeta_({ ok: false, success: false, error: 'Products API handler not found.' });
+}
+
 function doGet(e) {
   var sendJson = function (payload) {
     if (typeof jsonResponse === 'function') {
@@ -693,96 +791,109 @@ function doGet(e) {
   var params = (e && e.parameter) || {};
   var page = String(params.page || '').trim().toLowerCase();
   var action = String(params.action || '').trim();
-  var monitor = resetExecutionContext_('GET:' + (action || page || 'index'), Date.now());
+  var format = String(params.format || '').trim().toLowerCase();
+  resetExecutionContext_('GET:' + (action || page || 'health'), Date.now());
 
   try {
     var apiVersion = typeof API_VERSION !== 'undefined' ? API_VERSION : '4.1';
 
-    // 1. Preserve API routing (?page=api&action=health and ?action=health, products, search, authStatus)
-    if (action === 'health' || (page === 'api' && action === 'health')) {
+    // 1. Explicit HTML portal routing only when requested
+    if (!action) {
+      if (page === 'mechanic') {
+        return serveHtmlPage('Mechanic', 'KMS AUTO TRADERS — Mechanic Login');
+      }
+      if (page === 'mechanic-import') {
+        return serveHtmlPage('MechanicPriceImport', 'KMS AUTO TRADERS — Mechanic Price Import');
+      }
+      if (page === 'index' || page === 'ui' || format === 'html') {
+        try {
+          return serveHtmlPage('Index', 'KMS AUTO TRADERS');
+        } catch (indexErr) {
+          return HtmlService.createHtmlOutput(
+            '<!doctype html><html><head><title>KMS AUTO TRADERS</title>' +
+            '<meta name="viewport" content="width=device-width,initial-scale=1"></head>' +
+            '<body style="font-family:system-ui,sans-serif;padding:24px;max-width:600px;margin:auto;color:#0f172a">' +
+            '<h1 style="margin:0 0 8px">KMS AUTO TRADERS</h1>' +
+            '<p style="color:#475569;margin:0 0 16px">Apps Script API v' + apiVersion + ' is deployed.</p>' +
+            '<ul style="color:#334155;font-size:14px;line-height:1.8">' +
+            '<li><code>?page=api&amp;action=health</code> — API health check (JSON)</li>' +
+            '<li><code>?page=api&amp;action=products</code> — Read active products (JSON)</li>' +
+            '<li><code>?page=api&amp;action=product&amp;sku=SKU</code> — Product details by SKU or Product_ID (JSON)</li>' +
+            '<li><code>?page=api&amp;action=categories</code> — Product categories (JSON)</li>' +
+            '<li><code>?page=api&amp;action=productImages</code> — Product image URLs (JSON)</li>' +
+            '<li><code>?page=api&amp;action=search&amp;q=TERM</code> — Search products (JSON)</li>' +
+            '</ul></body></html>'
+          );
+        }
+      }
+    }
+
+    // 2. Connection health check (also default JSON response for bare /exec or ?page=api)
+    if (!action || action === 'health' || action === 'ping' || action === 'testConnection') {
       return sendJson(attachTimingMeta_({
         ok: true,
         success: true,
-        message: 'KMS AUTO TRADERS API connected',
+        message: 'KMS Google Sheets API Connected',
         version: apiVersion
       }));
     }
-    if (action === 'products' || (page === 'api' && action === 'products')) {
-      var getToken = String(params.token || '').trim();
-      if (getToken) {
-        var authPayload = verifyToken(getToken, ['OWNER', 'MECHANIC']);
-        if (String(authPayload.role).toUpperCase() === 'OWNER') {
-          return sendJson(handleOwnerProducts(getToken, params));
-        }
-        return sendJson(handleMechanicProducts(getToken, params));
-      }
-      if (typeof handleApiProducts === 'function') {
-        return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
-      }
-      return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Products API handler not found.' }));
+    if (action === 'diagnostics' || action === 'status' || action === 'version') {
+      return sendJson(handleDiagnostics());
+    }
+
+    var getToken = String(params.token || '').trim();
+
+    if (action === 'products' || action === 'getProducts' || action === 'getAllProducts') {
+      return sendJson(dispatchProductListAction_(getToken, params, params.q || params.query || ''));
+    }
+    if (action === 'product' || action === 'getProduct' || action === 'productDetails' || action === 'getProductDetails' || action === 'getProductBySku') {
+      return sendJson(handleGetProductDetails(getToken, params));
+    }
+    if (action === 'categories' || action === 'getCategories' || action === 'getProductCategories') {
+      return sendJson(handleGetCategories(params));
+    }
+    if (action === 'images' || action === 'productImages' || action === 'getProductImages') {
+      return sendJson(handleGetProductImages(params));
     }
     if (action === 'getOwnerDashboard') {
-      return sendJson(handleOwnerDashboard(String(params.token || '').trim(), params));
+      return sendJson(handleOwnerDashboard(getToken, params));
     }
     if (action === 'getOwnerProducts') {
-      return sendJson(handleOwnerProducts(String(params.token || '').trim(), params));
+      return sendJson(handleOwnerProducts(getToken, params));
     }
     if (action === 'getMechanicProducts') {
-      return sendJson(handleMechanicProducts(String(params.token || '').trim(), params));
+      return sendJson(handleMechanicProducts(getToken, params));
     }
     if (action === 'getCustomerProducts') {
       return sendJson(handleCustomerProducts(params));
     }
     if (action === 'getOrders') {
-      return sendJson(handleGetOrders(String(params.token || '').trim()));
+      return sendJson(handleGetOrders(getToken));
     }
-    if (action === 'search' || (page === 'api' && action === 'search')) {
+    if (action === 'search') {
       if (typeof handleApiProducts === 'function') {
         return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
       }
       return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Search API handler not found.' }));
     }
-    if (action === 'authStatus' || (page === 'api' && action === 'authStatus')) {
+    if (action === 'productImage') {
+      if (!(params.id || params.fileId) && (params.sku || params.SKU || params.productId || params.Product_ID)) {
+        return sendJson(handleGetProductImages(params));
+      }
+      return sendJson(handleProductImage(params));
+    }
+    if (action === 'authStatus') {
       if (typeof handleAuthStatus === 'function') {
         return sendJson(handleAuthStatus());
       }
       return sendJson(attachTimingMeta_({ ok: false, success: false, error: 'Auth status handler not found.' }));
     }
-    if (page === 'api') {
-      return sendJson(attachTimingMeta_({
-        ok: false,
-        success: false,
-        error: 'Invalid API action: ' + action
-      }));
-    }
 
-    // 2. Page routing (?page=mechanic, ?page=mechanic-import, and /exec -> Index.html)
-    if (page === 'mechanic') {
-      return serveHtmlPage('Mechanic', 'KMS AUTO TRADERS — Mechanic Login');
-    }
-    if (page === 'mechanic-import') {
-      return serveHtmlPage('MechanicPriceImport', 'KMS AUTO TRADERS — Mechanic Price Import');
-    }
-
-    // Preserve Customer homepage routing (/exec -> Index.html)
-    try {
-      return serveHtmlPage('Index', 'KMS AUTO TRADERS');
-    } catch (indexErr) {
-      return HtmlService.createHtmlOutput(
-        '<!doctype html><html><head><title>KMS AUTO TRADERS</title>' +
-        '<meta name="viewport" content="width=device-width,initial-scale=1"></head>' +
-        '<body style="font-family:system-ui,sans-serif;padding:24px;max-width:600px;margin:auto;color:#0f172a">' +
-        '<h1 style="margin:0 0 8px">KMS AUTO TRADERS</h1>' +
-        '<p style="color:#475569;margin:0 0 16px">Apps Script API v' + apiVersion + ' is deployed.</p>' +
-        '<ul style="color:#334155;font-size:14px;line-height:1.8">' +
-        '<li><code>?page=api&amp;action=health</code> — API health check (JSON)</li>' +
-        '<li><code>?page=api&amp;action=products</code> — Read active products (JSON)</li>' +
-        '<li><code>?page=api&amp;action=search&amp;q=TERM</code> — Search products (JSON)</li>' +
-        '<li><code>?page=mechanic</code> — Mechanic Login (<code>Mechanic.html</code>)</li>' +
-        '<li><code>?page=mechanic-import</code> — Mechanic Price Import (<code>MechanicPriceImport.html</code>)</li>' +
-        '</ul></body></html>'
-      );
-    }
+    return sendJson(attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Invalid API action: ' + action
+    }));
   } catch (err) {
     return sendJson(attachTimingMeta_({
       ok: false,
@@ -798,13 +909,12 @@ function doPost(e) {
   var lockAcquired = false;
 
   try {
-    var rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     var body;
     try {
-      body = JSON.parse(rawBody);
+      body = parsePostRequestBody_(e);
     } catch (parseErr) {
       resetExecutionContext_('POST:invalid_json', startedAt);
-      return jsonResponse(attachTimingMeta_({ ok: false, error: 'Invalid JSON request body.' }));
+      return jsonResponse(attachTimingMeta_({ ok: false, success: false, error: 'Invalid JSON request body.' }));
     }
 
     var params = (e && e.parameter) || {};
@@ -814,10 +924,11 @@ function doPost(e) {
 
     resetExecutionContext_('POST:' + (action || page || 'unknown'), startedAt);
 
-    if (page === 'api' && action === 'health') {
+    if (page === 'api' && (action === 'health' || action === 'ping' || action === 'testConnection')) {
       return jsonResponse(attachTimingMeta_({
         ok: true,
-        message: 'KMS AUTO TRADERS API connected',
+        success: true,
+        message: 'KMS Google Sheets API Connected',
         version: API_VERSION
       }));
     }
@@ -835,14 +946,27 @@ function doPost(e) {
       case 'health':
       case 'ping':
       case 'testConnection':
+        var ownerConfiguredVal = false;
+        try {
+          ownerConfiguredVal = Boolean(handleAuthStatus().ownerConfigured);
+        } catch (_) {}
         return jsonResponse(attachTimingMeta_({
           ok: true,
-          message: 'KMS AUTO TRADERS API connected',
+          success: true,
+          message: 'KMS Google Sheets API Connected',
           version: API_VERSION,
-          ownerConfigured: handleAuthStatus().ownerConfigured
+          ownerConfigured: ownerConfiguredVal
         }));
+      case 'diagnostics':
+      case 'status':
+      case 'version':
+        return jsonResponse(handleDiagnostics());
       case 'authStatus':
         return jsonResponse(handleAuthStatus());
+      case 'checkOwnerPasswordStatus':
+        return jsonResponse(handleCheckOwnerPasswordStatus(body));
+      case 'setupMissingOwnerPassword':
+        return jsonResponse(handleSetupMissingOwnerPassword(body));
       case 'claimOwner':
         return jsonResponse(handleClaimOwner(body));
       case 'login':
@@ -852,14 +976,23 @@ function doPost(e) {
       case 'verifySession':
         return jsonResponse(handleVerifySession(token, body));
       case 'products':
-        if (token) {
-          var postAuthPayload = verifyToken(token, ['OWNER', 'MECHANIC']);
-          if (String(postAuthPayload.role).toUpperCase() === 'OWNER') {
-            return jsonResponse(handleOwnerProducts(token, body));
-          }
-          return jsonResponse(handleMechanicProducts(token, body));
-        }
-        return jsonResponse(handleApiProducts('', body));
+      case 'getProducts':
+      case 'getAllProducts':
+        return jsonResponse(dispatchProductListAction_(token, body, params.q || params.query || ''));
+      case 'product':
+      case 'getProduct':
+      case 'productDetails':
+      case 'getProductDetails':
+      case 'getProductBySku':
+        return jsonResponse(handleGetProductDetails(token, body));
+      case 'categories':
+      case 'getCategories':
+      case 'getProductCategories':
+        return jsonResponse(handleGetCategories(body));
+      case 'images':
+      case 'productImages':
+      case 'getProductImages':
+        return jsonResponse(handleGetProductImages(body));
       case 'search':
         return jsonResponse(handleApiProducts(String((body && (body.q || body.query)) || params.q || ''), body));
       case 'getCustomerProducts':
@@ -877,12 +1010,19 @@ function doPost(e) {
         return jsonResponse(handleUpdateStock(token, body));
       case 'uploadProductImage':
         return jsonResponse(handleUploadProductImage(token, body));
+      case 'productImage':
+        if (!(body && (body.id || body.fileId)) && body && (body.sku || body.SKU || body.productId || body.Product_ID)) {
+          return jsonResponse(handleGetProductImages(body));
+        }
+        return jsonResponse(handleProductImage(body));
       case 'syncProductsBatch':
         return jsonResponse(handleSyncProductsBatch(token, body));
       case 'updateProductsCategoryBatch':
         return jsonResponse(handleUpdateProductsCategoryBatch(token, body));
       case 'updateMechanicPricesBatch':
         return jsonResponse(handleUpdateMechanicPricesBatch(token, body));
+      case 'updatePricesBatch':
+        return jsonResponse(handleUpdatePricesBatch(token, body));
       case 'deleteProduct':
         return jsonResponse(handleDeleteProduct(token, body));
       case 'recordPurchase':
@@ -916,10 +1056,10 @@ function doPost(e) {
       case 'updateOrderStatus':
         return jsonResponse(handleUpdateOrderStatus(token, body));
       default:
-        return jsonResponse(attachTimingMeta_({ ok: false, error: 'Invalid API action: ' + action }));
+        return jsonResponse(attachTimingMeta_({ ok: false, success: false, error: 'Invalid API action: ' + action }));
     }
   } catch (err) {
-    return jsonResponse(attachTimingMeta_({ ok: false, error: err && err.message ? err.message : String(err) }));
+    return jsonResponse(attachTimingMeta_({ ok: false, success: false, error: err && err.message ? err.message : String(err) }));
   } finally {
     if (lock && lockAcquired) {
       try { lock.releaseLock(); } catch (_) {}
@@ -1001,6 +1141,64 @@ function verifyToken(token, allowedRoles) {
     throw new Error('Access denied for role: ' + tokenRole);
   }
   return payload;
+}
+
+function handleDiagnostics() {
+  var mon = createExecMonitor_('diagnostics');
+  var spreadsheetConnected = false;
+  var sheetsPresent = [];
+  var activeProductsCount = 0;
+  var sheetError = '';
+
+  try {
+    var ss = getSpreadsheet_();
+    spreadsheetConnected = Boolean(ss);
+    if (ss && typeof ss.getSheets === 'function') {
+      var allSheets = ss.getSheets();
+      for (var i = 0; i < allSheets.length; i++) {
+        sheetsPresent.push(String(allSheets[i].getName() || ''));
+      }
+    }
+    var rows = readSheetObjects(SHEETS.PRODUCTS);
+    for (var j = 0; j < rows.length; j++) {
+      if (String(rows[j].Status || 'ACTIVE').toUpperCase() !== 'INACTIVE') {
+        activeProductsCount++;
+      }
+    }
+  } catch (err) {
+    sheetError = err && err.message ? err.message : String(err);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    message: 'KMS Google Sheets API Connected',
+    apiStatus: spreadsheetConnected ? 'ONLINE' : 'SPREADSHEET_UNAVAILABLE',
+    version: typeof API_VERSION !== 'undefined' ? API_VERSION : '4.1',
+    handlers: {
+      doGet: true,
+      doPost: true
+    },
+    spreadsheetConnected: spreadsheetConnected,
+    sheetsPresent: sheetsPresent,
+    activeProductsCount: activeProductsCount,
+    sheetError: sheetError || undefined,
+    endpoints: [
+      'health',
+      'ping',
+      'diagnostics',
+      'products',
+      'getAllProducts',
+      'product',
+      'categories',
+      'productImages',
+      'getCustomerProducts',
+      'getMechanicProducts',
+      'getOwnerProducts',
+      'getOwnerDashboard'
+    ],
+    timestamp: new Date().toISOString()
+  }, mon);
 }
 
 function handleAuthStatus() {
@@ -1197,6 +1395,301 @@ function handleVerifySession(token, body) {
   }, mon);
 }
 
+/* -------------------- ONE-TIME MISSING OWNER PASSWORD SETUP -------------------- */
+
+function findOwnerRowsForRecovery_(usernameInput) {
+  var needle = String(usernameInput || '').trim().toLowerCase();
+  var needleDigits = needle.replace(/\D/g, '');
+  var bundle = readSheetDataBundle_(SHEETS.USERS, { bypassCache: true });
+  var headers = bundle.headers || [];
+  var saltCol = findHeaderColNumber_(headers, 'Salt');
+  var hashCol = findHeaderColNumber_(headers, 'Password_Hash');
+  var rows = bundle.objects || [];
+  var matches = [];
+
+  for (var i = 0; i < rows.length; i++) {
+    var u = rows[i];
+    var role = String(u.Role || '').trim().toUpperCase();
+    var uName = String(u.Username || '').trim().toLowerCase();
+    var uPhoneDigits = String(u.Phone || '').replace(/\D/g, '');
+    var idMatches = Boolean(needle && uName === needle) ||
+      Boolean(needleDigits.length >= 7 && uPhoneDigits.length >= 7 && uPhoneDigits.slice(-10) === needleDigits.slice(-10));
+    if (idMatches) {
+      matches.push({ row: u, role: role });
+    }
+  }
+
+  return {
+    sheet: bundle.sheet,
+    saltCol: saltCol,
+    hashCol: hashCol,
+    matches: matches
+  };
+}
+
+function handleCheckOwnerPasswordStatus(body) {
+  var mon = createExecMonitor_('checkOwnerPasswordStatus');
+  var usernameInput = String((body && body.username) || '').trim();
+  if (!usernameInput) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Enter the existing Owner Username (or 10-digit Phone) from the USERS sheet.'
+    }, mon);
+  }
+
+  var lookup = findOwnerRowsForRecovery_(usernameInput);
+  if (lookup.saltCol <= 0 || lookup.hashCol <= 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'USERS sheet is missing required Salt or Password_Hash column headers.'
+    }, mon);
+  }
+
+  var ownerMatches = lookup.matches.filter(function (m) { return m.role === 'OWNER'; });
+  if (lookup.matches.length === 0) {
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      version: API_VERSION,
+      found: false,
+      setupEligible: false,
+      saltPopulated: false,
+      hashPopulated: false,
+      message: 'No matching row found in USERS sheet. Check exact Username or 10-digit Phone.'
+    }, mon);
+  }
+  if (ownerMatches.length === 0) {
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      version: API_VERSION,
+      found: true,
+      role: lookup.matches[0].role || 'UNKNOWN',
+      active: isSheetUserActive_(lookup.matches[0].row.Active),
+      setupEligible: false,
+      saltPopulated: false,
+      hashPopulated: false,
+      message: 'Matched account is not an OWNER row. Recovery applies ONLY to existing OWNER accounts.'
+    }, mon);
+  }
+  if (ownerMatches.length > 1) {
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      version: API_VERSION,
+      found: true,
+      duplicateOwnerCount: ownerMatches.length,
+      setupEligible: false,
+      saltPopulated: false,
+      hashPopulated: false,
+      message: 'Multiple matching OWNER rows found in USERS sheet. Resolve duplicates before setup.'
+    }, mon);
+  }
+
+  var target = ownerMatches[0].row;
+  var active = isSheetUserActive_(target.Active);
+  var saltVal = String(target.Salt || '').trim();
+  var hashVal = String(target.Password_Hash || '').trim();
+  var saltPopulated = saltVal.length > 0;
+  var hashPopulated = hashVal.length > 0;
+  var hashIsV42Base64 = hashVal.length === 44 && hashVal.slice(-1) === '=';
+  var setupEligible = active && (!saltPopulated || !hashPopulated);
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    found: true,
+    username: String(target.Username || '').trim().toLowerCase(),
+    role: 'OWNER',
+    active: active,
+    saltPopulated: saltPopulated,
+    hashPopulated: hashPopulated,
+    hashFormatValid: hashIsV42Base64,
+    setupEligible: setupEligible,
+    message: !active
+      ? 'OWNER row is inactive (Active must be TRUE in USERS sheet).'
+      : setupEligible
+        ? 'Eligible for one-time missing password setup (Salt and/or Password_Hash is empty).'
+        : 'Salt and Password_Hash are already populated. One-time setup is locked to protect existing credentials.'
+  }, mon);
+}
+
+function handleSetupMissingOwnerPassword(body) {
+  var mon = createExecMonitor_('setupMissingOwnerPassword');
+  var usernameInput = String((body && body.username) || '').trim();
+  var newPassword = String((body && (body.newPassword !== undefined ? body.newPassword : body.password)) || '');
+  var confirmAuthorized = Boolean(body && body.confirmAuthorized === true);
+
+  if (!confirmAuthorized) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Explicit Owner authorization (confirmAuthorized: true) is required before setting the password.'
+    }, mon);
+  }
+  if (!usernameInput) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Existing OWNER Username (or 10-digit Phone) is required.'
+    }, mon);
+  }
+  if (newPassword.length < 8) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'New password must be at least 8 characters long.'
+    }, mon);
+  }
+
+  var lookup = findOwnerRowsForRecovery_(usernameInput);
+  if (lookup.saltCol <= 0 || lookup.hashCol <= 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'USERS sheet is missing required Salt or Password_Hash column headers.'
+    }, mon);
+  }
+
+  var ownerMatches = lookup.matches.filter(function (m) { return m.role === 'OWNER'; });
+  if (lookup.matches.length === 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Existing OWNER row not found. No duplicate OWNER account will be created.'
+    }, mon);
+  }
+  if (ownerMatches.length === 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Access denied: matched account is not an OWNER row.'
+    }, mon);
+  }
+  if (ownerMatches.length > 1) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Multiple matching OWNER rows found. Resolve duplicates in USERS sheet first.'
+    }, mon);
+  }
+
+  var target = ownerMatches[0].row;
+  if (!isSheetUserActive_(target.Active)) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'This OWNER account is inactive (Active must be TRUE in USERS sheet).'
+    }, mon);
+  }
+
+  var existingSalt = String(target.Salt || '').trim();
+  var existingHash = String(target.Password_Hash || '').trim();
+  if (existingSalt.length > 0 && existingHash.length > 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Password recovery locked: Salt and Password_Hash are already populated on this OWNER row.'
+    }, mon);
+  }
+
+  var rowNum = target._rowNumber;
+  var newSalt = Utilities.getUuid();
+  var newHash = hashPassword(newPassword, newSalt);
+
+  // Update ONLY Salt and Password_Hash cells of the existing OWNER row
+  lookup.sheet.getRange(rowNum, lookup.saltCol, 1, 1).setValue(newSalt);
+  lookup.sheet.getRange(rowNum, lookup.hashCol, 1, 1).setValue(newHash);
+  SpreadsheetApp.flush();
+  invalidateSheetCache_(SHEETS.USERS);
+
+  // Read-back verification confirming ONLY that Salt and Password_Hash are populated (never expose values)
+  var readSalt = String(lookup.sheet.getRange(rowNum, lookup.saltCol, 1, 1).getValues()[0][0] || '').trim();
+  var readHash = String(lookup.sheet.getRange(rowNum, lookup.hashCol, 1, 1).getValues()[0][0] || '').trim();
+  var saltPopulated = readSalt.length > 0;
+  var hashPopulated = readHash.length > 0 && readHash.length === 44;
+
+  if (!saltPopulated || !hashPopulated) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      saltPopulated: saltPopulated,
+      hashPopulated: hashPopulated,
+      error: 'Read-back verification failed: Salt and/or Password_Hash were not populated properly.'
+    }, mon);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    verified: true,
+    passwordSet: true,
+    saltPopulated: true,
+    hashPopulated: true,
+    username: String(target.Username || '').trim().toLowerCase(),
+    role: 'OWNER',
+    message: 'Owner Salt and Password_Hash initialized and verified. Only those two cells were updated.'
+  }, mon);
+}
+
+/**
+ * Interactive one-time setup helper runnable directly from Google Sheets -> Extensions -> Apps Script.
+ * Uses native Spreadsheet UI prompts so no password is ever hardcoded in code or logged.
+ */
+function setupMissingOwnerPasswordFromEditor() {
+  var ui = SpreadsheetApp.getUi();
+  var userResp = ui.prompt(
+    'One-Time KMS Owner Password Setup',
+    'Enter the exact existing OWNER Username (or 10-digit Phone) from the USERS tab:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (userResp.getSelectedButton() !== ui.Button.OK) return;
+  var targetUser = String(userResp.getResponseText() || '').trim();
+
+  var status = handleCheckOwnerPasswordStatus({ username: targetUser });
+  if (!status.ok || !status.setupEligible) {
+    ui.alert('Setup Blocked', String(status.message || status.error || 'Account is not eligible for one-time setup.'), ui.ButtonSet.OK);
+    return;
+  }
+
+  var pwResp = ui.prompt(
+    'Enter New Owner Password',
+    'Set a new password (minimum 8 characters) for OWNER "@' + status.username + '". It will not be displayed or logged:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (pwResp.getSelectedButton() !== ui.Button.OK) return;
+  var newPw = String(pwResp.getResponseText() || '');
+  if (newPw.length < 8) {
+    ui.alert('Setup Blocked', 'Password must be at least 8 characters long.', ui.ButtonSet.OK);
+    return;
+  }
+
+  var confirmBtn = ui.alert(
+    'Explicit Owner Authorization',
+    'Confirm updating ONLY the empty Salt and Password_Hash cells on existing OWNER row "@' + status.username + '"?',
+    ui.ButtonSet.YES_NO
+  );
+  if (confirmBtn !== ui.Button.YES) return;
+
+  var result = handleSetupMissingOwnerPassword({
+    username: targetUser,
+    newPassword: newPw,
+    confirmAuthorized: true
+  });
+  ui.alert(
+    result.ok ? 'Setup Verified' : 'Setup Failed',
+    result.ok
+      ? 'Read-back verified: Salt and Password_Hash are now populated for OWNER "@' + result.username + '".'
+      : String(result.error || 'Setup failed.'),
+    ui.ButtonSet.OK
+  );
+}
+
 /* -------------------- ROLE-FILTERED & v3.x READ ENDPOINTS -------------------- */
 
 function computeAvailabilityStatus(currentStock, minStock, status) {
@@ -1247,7 +1740,7 @@ function handleApiProducts(searchQuery, req) {
     var mrp = Math.max(0, parseSheetNumericValue_(p.MRP) || 0);
     var retailNum = Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
     var status = String(p.Status || 'ACTIVE').toUpperCase();
-    var imageUrl = sanitizeImageUrl(p.Image_URL);
+    var imageUrl = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
     var isLow = stock <= minStock;
     out.push({
       Product_ID: pid || name,
@@ -1279,6 +1772,10 @@ function handleApiProducts(searchQuery, req) {
       minimum_stock: minStock,
       image_url: imageUrl
     });
+  }
+
+  if (shouldOmitProductsPayload_(req)) {
+    return attachTimingMeta_({ ok: true, success: true, version: API_VERSION, total: out.length, products: [] }, mon);
   }
 
   var paged = paginateItems_(out, req);
@@ -1321,7 +1818,7 @@ function handleCustomerProducts(body) {
     var mrp = Math.max(0, parseSheetNumericValue_(p.MRP) || 0);
     var retailPrice = Math.max(0, parseSheetNumericValue_(p.Retail_Price) || 0);
     var avail = computeAvailabilityStatus(stock, minStock, p.Status);
-    var img = sanitizeImageUrl(p.Image_URL);
+    var img = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
     out.push({
       productId: pid,
       productName: name,
@@ -1347,6 +1844,10 @@ function handleCustomerProducts(body) {
       availability_status: avail,
       image_url: img
     });
+  }
+
+  if (shouldOmitProductsPayload_(body)) {
+    return attachTimingMeta_({ ok: true, success: true, version: API_VERSION, total: out.length, products: [] }, mon);
   }
 
   var paged = paginateItems_(out, body);
@@ -1394,7 +1895,7 @@ function handleMechanicProducts(token, body) {
     var stock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Current_Stock) || 0));
     var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(p.Minimum_Stock) || 0));
     var avail = computeAvailabilityStatus(stock, minStock, p.Status);
-    var img = sanitizeImageUrl(p.Image_URL);
+    var img = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
     out.push({
       productId: pid,
       productName: name,
@@ -1427,8 +1928,282 @@ function handleMechanicProducts(token, body) {
     });
   }
 
+  if (shouldOmitProductsPayload_(body)) {
+    return attachTimingMeta_({ ok: true, success: true, version: API_VERSION, total: out.length, products: [] }, mon);
+  }
+
   var paged = paginateItems_(out, body);
   var resp = { ok: true, version: API_VERSION, total: paged.total, products: paged.items };
+  if (paged.pagination) {
+    resp.pagination = paged.pagination;
+  }
+  return attachTimingMeta_(resp, mon);
+}
+
+/**
+ * SINGLE PRODUCT DETAILS ENDPOINT:
+ * Fetch product details by SKU or Product_ID with strict role price isolation.
+ */
+function handleGetProductDetails(token, req) {
+  var mon = createExecMonitor_('handleGetProductDetails');
+  var callerRole = 'CUSTOMER';
+  if (token) {
+    var authPayload = verifyToken(token, ['OWNER', 'MECHANIC']);
+    callerRole = String(authPayload.role || '').trim().toUpperCase();
+  }
+
+  var lookupSku = String((req && (req.sku || req.SKU)) || '').trim();
+  var lookupPid = String((req && (req.productId || req.Product_ID || req.id)) || '').trim();
+  var lookupAny = String((req && (req.q || req.query)) || '').trim();
+  if (!lookupSku && !lookupPid && !lookupAny) {
+    return attachTimingMeta_({ ok: false, success: false, error: 'SKU or Product_ID is required.' }, mon);
+  }
+
+  var rows = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(req) });
+  mon.assertBudget('reading product details');
+
+  var targetPidUpper = lookupPid.toUpperCase();
+  var targetSkuUpper = lookupSku.toUpperCase();
+  var targetAnyUpper = lookupAny.toUpperCase();
+
+  var match = null;
+  // Pass 1: exact Product_ID match
+  if (lookupPid) {
+    for (var i = 0; i < rows.length; i++) {
+      var rPid = String(rows[i].Product_ID || '').trim();
+      if (rPid && (rPid === lookupPid || rPid.toUpperCase() === targetPidUpper)) {
+        match = rows[i];
+        break;
+      }
+    }
+  }
+  // Pass 2: exact SKU match
+  if (!match && lookupSku) {
+    for (var j = 0; j < rows.length; j++) {
+      var rSku = String(rows[j].SKU || '').trim().toUpperCase();
+      if (rSku && rSku === targetSkuUpper) {
+        match = rows[j];
+        break;
+      }
+    }
+  }
+  // Pass 3: fallback using ?id= or ?q= matched against Product_ID or SKU
+  if (!match && (lookupPid || lookupAny)) {
+    var fallbackKey = targetPidUpper || targetAnyUpper;
+    for (var k = 0; k < rows.length; k++) {
+      var fPid = String(rows[k].Product_ID || '').trim().toUpperCase();
+      var fSku = String(rows[k].SKU || '').trim().toUpperCase();
+      if (fSku === fallbackKey || fPid === fallbackKey) {
+        match = rows[k];
+        break;
+      }
+    }
+  }
+
+  if (!match) {
+    return attachTimingMeta_({ ok: false, success: false, error: 'Product not found in PRODUCTS sheet.' }, mon);
+  }
+
+  var status = String(match.Status || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  if (status === 'INACTIVE' && callerRole !== 'OWNER') {
+    return attachTimingMeta_({ ok: false, success: false, error: 'Product not found or inactive.' }, mon);
+  }
+
+  if (callerRole === 'OWNER') {
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      version: API_VERSION,
+      product: formatOwnerProductRecord_(match)
+    }, mon);
+  }
+
+  var pid = String(match.Product_ID || '').trim();
+  var name = String(match.Product_Name || pid).trim();
+  var sku = String(match.SKU || '').trim();
+  var cat = String(match.Category || '').trim();
+  var mrp = Math.max(0, parseSheetNumericValue_(match.MRP) || 0);
+  var retailPrice = Math.max(0, parseSheetNumericValue_(match.Retail_Price) || 0);
+  var stock = Math.max(0, Math.floor(parseSheetNumericValue_(match.Current_Stock) || 0));
+  var minStock = Math.max(0, Math.floor(parseSheetNumericValue_(match.Minimum_Stock) || 0));
+  var avail = computeAvailabilityStatus(stock, minStock, status);
+  var img = sanitizeImageUrl(pickProductField_(match, ['Image_URL', 'imageUrl', 'image_url']));
+
+  if (callerRole === 'MECHANIC') {
+    var parsedMech = parseSheetNumericValue_(match.Mechanic_Price);
+    var hasMech = parsedMech !== null && parsedMech > 0;
+    var mechPrice = parsedMech !== null ? Math.max(0, parsedMech) : 0;
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      version: API_VERSION,
+      product: {
+        productId: pid,
+        productName: name,
+        sku: sku,
+        category: cat,
+        mrp: mrp,
+        retailPrice: retailPrice,
+        mechanicPrice: mechPrice,
+        mechanicPriceMissing: !hasMech,
+        currentStock: stock,
+        availabilityStatus: avail,
+        imageUrl: img,
+        Product_ID: pid,
+        Product_Name: name,
+        SKU: sku,
+        Category: cat,
+        MRP: mrp,
+        Retail_Price: retailPrice,
+        Mechanic_Price: mechPrice,
+        Current_Stock: stock,
+        Image_URL: img,
+        product_id: pid,
+        product_name: name,
+        retail_price: retailPrice,
+        mechanic_price: mechPrice,
+        mechanic_price_missing: !hasMech,
+        current_stock: stock,
+        availability_status: avail,
+        image_url: img
+      }
+    }, mon);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    product: {
+      productId: pid,
+      productName: name,
+      sku: sku,
+      category: cat,
+      mrp: mrp,
+      retailPrice: retailPrice,
+      availableQty: stock,
+      availabilityStatus: avail,
+      imageUrl: img,
+      Product_ID: pid,
+      Product_Name: name,
+      SKU: sku,
+      Category: cat,
+      MRP: mrp,
+      Retail_Price: retailPrice,
+      Current_Stock: stock,
+      Stock_Availability: stock > 0 ? 'Available' : 'Out of Stock',
+      Image_URL: img,
+      product_id: pid,
+      product_name: name,
+      retail_price: retailPrice,
+      available_qty: stock,
+      availability_status: avail,
+      image_url: img
+    }
+  }, mon);
+}
+
+/**
+ * CATEGORIES ENDPOINT:
+ * Returns unique sorted product categories and item counts from existing PRODUCTS sheet.
+ */
+function handleGetCategories(req) {
+  var mon = createExecMonitor_('handleGetCategories');
+  var includeInactive = Boolean(req && (req.includeInactive === true || req.includeInactive === 'true'));
+  var rows = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(req) });
+  mon.assertBudget('reading categories');
+
+  var countsByNorm = {};
+  var displayByNorm = {};
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i];
+    if (!includeInactive && String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var cat = String(p.Category || '').trim();
+    if (!cat) continue;
+    var norm = cat.toLowerCase();
+    if (!displayByNorm[norm]) {
+      displayByNorm[norm] = cat;
+      countsByNorm[norm] = 0;
+    }
+    countsByNorm[norm]++;
+  }
+
+  var norms = Object.keys(displayByNorm);
+  norms.sort(function (a, b) {
+    return displayByNorm[a].localeCompare(displayByNorm[b]);
+  });
+
+  var categories = [];
+  var categoryCounts = [];
+  for (var j = 0; j < norms.length; j++) {
+    var name = displayByNorm[norms[j]];
+    categories.push(name);
+    categoryCounts.push({ category: name, count: countsByNorm[norms[j]] });
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    total: categories.length,
+    categories: categories,
+    categoryCounts: categoryCounts
+  }, mon);
+}
+
+/**
+ * PRODUCT IMAGE URLS ENDPOINT:
+ * Returns normalized Product_ID, SKU, Product_Name, Category, and Image_URL without exposing sensitive pricing.
+ */
+function handleGetProductImages(req) {
+  var mon = createExecMonitor_('handleGetProductImages');
+  var q = String((req && (req.query || req.q)) || '').trim().toLowerCase();
+  var targetSku = String((req && (req.sku || req.SKU)) || '').trim().toUpperCase();
+  var targetPid = String((req && (req.productId || req.Product_ID)) || '').trim().toUpperCase();
+  var category = String((req && req.category) || '').trim().toLowerCase();
+  var onlyWithImages = Boolean(req && (req.onlyWithImages === true || req.onlyWithImages === 'true'));
+  var rows = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: shouldBypassProductCache_(req) });
+  mon.assertBudget('reading product images');
+
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i];
+    if (String(p.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var pid = String(p.Product_ID || '').trim();
+    var name = String(p.Product_Name || pid).trim();
+    var sku = String(p.SKU || '').trim();
+    var cat = String(p.Category || '').trim();
+    if (!pid && !name && !sku) continue;
+    if (targetSku && sku.toUpperCase() !== targetSku) continue;
+    if (targetPid && pid.toUpperCase() !== targetPid) continue;
+    if (category && category !== 'all' && cat.toLowerCase() !== category) continue;
+    if (q && (pid + ' ' + name + ' ' + sku + ' ' + cat).toLowerCase().indexOf(q) === -1) continue;
+
+    var img = sanitizeImageUrl(pickProductField_(p, ['Image_URL', 'imageUrl', 'image_url']));
+    if (onlyWithImages && !img) continue;
+
+    out.push({
+      Product_ID: pid,
+      Product_Name: name,
+      SKU: sku,
+      Category: cat,
+      Image_URL: img,
+      productId: pid,
+      productName: name,
+      sku: sku,
+      category: cat,
+      imageUrl: img,
+      image_url: img,
+      driveFileId: extractDriveFileIdFromUrl_(img)
+    });
+  }
+
+  if (shouldOmitProductsPayload_(req)) {
+    return attachTimingMeta_({ ok: true, success: true, version: API_VERSION, total: out.length, images: [] }, mon);
+  }
+
+  var paged = paginateItems_(out, req);
+  var resp = { ok: true, success: true, version: API_VERSION, total: paged.total, images: paged.items };
   if (paged.pagination) {
     resp.pagination = paged.pagination;
   }
@@ -1459,6 +2234,10 @@ function handleOwnerProducts(token, req) {
       if (q && (rPid + ' ' + rName + ' ' + rSku + ' ' + rCat).toLowerCase().indexOf(q) === -1) continue;
       filtered.push(rp);
     }
+  }
+
+  if (shouldOmitProductsPayload_(req)) {
+    return attachTimingMeta_({ ok: true, success: true, version: API_VERSION, total: filtered.length, products: [] }, mon);
   }
 
   var paged = paginateItems_(filtered, req);
@@ -2633,6 +3412,71 @@ function handleUploadProductImage(token, body) {
   }, mon);
 }
 
+function extractDriveFileIdFromUrl_(rawUrl) {
+  var u = String(rawUrl || '').trim();
+  if (!u) return '';
+  var fileMatch = u.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (fileMatch && fileMatch[1]) return fileMatch[1];
+  var dMatch = u.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (dMatch && dMatch[1]) return dMatch[1];
+  var idMatch = u.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  return idMatch && idMatch[1] ? idMatch[1] : '';
+}
+
+function handleProductImage(req) {
+  var mon = createExecMonitor_('handleProductImage');
+  var fileId = String((req && (req.id || req.fileId)) || '').trim();
+  if (!fileId || !/^[a-zA-Z0-9_-]{10,120}$/.test(fileId)) {
+    return attachTimingMeta_({ ok: false, error: 'Invalid Drive fileId.' }, mon);
+  }
+
+  // Only allow serving Drive files referenced by an active product in PRODUCTS
+  var rows = readSheetObjects(SHEETS.PRODUCTS);
+  var allowed = false;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (String(row.Status || 'ACTIVE').toUpperCase() === 'INACTIVE') continue;
+    var rowImg = pickProductField_(row, ['Image_URL', 'imageUrl', 'image_url']);
+    if (extractDriveFileIdFromUrl_(rowImg) === fileId) {
+      allowed = true;
+      break;
+    }
+  }
+  if (!allowed) {
+    return attachTimingMeta_({ ok: false, error: 'Image is not linked to an active product.' }, mon);
+  }
+
+  var file = DriveApp.getFileById(fileId);
+  try {
+    if (file.getSharingAccess() !== DriveApp.Access.ANYONE_WITH_LINK) {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    }
+  } catch (_) {
+    // Non-fatal if Workspace policy disallows link sharing; proxy still reads bytes as owner
+  }
+
+  var blob = file.getBlob();
+  var bytes = blob.getBytes();
+  if (!bytes || bytes.length === 0) {
+    return attachTimingMeta_({ ok: false, error: 'Product image file is empty.' }, mon);
+  }
+  if (bytes.length > 5 * 1024 * 1024) {
+    return attachTimingMeta_({ ok: false, error: 'Product image exceeds 5 MB limit.' }, mon);
+  }
+
+  var mimeType = String(blob.getContentType() || 'image/jpeg').toLowerCase();
+  if (mimeType.indexOf('image/') !== 0) {
+    mimeType = 'image/jpeg';
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    fileId: fileId,
+    mimeType: mimeType,
+    base64: Utilities.base64Encode(bytes)
+  }, mon);
+}
+
 /* -------------------- BATCH PAYLOAD VALIDATION & HANDLERS -------------------- */
 
 function describeBatchValueType_(val) {
@@ -3318,6 +4162,262 @@ function handleUpdateMechanicPricesBatch(token, body) {
     } catch (_) {
       // Drive backup is best-effort; full backup array is still returned to backend
     }
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    updated: updatedCount,
+    failed: failedCount,
+    backupFileUrl: backupFileUrl,
+    backups: backups,
+    results: results
+  }, mon);
+}
+
+/**
+ * Directly updates ONLY Retail_Price and Mechanic_Price in the PRODUCTS tab.
+ * Matching is strictly by Product_ID (never by row number, Product_Name, or SKU fallback).
+ * Strictly preserves Product_ID, SKU, Product_Name, Category, MRP, Purchase_Price,
+ * Current_Stock, Minimum_Stock, Status, Image_URL, and any other columns.
+ */
+function handleUpdatePricesBatch(token, body) {
+  var mon = createExecMonitor_('handleUpdatePricesBatch');
+  var user = verifyToken(token, ['OWNER']);
+  var batch = normalizeAppsScriptBatchPayload_(body, 'items', null);
+  if (!batch.ok) {
+    return attachTimingMeta_({ ok: false, error: batch.error, errorCode: batch.errorCode }, mon);
+  }
+  var items = batch.items;
+
+  var bundle = readSheetDataBundle_(SHEETS.PRODUCTS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var existingRows = bundle.objects;
+
+  var retailCol = findHeaderColNumber_(headers, 'Retail_Price');
+  var mechCol = findHeaderColNumber_(headers, 'Mechanic_Price');
+  if (retailCol <= 0) {
+    return attachTimingMeta_({ ok: false, error: 'Retail_Price column missing in PRODUCTS sheet.' }, mon);
+  }
+  if (mechCol <= 0) {
+    return attachTimingMeta_({ ok: false, error: 'Mechanic_Price column missing in PRODUCTS sheet.' }, mon);
+  }
+
+  var byPid = {};
+  var duplicatePids = {};
+  for (var i = 0; i < existingRows.length; i++) {
+    var rowPid = String(existingRows[i].Product_ID || '').trim();
+    if (!rowPid) continue;
+    if (byPid[rowPid]) {
+      duplicatePids[rowPid] = true;
+    } else {
+      byPid[rowPid] = existingRows[i];
+    }
+  }
+
+  var backups = [];
+  var pendingWrites = [];
+  var dirtyRetailRows = [];
+  var dirtyMechRows = [];
+  var results = [];
+  var seenPids = {};
+
+  for (var j = 0; j < items.length; j++) {
+    var reqItem = items[j] || {};
+    var pid = String(reqItem.productId || reqItem.Product_ID || '').trim();
+    var reqSku = String(reqItem.sku || reqItem.SKU || '').trim();
+
+    if (!pid) {
+      results.push({
+        productId: '',
+        sku: reqSku,
+        ok: false,
+        error: 'Product_ID is required for price updates (SKU/name matching disabled for safety).'
+      });
+      continue;
+    }
+
+    if (duplicatePids[pid]) {
+      results.push({
+        productId: pid,
+        sku: reqSku,
+        ok: false,
+        error: 'Duplicate Product_ID exists in PRODUCTS sheet; update blocked.'
+      });
+      continue;
+    }
+
+    var matchedRow = byPid[pid];
+    if (!matchedRow) {
+      results.push({
+        productId: pid,
+        sku: reqSku,
+        ok: false,
+        error: 'Product_ID not found in Google Sheet PRODUCTS tab.'
+      });
+      continue;
+    }
+
+    if (seenPids[pid]) {
+      results.push({
+        productId: pid,
+        sku: String(matchedRow.SKU || reqSku),
+        ok: false,
+        error: 'Duplicate Product_ID in update batch.'
+      });
+      continue;
+    }
+    seenPids[pid] = true;
+
+    var hasRetail = reqItem.retailPrice !== undefined || reqItem.Retail_Price !== undefined;
+    var hasMech = reqItem.mechanicPrice !== undefined || reqItem.Mechanic_Price !== undefined;
+    var rawRetail = reqItem.retailPrice !== undefined ? reqItem.retailPrice : reqItem.Retail_Price;
+    var rawMech = reqItem.mechanicPrice !== undefined ? reqItem.mechanicPrice : reqItem.Mechanic_Price;
+
+    var newRetail = hasRetail ? (rawRetail === '' || rawRetail === null ? NaN : Number(rawRetail)) : NaN;
+    var newMech = hasMech ? (rawMech === '' || rawMech === null ? NaN : Number(rawMech)) : NaN;
+
+    if (!hasRetail || !hasMech) {
+      results.push({
+        productId: pid,
+        sku: String(matchedRow.SKU || reqSku),
+        ok: false,
+        error: 'Both retailPrice and mechanicPrice are required.'
+      });
+      continue;
+    }
+    if (!isFinite(newRetail) || newRetail < 0 || !isFinite(newMech) || newMech < 0) {
+      results.push({
+        productId: pid,
+        sku: String(matchedRow.SKU || reqSku),
+        ok: false,
+        error: 'Invalid Retail_Price or Mechanic_Price value.'
+      });
+      continue;
+    }
+
+    var roundedRetail = Math.round(newRetail * 100) / 100;
+    var roundedMech = Math.round(newMech * 100) / 100;
+    var existingMrp = parseSheetNumericValue_(matchedRow.MRP);
+    if (body.enforceMrp !== false && existingMrp !== null && existingMrp > 0) {
+      if (roundedRetail > existingMrp + 0.0001 || roundedMech > existingMrp + 0.0001) {
+        results.push({
+          productId: pid,
+          sku: String(matchedRow.SKU || reqSku),
+          ok: false,
+          error: 'MRP protection blocked update: selling price exceeds sheet MRP (₹' + existingMrp + ').'
+        });
+        continue;
+      }
+    }
+
+    var rowNum = matchedRow._rowNumber;
+    var prevRetail = parseSheetNumericValue_(matchedRow.Retail_Price);
+    var prevMech = parseSheetNumericValue_(matchedRow.Mechanic_Price);
+
+    backups.push({
+      rowNumber: rowNum,
+      productId: pid,
+      productName: String(matchedRow.Product_Name || ''),
+      sku: String(matchedRow.SKU || reqSku),
+      previousRetailPrice: prevRetail !== null ? prevRetail : 0,
+      newRetailPrice: roundedRetail,
+      previousMechanicPrice: prevMech !== null ? prevMech : 0,
+      newMechanicPrice: roundedMech
+    });
+
+    if (!grid[rowNum - 1]) grid[rowNum - 1] = [];
+    grid[rowNum - 1][retailCol - 1] = roundedRetail;
+    grid[rowNum - 1][mechCol - 1] = roundedMech;
+    dirtyRetailRows.push(rowNum);
+    dirtyMechRows.push(rowNum);
+
+    pendingWrites.push({
+      rowNumber: rowNum,
+      productId: pid,
+      productName: String(matchedRow.Product_Name || ''),
+      sku: String(matchedRow.SKU || reqSku),
+      previousRetailPrice: prevRetail !== null ? prevRetail : 0,
+      newRetailPrice: roundedRetail,
+      previousMechanicPrice: prevMech !== null ? prevMech : 0,
+      newMechanicPrice: roundedMech
+    });
+  }
+
+  mon.assertBudget('writing retail and mechanic prices');
+
+  var updatedCount = 0;
+  var failedCount = results.filter(function (r) { return !r.ok; }).length;
+
+  if (pendingWrites.length > 0) {
+    // Write ONLY Retail_Price and Mechanic_Price columns; no other column is touched
+    var retailSpan = writeSingleColumnSpanFromGrid_(sheet, retailCol, grid, dirtyRetailRows);
+    var mechSpan = writeSingleColumnSpanFromGrid_(sheet, mechCol, grid, dirtyMechRows);
+    SpreadsheetApp.flush();
+    invalidateSheetCache_(SHEETS.PRODUCTS);
+
+    var retailValues = retailSpan ? sheet.getRange(retailSpan.minRow, retailCol, retailSpan.spanLen, 1).getValues() : [];
+    var mechValues = mechSpan ? sheet.getRange(mechSpan.minRow, mechCol, mechSpan.spanLen, 1).getValues() : [];
+
+    for (var v = 0; v < pendingWrites.length; v++) {
+      var item = pendingWrites[v];
+      var rIdx = item.rowNumber - retailSpan.minRow;
+      var mIdx = item.rowNumber - mechSpan.minRow;
+      var rRead = rIdx >= 0 && rIdx < retailValues.length ? retailValues[rIdx][0] : '';
+      var mRead = mIdx >= 0 && mIdx < mechValues.length ? mechValues[mIdx][0] : '';
+      var verifiedRetail = rRead === '' || rRead === null || rRead === undefined ? NaN : Number(rRead);
+      var verifiedMech = mRead === '' || mRead === null || mRead === undefined ? NaN : Number(mRead);
+
+      var retailOk = isFinite(verifiedRetail) && Math.abs(verifiedRetail - item.newRetailPrice) < 0.01;
+      var mechOk = isFinite(verifiedMech) && Math.abs(verifiedMech - item.newMechanicPrice) < 0.01;
+
+      if (retailOk && mechOk) {
+        updatedCount++;
+        results.push({
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          previousRetailPrice: item.previousRetailPrice,
+          retailPrice: verifiedRetail,
+          previousMechanicPrice: item.previousMechanicPrice,
+          mechanicPrice: verifiedMech,
+          ok: true
+        });
+      } else {
+        failedCount++;
+        results.push({
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          previousRetailPrice: item.previousRetailPrice,
+          retailPrice: item.newRetailPrice,
+          previousMechanicPrice: item.previousMechanicPrice,
+          mechanicPrice: item.newMechanicPrice,
+          ok: false,
+          error: 'Read-back verification mismatch after updating Retail_Price / Mechanic_Price.'
+        });
+      }
+    }
+  }
+
+  var backupFileUrl = '';
+  if (backups.length > 0 && body.createDriveBackup !== false && mon.remainingMs() > 15000 && typeof DriveApp !== 'undefined') {
+    try {
+      var backupFolders = DriveApp.getFoldersByName('KMS_BACKUPS');
+      var backupFolder = backupFolders.hasNext() ? backupFolders.next() : DriveApp.createFolder('KMS_BACKUPS');
+      var stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      var backupPayload = JSON.stringify({
+        createdAt: new Date().toISOString(),
+        performedBy: user.username,
+        sheet: SHEETS.PRODUCTS,
+        columns: ['Retail_Price', 'Mechanic_Price'],
+        count: backups.length,
+        rows: backups
+      }, null, 2);
+      var backupFile = backupFolder.createFile('auto-price-backup-' + stamp + '.json', backupPayload, MimeType.PLAIN_TEXT);
+      backupFileUrl = backupFile.getUrl();
+    } catch (_) {}
   }
 
   return attachTimingMeta_({

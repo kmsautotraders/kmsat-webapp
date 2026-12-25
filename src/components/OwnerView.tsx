@@ -1,33 +1,46 @@
 import {
+  Activity,
   AlertTriangle,
   Award,
   BarChart3,
+  BatteryCharging,
+  Boxes,
+  Calculator,
   Camera,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   Edit3,
   FileSpreadsheet,
   FolderKanban,
+  Gift,
   History,
   IdCard,
   Inbox,
+  IndianRupee,
   Link2,
   Loader2,
-  LogOut,
   Package,
   Phone,
   Plus,
+  Printer,
   QrCode,
+  Receipt,
   RefreshCw,
   Scale,
+  ScanLine,
   Search,
+  ShieldCheck,
   ShoppingCart,
   Trash2,
+  TrendingUp,
   Truck,
   Upload,
+  UserCheck,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
@@ -35,24 +48,58 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import type {
   AccountingSummaryResponse,
+  BatterySerialRecord,
   BulkCategoryItemResult,
   CustomerSearchLeadRecord,
   DashboardSummary,
+  InvoiceLoyaltyPreview,
   MasterSyncAuditResponse,
+  MechanicWalletSnapshot,
   OrderRequestRecord,
+  OverviewChartsResponse,
   OwnerProduct,
   PointsRules,
   PointsSummary,
+  PricingSettingsConfig,
   PurchaseRecord,
   SafeUser,
+  SaleItemRecord,
   SaleRecord,
   StockMovementRecord,
   UserSession,
 } from '../types';
+import {
+  isBatteryProduct,
+  normalizeSerialNumber,
+  parseBatchSerialInput,
+} from '../utils/batterySerials';
 import { buildInventoryCsv, formatInventoryCsvFilename } from '../utils/inventoryCsv';
+import { AutomaticPricingPanel } from './AutomaticPricingPanel';
+import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { BatterySerialsPanel } from './BatterySerialsPanel';
+import {
+  ConfirmDialog,
+  DashboardLayout,
+  DataTable,
+  EmptyState,
+  FilterPanel,
+  KPIStatCard,
+  LoadingState,
+  OverviewCharts,
+  PageHeader,
+  SearchBar,
+  StatusBadge,
+  type GlobalSearchMatch,
+  type NotificationItem,
+  type SidebarNavItem,
+} from './erp';
+import { broadcastPriceApproval } from '../utils/pricingSync';
 import { MechanicPriceImportModal } from './MechanicPriceImportModal';
+import { OwnerLoyaltyPanel } from './OwnerLoyaltyPanel';
+import { PrintableSaleInvoiceModal } from './PrintableSaleInvoiceModal';
 import { ProductThumb } from './ProductThumb';
-import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
+import { PWAInstallBanner } from './PWAInstallButton';
+import { VisitorAnalyticsPanel } from './VisitorAnalyticsPanel';
 
 interface OwnerViewProps {
   session: UserSession;
@@ -63,21 +110,36 @@ type OwnerTab =
   | 'overview'
   | 'orders'
   | 'products'
+  | 'batteries'
   | 'purchases'
+  | 'pricing'
   | 'sales'
+  | 'loyalty'
   | 'reports'
   | 'accounting'
+  | 'analytics'
+  | 'staff'
   | 'users';
 
 export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [tab, setTab] = useState<OwnerTab>('overview');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [overviewCharts, setOverviewCharts] = useState<OverviewChartsResponse | null>(null);
   const [lowStock, setLowStock] = useState<OwnerProduct[]>([]);
   const [products, setProducts] = useState<OwnerProduct[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [purchaseQuery, setPurchaseQuery] = useState('');
   const [sales, setSales] = useState<SaleRecord[]>([]);
+  const [saleItems, setSaleItems] = useState<SaleItemRecord[]>([]);
+  const [availableBatterySerials, setAvailableBatterySerials] = useState<BatterySerialRecord[]>([]);
   const [movements, setMovements] = useState<StockMovementRecord[]>([]);
+  const [movementQuery, setMovementQuery] = useState('');
+  const [movementTypeFilter, setMovementTypeFilter] = useState<'ALL' | 'PURCHASE' | 'SALE' | 'ADJUSTMENT'>('ALL');
   const [users, setUsers] = useState<SafeUser[]>([]);
+  const [userQuery, setUserQuery] = useState('');
   const [orders, setOrders] = useState<OrderRequestRecord[]>([]);
   const [customerSearches, setCustomerSearches] = useState<CustomerSearchLeadRecord[]>([]);
   const [orderFilter, setOrderFilter] = useState<'ALL' | 'NEW' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED'>('ALL');
@@ -105,13 +167,22 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [productsPage, setProductsPage] = useState(1);
   const [productsPageSize, setProductsPageSize] = useState<25 | 50 | 100>(50);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmDeletePurchase, setConfirmDeletePurchase] = useState<{ id: string; invoiceNo: string } | null>(null);
+  const [deletingPurchase, setDeletingPurchase] = useState(false);
+  const [confirmDeleteSale, setConfirmDeleteSale] = useState<{ id: string; invoiceNo: string } | null>(null);
+  const [deletingSale, setDeletingSale] = useState(false);
+  const [confirmClearLeads, setConfirmClearLeads] = useState(false);
+  const [clearingLeads, setClearingLeads] = useState(false);
   const [productsError, setProductsError] = useState<string | null>(null);
   const [pricingNotice, setPricingNotice] = useState<string | null>(null);
   const [sheetsAuthRequired, setSheetsAuthRequired] = useState(false);
   const [sheetsAuthStatus, setSheetsAuthStatus] = useState<{
+    status: 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED';
     connected: boolean;
+    expired: boolean;
     username: string;
     expiresAt: number;
+    expiredAt?: number;
   } | null>(null);
   const [sheetsAuthLoading, setSheetsAuthLoading] = useState(false);
 
@@ -125,7 +196,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   productsRef.current = products;
 
   const [accountingData, setAccountingData] = useState<AccountingSummaryResponse | null>(null);
-  const [dayBookFilter, setDayBookFilter] = useState<'ALL' | 'SALE' | 'PURCHASE' | 'CREDIT_SETTLEMENT'>('ALL');
+  const [dayBookFilter, setDayBookFilter] = useState<
+    | 'ALL'
+    | 'SALE'
+    | 'PURCHASE'
+    | 'CREDIT_SETTLEMENT'
+    | 'INVOICE_DISCOUNT'
+    | 'WALLET_CREDIT'
+    | 'WALLET_REDEMPTION'
+    | 'CREDIT_NOTE'
+    | 'WALLET_ADJUSTMENT'
+  >('ALL');
   const [dayBookDate, setDayBookDate] = useState('');
   const [showCategoryPanel, setShowCategoryPanel] = useState(false);
   const [renameFromCat, setRenameFromCat] = useState('');
@@ -240,10 +321,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setLoading(true);
       setDashboardError(null);
       try {
-        const [dashRes, setRes, ordRes] = await Promise.all([
+        const [dashRes, setRes, ordRes, chartsRes] = await Promise.all([
           fetchJson('/api/owner/dashboard?omitImages=1'),
           fetchJson('/api/owner/settings'),
           fetchJson('/api/owner/orders'),
+          fetchJson('/api/owner/overview-charts').catch(() => ({ ok: false })),
         ]);
         if (dashRes.ok) {
           setSummary(dashRes.summary);
@@ -251,6 +333,9 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           setPointsSummary(dashRes.pointsSummary || null);
         } else {
           setDashboardError(dashRes.error || 'Unable to load dashboard summary.');
+        }
+        if (chartsRes && chartsRes.ok) {
+          setOverviewCharts(chartsRes as OverviewChartsResponse);
         }
         if (setRes.ok) {
           const authoritativeUrl = String(setRes.settings?.appsScriptUrl || '').trim();
@@ -289,11 +374,29 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     try {
       const stRes = await fetchJson('/api/owner/sheets-auth/status');
       if (stRes.ok) {
+        const connected = Boolean(stRes.connected);
+        const expired = Boolean(stRes.expired) && !connected;
+        const status: 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED' =
+          stRes.status === 'AUTHENTICATED' || stRes.status === 'EXPIRED' || stRes.status === 'NOT_AUTHENTICATED'
+            ? stRes.status
+            : connected
+              ? 'AUTHENTICATED'
+              : expired
+                ? 'EXPIRED'
+                : 'NOT_AUTHENTICATED';
         setSheetsAuthStatus({
-          connected: Boolean(stRes.connected),
+          status,
+          connected,
+          expired,
           username: String(stRes.username || ''),
           expiresAt: Number(stRes.expiresAt || 0),
+          expiredAt: Number(stRes.expiredAt || 0),
         });
+        if (expired) {
+          setSheetsAuthRequired(true);
+        } else if (connected) {
+          setSheetsAuthRequired(false);
+        }
       }
     } catch {
       // Non-blocking status check
@@ -323,6 +426,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           }
           setPricingNotice(null);
           setSheetsAuthRequired(Boolean(prodRes.sheetsAuthRequired));
+          if (prodRes.sheetsAuthStatus === 'EXPIRED' || prodRes.sheetsAuthExpired) {
+            setSheetsAuthStatus((prev) => ({
+              status: 'EXPIRED',
+              connected: false,
+              expired: true,
+              username: prev?.username || '',
+              expiresAt: prev?.expiresAt || 0,
+              expiredAt: Date.now(),
+            }));
+          } else if (prodRes.sheetsAuthRequired) {
+            void loadSheetsAuthStatus();
+          }
           setProductsError(prodRes.error || 'Unable to load products from Google Sheets.');
           return productsRef.current;
         } catch (err) {
@@ -341,7 +456,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       });
       return promise;
     },
-    [fetchJson]
+    [fetchJson, loadSheetsAuthStatus]
   );
 
   const loadTabSecondaryData = useCallback(
@@ -362,17 +477,29 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           if (purRes.ok) setPurchases(purRes.purchases || []);
           loadedSecondaryTabsRef.current.add('purchases');
         } else if (targetTab === 'sales') {
-          const [, salRes, usrRes] = await Promise.all([
+          const [, salRes, usrRes, batRes] = await Promise.all([
             hasLoadedProductsRef.current && !force ? Promise.resolve(productsRef.current) : loadProducts({ refresh: force }),
             fetchJson('/api/owner/sales'),
             fetchJson('/api/owner/users'),
+            fetchJson('/api/owner/battery-serials?status=IN_STOCK'),
           ]);
-          if (salRes.ok) setSales(salRes.sales || []);
+          if (salRes.ok) {
+            setSales(salRes.sales || []);
+            setSaleItems(salRes.saleItems || []);
+          }
           if (usrRes.ok) {
             setUsers(usrRes.users || []);
             if (usrRes.nextCustomerCode) setNextCustomerCode(String(usrRes.nextCustomerCode));
           }
+          if (batRes.ok) {
+            setAvailableBatterySerials(Array.isArray(batRes.serials) ? batRes.serials : []);
+          }
           loadedSecondaryTabsRef.current.add('sales');
+        } else if (targetTab === 'batteries') {
+          if (!hasLoadedProductsRef.current || force) {
+            await loadProducts({ refresh: force });
+          }
+          loadedSecondaryTabsRef.current.add('batteries');
         } else if (targetTab === 'accounting') {
           const acctJson = (await fetchJson('/api/owner/accounting')) as AccountingSummaryResponse;
           if (acctJson.ok) setAccountingData(acctJson);
@@ -383,13 +510,24 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
             fetchJson('/api/owner/movements'),
             fetchJson('/api/owner/users'),
           ]);
-          if (salRes.ok) setSales(salRes.sales || []);
+          if (salRes.ok) {
+            setSales(salRes.sales || []);
+            setSaleItems(salRes.saleItems || []);
+          }
           if (movRes.ok) setMovements(movRes.movements || []);
           if (usrRes.ok) {
             setUsers(usrRes.users || []);
             if (usrRes.nextCustomerCode) setNextCustomerCode(String(usrRes.nextCustomerCode));
           }
           loadedSecondaryTabsRef.current.add('reports');
+        } else if (targetTab === 'staff') {
+          const [usrRes] = await Promise.all([
+            fetchJson('/api/owner/users'),
+          ]);
+          if (usrRes.ok) {
+            setUsers(usrRes.users || []);
+          }
+          loadedSecondaryTabsRef.current.add('staff');
         } else if (targetTab === 'users') {
           const [usrRes] = await Promise.all([
             fetchJson('/api/owner/users'),
@@ -414,7 +552,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     loadedSecondaryTabsRef.current.clear();
     const currentTab = activeTabRef.current;
     await loadDashboardSummary();
-    if (currentTab !== 'overview' && currentTab !== 'orders') {
+    if (currentTab !== 'overview' && currentTab !== 'orders' && currentTab !== 'analytics') {
       await loadTabSecondaryData(currentTab, true);
     } else if (hasLoadedProductsRef.current) {
       void loadProducts({ refresh: true });
@@ -439,11 +577,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }, [authHeaders, onLogout]);
 
   useEffect(() => {
-    void loadDashboardSummary();
-  }, [loadDashboardSummary]);
+    void Promise.all([loadDashboardSummary(), loadSheetsAuthStatus()]);
+  }, [loadDashboardSummary, loadSheetsAuthStatus]);
 
   useEffect(() => {
-    if (tab !== 'overview' && tab !== 'orders') {
+    if (tab !== 'overview' && tab !== 'orders' && tab !== 'analytics') {
       void loadTabSecondaryData(tab);
     }
   }, [tab, loadTabSecondaryData]);
@@ -568,7 +706,31 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [testingSheets, setTestingSheets] = useState(false);
   const [pullingSheets, setPullingSheets] = useState(false);
   const [copyingCodeGs, setCopyingCodeGs] = useState(false);
+  const [downloadingCodeGs, setDownloadingCodeGs] = useState(false);
   const [sheetsConnectionFeedback, setSheetsConnectionFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryUsername, setRecoveryUsername] = useState(session.username || '');
+  const [recoveryChecking, setRecoveryChecking] = useState(false);
+  const [recoveryStatus, setRecoveryStatus] = useState<{
+    found: boolean;
+    username?: string;
+    role?: string;
+    active?: boolean;
+    saltPopulated: boolean;
+    hashPopulated: boolean;
+    hashFormatValid?: boolean;
+    setupEligible: boolean;
+    duplicateOwnerCount?: number;
+    message?: string;
+  } | null>(null);
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
+  const [recoveryConfirmPassword, setRecoveryConfirmPassword] = useState('');
+  const [recoveryAuthorized, setRecoveryAuthorized] = useState(false);
+  const [recoverySubmitting, setRecoverySubmitting] = useState(false);
+  const [recoveryFeedback, setRecoveryFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -583,225 +745,6 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     current?: number;
     total?: number;
   } | null>(null);
-
-  const [zohoStatus, setZohoStatus] = useState<{
-    connected: boolean;
-    clientId: string;
-    hasSecret?: boolean;
-    region: string;
-    organizationId: string;
-    organizationName: string;
-    connectedAt: number;
-    redirectUri?: string;
-    altRedirectUri?: string;
-  } | null>(null);
-  const [zohoClientIdInput, setZohoClientIdInput] = useState('1000.RQ5H3O5CT5FJDC76TOMH7QXILGUBOA');
-  const [zohoClientSecretInput, setZohoClientSecretInput] = useState('');
-  const [zohoRegionInput, setZohoRegionInput] = useState('in');
-  const [zohoOrgIdInput, setZohoOrgIdInput] = useState('');
-  const [zohoSelfClientCode, setZohoSelfClientCode] = useState('');
-  const [zohoLoading, setZohoLoading] = useState(false);
-  const [zohoSyncing, setZohoSyncing] = useState(false);
-  const [zohoFeedback, setZohoFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [zohoCopiedRedirect, setZohoCopiedRedirect] = useState(false);
-
-  const loadZohoStatus = useCallback(async () => {
-    try {
-      const res = await fetchJson('/api/owner/zoho/status');
-      if (res.ok) {
-        setZohoStatus(res);
-        if (res.clientId) setZohoClientIdInput(res.clientId);
-        if (res.region) setZohoRegionInput(res.region);
-        if (res.organizationId) setZohoOrgIdInput(res.organizationId);
-      }
-    } catch {
-      // non-blocking
-    }
-  }, [fetchJson]);
-
-  useEffect(() => {
-    if (tab === 'users') {
-      void loadZohoStatus();
-    }
-  }, [tab, loadZohoStatus]);
-
-  async function handleSaveZohoConfig(e?: FormEvent) {
-    if (e) e.preventDefault();
-    setZohoFeedback(null);
-    setZohoLoading(true);
-    try {
-      const res = await fetch('/api/owner/zoho/config', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({
-          clientId: zohoClientIdInput.trim(),
-          clientSecret: zohoClientSecretInput.trim(),
-          region: zohoRegionInput,
-          organizationId: zohoOrgIdInput.trim(),
-        }),
-      });
-      const data = await safeJson(res);
-      if (!data.ok) throw new Error(data.error || 'Failed to save Zoho config.');
-      setZohoFeedback({ type: 'ok', text: 'Zoho configuration saved successfully.' });
-      void loadZohoStatus();
-    } catch (err) {
-      setZohoFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Could not save Zoho config.' });
-    } finally {
-      setZohoLoading(false);
-    }
-  }
-
-  async function handleConnectZoho() {
-    setZohoFeedback(null);
-    setZohoLoading(true);
-    try {
-      const clientId = zohoClientIdInput.trim();
-      if (!clientId) {
-        throw new Error('Please enter your Zoho Client ID.');
-      }
-
-      // Auto-save any entered client ID or secret first
-      const saveRes = await fetch('/api/owner/zoho/config', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({
-          clientId,
-          clientSecret: zohoClientSecretInput.trim(),
-          region: zohoRegionInput,
-          organizationId: zohoOrgIdInput.trim(),
-        }),
-      });
-      const saveData = await safeJson(saveRes);
-      if (!saveData.ok) {
-        throw new Error(saveData.error || 'Could not save Zoho settings.');
-      }
-      if (!saveData.hasSecret && !zohoStatus?.hasSecret) {
-        throw new Error('Enter your Zoho Client Secret first, then click Connect via Zoho OAuth.');
-      }
-
-      const res = await fetchJson(
-        `/api/owner/zoho/auth-url?clientId=${encodeURIComponent(clientId)}&region=${encodeURIComponent(zohoRegionInput)}`
-      );
-      if (!res.ok || !res.url) throw new Error(res.error || 'Could not get Zoho authorization URL.');
-
-      const popup = window.open(res.url, 'zoho_oauth', 'width=600,height=700');
-      if (!popup) {
-        throw new Error('Popup blocked by browser. Please allow popups for this site and click Connect again.');
-      }
-
-      const popupTimer = window.setInterval(() => {
-        if (popup.closed) {
-          window.clearInterval(popupTimer);
-          setZohoLoading(false);
-          void loadZohoStatus();
-        }
-      }, 600);
-
-      const messageHandler = (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
-        if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-          window.clearInterval(popupTimer);
-          window.removeEventListener('message', messageHandler);
-          popup.close();
-          setZohoLoading(false);
-          setZohoFeedback({ type: 'ok', text: 'Zoho Books connected successfully via OAuth.' });
-          void loadZohoStatus();
-          void loadAll();
-        } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-          window.clearInterval(popupTimer);
-          window.removeEventListener('message', messageHandler);
-          popup.close();
-          setZohoLoading(false);
-          setZohoFeedback({
-            type: 'err',
-            text: `Zoho Authorization Failed: ${event.data.error || 'Please verify Authorized Redirect URI in Zoho Console and try again.'}`,
-          });
-        }
-      };
-      window.addEventListener('message', messageHandler);
-    } catch (err) {
-      setZohoLoading(false);
-      setZohoFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Zoho connection failed.' });
-    }
-  }
-
-  async function handleExchangeZohoSelfClientCode() {
-    setZohoFeedback(null);
-    const code = zohoSelfClientCode.trim();
-    const clientId = zohoClientIdInput.trim();
-    if (!clientId) {
-      setZohoFeedback({ type: 'err', text: 'Enter your Zoho Client ID first.' });
-      return;
-    }
-    if (!code) {
-      setZohoFeedback({ type: 'err', text: 'Paste the Grant Code generated from Zoho Self Client first.' });
-      return;
-    }
-    setZohoLoading(true);
-    try {
-      const res = await fetch('/api/owner/zoho/exchange-code', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({
-          code,
-          clientId,
-          clientSecret: zohoClientSecretInput.trim(),
-          region: zohoRegionInput,
-        }),
-      });
-      const data = await safeJson(res);
-      if (!data.ok) throw new Error(data.error || 'Failed to connect with Zoho Self Client code.');
-      setZohoSelfClientCode('');
-      setZohoFeedback({
-        type: 'ok',
-        text: data.message || 'Zoho Books connected successfully!',
-      });
-      void loadZohoStatus();
-      void loadAll();
-    } catch (err) {
-      setZohoFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Zoho code connection failed.' });
-    } finally {
-      setZohoLoading(false);
-    }
-  }
-
-  async function handleDisconnectZoho() {
-    setZohoFeedback(null);
-    setZohoLoading(true);
-    try {
-      const res = await fetch('/api/owner/zoho/disconnect', {
-        method: 'DELETE',
-        headers: authHeaders(),
-      });
-      const data = await safeJson(res);
-      if (!data.ok) throw new Error(data.error || 'Failed to disconnect Zoho.');
-      setZohoFeedback({ type: 'ok', text: 'Zoho Books disconnected.' });
-      void loadZohoStatus();
-    } catch (err) {
-      setZohoFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Could not disconnect Zoho.' });
-    } finally {
-      setZohoLoading(false);
-    }
-  }
-
-  async function handleSyncZoho() {
-    setZohoFeedback(null);
-    setZohoSyncing(true);
-    try {
-      const res = await fetch('/api/owner/zoho/sync', {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-      const data = await safeJson(res);
-      if (!data.ok) throw new Error(data.error || 'Zoho sync failed.');
-      setZohoFeedback({ type: 'ok', text: data.message || 'Zoho sync complete.' });
-      void loadAll();
-    } catch (err) {
-      setZohoFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Zoho sync failed.' });
-    } finally {
-      setZohoSyncing(false);
-    }
-  }
 
   function startEditProduct(p: OwnerProduct) {
     setEditingId(p.Product_ID);
@@ -1273,7 +1216,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         body: JSON.stringify(payload),
       });
       const text = await res.text();
-      let data: { ok?: boolean; error?: string };
+      let data: { ok?: boolean; error?: string; pricingVersion?: number; lastPriceUpdatedAt?: string };
       try {
         data = JSON.parse(text);
       } catch {
@@ -1281,6 +1224,13 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       }
       if (!data.ok) {
         throw new Error(data.error || 'Could not save product');
+      }
+      if (data.pricingVersion) {
+        broadcastPriceApproval(
+          Number(data.pricingVersion),
+          String(data.lastPriceUpdatedAt || new Date().toISOString()),
+          'owner_product_edit'
+        );
       }
       setBanner({ type: 'ok', text: editingId ? 'Product updated.' : 'New spare part added.' });
       resetProductForm();
@@ -1695,17 +1645,344 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [purSupplier, setPurSupplier] = useState('');
   const [purInvoice, setPurInvoice] = useState('');
   const [purNotes, setPurNotes] = useState('');
+  const [purBrand, setPurBrand] = useState('');
+  const [purDate, setPurDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [purWarrantyMonths, setPurWarrantyMonths] = useState('24');
+  const [purSerialNumbers, setPurSerialNumbers] = useState<string[]>([]);
+  const [purBatchPasteText, setPurBatchPasteText] = useState('');
+  const [purScannerTargetIdx, setPurScannerTargetIdx] = useState<number | null>(null);
+  const purSerialInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const [purMode, setPurMode] = useState<'existing' | 'new'>('existing');
+  const [purProductSearch, setPurProductSearch] = useState('');
+  const [purPricingSettings, setPurPricingSettings] = useState<PricingSettingsConfig>({
+    defaultRetailMarginPct: 25,
+    defaultMechanicMarginPct: 15,
+    autoCalcEnabled: true,
+    ownerApprovalRequired: true,
+    currencyPrecision: 2,
+    roundOffMode: 'NONE',
+    categoryMargins: [],
+    brandMargins: [],
+    productMargins: [],
+  });
+  const [purRetailPrice, setPurRetailPrice] = useState('');
+  const [purMechanicPrice, setPurMechanicPrice] = useState('');
+  const [purManualPriceOverride, setPurManualPriceOverride] = useState(false);
+  const [purApprovePriceUpdate, setPurApprovePriceUpdate] = useState(false);
+  const [purNewName, setPurNewName] = useState('');
+  const [purNewSku, setPurNewSku] = useState('');
+  const [purNewCategory, setPurNewCategory] = useState('General');
+  const [purNewMrp, setPurNewMrp] = useState('');
+
+  useEffect(() => {
+    if (tab !== 'purchases') return;
+    fetch('/api/owner/pricing/settings', { headers: authHeaders() })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.ok && d.settings) setPurPricingSettings(d.settings);
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   useEffect(() => {
     if (!purProductId && products.length > 0) {
-      setPurProductId(products[0].Product_ID);
-      setPurPrice(String(products[0].Purchase_Price));
+      const first = products[0];
+      setPurProductId(first.Product_ID);
+      setPurPrice(String(first.Purchase_Price));
+      setPurBrand(first.Brand || first.Product_Name.split(/\s+/)[0] || '');
     }
   }, [products, purProductId]);
+
+  const selectedPurchaseProduct = useMemo(
+    () => products.find((p) => p.Product_ID === purProductId),
+    [products, purProductId]
+  );
+  const isPurchaseBattery = useMemo(
+    () => purMode === 'existing' && Boolean(selectedPurchaseProduct && isBatteryProduct(selectedPurchaseProduct)),
+    [purMode, selectedPurchaseProduct]
+  );
+
+  const purEffectiveMargins = useMemo(() => {
+    const pid = purMode === 'existing' ? purProductId : '';
+    const catNorm = (
+      purMode === 'existing' ? selectedPurchaseProduct?.Category || '' : purNewCategory
+    )
+      .trim()
+      .toLowerCase();
+    const brandNorm = (purMode === 'existing' ? selectedPurchaseProduct?.Brand || purBrand : purBrand)
+      .trim()
+      .toLowerCase();
+    if (pid) {
+      const pRule = purPricingSettings.productMargins.find((pm) => pm.productId === pid);
+      if (pRule) {
+        return {
+          retailMarginPct: pRule.retailMarginPct,
+          mechanicMarginPct: pRule.mechanicMarginPct,
+          calculationMode: 'PERCENTAGE_MARGIN' as const,
+          source: 'PRODUCT' as const,
+        };
+      }
+    }
+    if (catNorm && Array.isArray(purPricingSettings.categoryMargins)) {
+      const cRule = purPricingSettings.categoryMargins.find(
+        (cm) => cm.enabled !== false && cm.category.trim().toLowerCase() === catNorm
+      );
+      if (cRule) {
+        return {
+          retailMarginPct: cRule.retailMarginPct,
+          mechanicMarginPct: cRule.mechanicMarginPct,
+          calculationMode: cRule.calculationMode || ('PERCENTAGE_MARGIN' as const),
+          source: 'CATEGORY' as const,
+        };
+      }
+    }
+    if (brandNorm) {
+      const bRule = purPricingSettings.brandMargins.find(
+        (bm) => bm.brand.trim().toLowerCase() === brandNorm
+      );
+      if (bRule) {
+        return {
+          retailMarginPct: bRule.retailMarginPct,
+          mechanicMarginPct: bRule.mechanicMarginPct,
+          calculationMode: 'PERCENTAGE_MARGIN' as const,
+          source: 'BRAND' as const,
+        };
+      }
+    }
+    return {
+      retailMarginPct: purPricingSettings.defaultRetailMarginPct,
+      mechanicMarginPct: purPricingSettings.defaultMechanicMarginPct,
+      calculationMode: 'PERCENTAGE_MARGIN' as const,
+      source: 'GLOBAL' as const,
+    };
+  }, [purMode, purProductId, selectedPurchaseProduct, purNewCategory, purBrand, purPricingSettings]);
+
+  const purCurrentMrp = useMemo(() => {
+    if (purMode === 'new') return Number(purNewMrp || 0);
+    return Number(selectedPurchaseProduct?.MRP || 0);
+  }, [purMode, purNewMrp, selectedPurchaseProduct]);
+
+  useEffect(() => {
+    if (!purPricingSettings.autoCalcEnabled || purManualPriceOverride) return;
+    const cost = Number(purPrice || 0);
+    if (!Number.isFinite(cost) || cost <= 0) return;
+    const prec = purPricingSettings.currencyPrecision ?? 2;
+    const factor = Math.pow(10, prec);
+    const rawR =
+      purEffectiveMargins.calculationMode === 'FIXED_MARKUP'
+        ? cost + purEffectiveMargins.retailMarginPct
+        : cost + (cost * purEffectiveMargins.retailMarginPct) / 100;
+    const rawM =
+      purEffectiveMargins.calculationMode === 'FIXED_MARKUP'
+        ? cost + purEffectiveMargins.mechanicMarginPct
+        : cost + (cost * purEffectiveMargins.mechanicMarginPct) / 100;
+    const exactR = Math.round((rawR + Number.EPSILON) * factor) / factor;
+    const exactM = Math.round((rawM + Number.EPSILON) * factor) / factor;
+    const rMode = purPricingSettings.roundOffMode || 'NONE';
+    const step = rMode === 'NEAREST_10' ? 10 : rMode === 'NEAREST_5' ? 5 : rMode === 'NEAREST_1' ? 1 : 0;
+    const calcR = step > 0 ? Math.round(exactR / step) * step : exactR;
+    const calcM = step > 0 ? Math.round(exactM / step) * step : exactM;
+    setPurRetailPrice(calcR.toFixed(prec));
+    setPurMechanicPrice(calcM.toFixed(prec));
+  }, [
+    purPrice,
+    purEffectiveMargins,
+    purPricingSettings.autoCalcEnabled,
+    purPricingSettings.currencyPrecision,
+    purPricingSettings.roundOffMode,
+    purManualPriceOverride,
+  ]);
+
+  const purValidationWarnings = useMemo(() => {
+    const warnings: string[] = [];
+    const cost = Number(purPrice || 0);
+    const ret = Number(purRetailPrice || 0);
+    const mech = Number(purMechanicPrice || 0);
+    const mrp = purCurrentMrp;
+    if (!Number.isFinite(cost) || cost <= 0) warnings.push('Purchase Price missing.');
+    if (!Number.isFinite(mrp) || mrp <= 0) warnings.push('MRP missing.');
+    if (cost > 0 && mrp > 0 && cost > mrp + 0.0001) warnings.push('Purchase Price exceeds MRP.');
+    if (ret > 0 && mrp > 0 && ret > mrp + 0.0001) warnings.push('Retail Price exceeds MRP.');
+    if (mech > 0 && mrp > 0 && mech > mrp + 0.0001) warnings.push('Mechanic Price exceeds MRP.');
+    return warnings;
+  }, [purPrice, purRetailPrice, purMechanicPrice, purCurrentMrp]);
+
+  const purFilteredProducts = useMemo(() => {
+    const q = purProductSearch.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter((p) =>
+      `${p.Product_ID} ${p.Product_Name} ${p.SKU} ${p.Category}`.toLowerCase().includes(q)
+    );
+  }, [products, purProductSearch]);
+
+  useEffect(() => {
+    if (!isPurchaseBattery) {
+      setPurSerialNumbers([]);
+      return;
+    }
+    const count = Math.max(0, Math.min(200, Math.floor(Number(purQty || 0))));
+    setPurSerialNumbers((prev) => {
+      if (prev.length === count) return prev;
+      const next = prev.slice(0, count);
+      while (next.length < count) next.push('');
+      return next;
+    });
+  }, [isPurchaseBattery, purQty]);
+
+  const purchaseSerialDiagnostics = useMemo(() => {
+    const counts = new Map<string, number>();
+    let filledCount = 0;
+    for (const raw of purSerialNumbers) {
+      const norm = normalizeSerialNumber(raw);
+      if (norm) {
+        filledCount += 1;
+        counts.set(norm, (counts.get(norm) || 0) + 1);
+      }
+    }
+    const duplicates = new Set<string>();
+    for (const [key, count] of counts.entries()) {
+      if (count > 1) duplicates.add(key);
+    }
+    return { filledCount, duplicates };
+  }, [purSerialNumbers]);
+
+  function applyBatchSerialPaste() {
+    const parsed = parseBatchSerialInput(purBatchPasteText);
+    if (parsed.length === 0) return;
+    const count = Math.max(1, Math.min(200, Math.floor(Number(purQty || parsed.length))));
+    setPurSerialNumbers((prev) => {
+      const next = [...prev];
+      while (next.length < count) next.push('');
+      let cursor = 0;
+      for (const serial of parsed) {
+        while (cursor < count && next[cursor].trim() !== '') {
+          cursor += 1;
+        }
+        if (cursor >= count) break;
+        next[cursor] = serial;
+        cursor += 1;
+      }
+      return next.slice(0, count);
+    });
+    setPurBatchPasteText('');
+  }
 
   async function handleRecordPurchase(e: FormEvent) {
     e.preventDefault();
     setBanner(null);
+
+    if (isPurchaseBattery) {
+      const expectedQty = Math.floor(Number(purQty || 0));
+      const normalized = purSerialNumbers.map((s) => normalizeSerialNumber(s));
+      if (normalized.length !== expectedQty || normalized.some((s) => !s)) {
+        setBanner({
+          type: 'err',
+          text: `Enter all ${expectedQty} battery serial number(s) before saving this purchase.`,
+        });
+        return;
+      }
+      if (purchaseSerialDiagnostics.duplicates.size > 0) {
+        setBanner({
+          type: 'err',
+          text: `Duplicate serial number detected (${Array.from(purchaseSerialDiagnostics.duplicates).join(', ')}). Each battery unit requires a unique serial.`,
+        });
+        return;
+      }
+    }
+
+    if (purMode === 'new') {
+      if (!purNewName.trim() || !purNewSku.trim()) {
+        setBanner({ type: 'err', text: 'Product Name and SKU are required for a new product.' });
+        return;
+      }
+      if (purValidationWarnings.length > 0) {
+        setBanner({
+          type: 'err',
+          text: `MRP validation blocked save: ${purValidationWarnings.join(' ')}`,
+        });
+        return;
+      }
+      if (!purApprovePriceUpdate) {
+        setBanner({
+          type: 'err',
+          text: 'Please check the Owner approval box before saving the new product and purchase.',
+        });
+        return;
+      }
+      const createRes = await fetch('/api/owner/products', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          Product_Name: purNewName.trim(),
+          SKU: purNewSku.trim().toUpperCase(),
+          Category: purNewCategory.trim() || 'General',
+          Brand: purBrand.trim(),
+          MRP: Number(purNewMrp || 0),
+          Purchase_Price: Number(purPrice || 0),
+          Retail_Price: Number(purRetailPrice || 0),
+          Mechanic_Price: Number(purMechanicPrice || 0),
+          Current_Stock: 0,
+          Status: 'ACTIVE',
+        }),
+      });
+      const createData = await createRes.json();
+      if (!createData.ok || !createData.product?.Product_ID) {
+        setBanner({ type: 'err', text: createData.error || 'Could not create new product.' });
+        return;
+      }
+      const newPid = String(createData.product.Product_ID);
+      const res = await fetch('/api/owner/purchases', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: newPid,
+          quantity: Number(purQty),
+          purchasePrice: Number(purPrice),
+          supplierName: purSupplier || 'General Supplier',
+          invoiceNo: purInvoice,
+          purchaseDate: purDate || undefined,
+          brand: purBrand.trim() || undefined,
+          notes: purNotes,
+          pricingUpdate: {
+            approved: true,
+            retailPrice: Number(purRetailPrice),
+            mechanicPrice: Number(purMechanicPrice),
+            retailMarginPct: purEffectiveMargins.retailMarginPct,
+            mechanicMarginPct: purEffectiveMargins.mechanicMarginPct,
+            marginSource: purEffectiveMargins.source,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setBanner({ type: 'err', text: data.error || 'Purchase entry failed' });
+        return;
+      }
+      setBanner({
+        type: 'ok',
+        text: `New product created & purchase saved. Current stock: ${data.currentStock}. Price sync: ${data.priceSyncStatus || 'APPROVED'}.`,
+      });
+      setPurNewName('');
+      setPurNewSku('');
+      setPurNewMrp('');
+      setPurApprovePriceUpdate(false);
+      setPurManualPriceOverride(false);
+      setPurSupplier('');
+      setPurInvoice('');
+      setPurNotes('');
+      loadAll();
+      return;
+    }
+
+    if (purApprovePriceUpdate && purValidationWarnings.length > 0) {
+      setBanner({
+        type: 'err',
+        text: `MRP validation blocked approved price update: ${purValidationWarnings.join(' ')}`,
+      });
+      return;
+    }
+
     const res = await fetch('/api/owner/purchases', {
       method: 'POST',
       headers: authHeaders(),
@@ -1715,7 +1992,25 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         purchasePrice: Number(purPrice),
         supplierName: purSupplier || 'General Supplier',
         invoiceNo: purInvoice,
+        purchaseDate: purDate || undefined,
+        brand: isPurchaseBattery ? purBrand.trim() : undefined,
+        warrantyMonths: isPurchaseBattery ? Number(purWarrantyMonths || 0) : undefined,
+        serialNumbers: isPurchaseBattery
+          ? purSerialNumbers.map((s) => normalizeSerialNumber(s))
+          : undefined,
         notes: purNotes,
+        ...(purApprovePriceUpdate
+          ? {
+              pricingUpdate: {
+                approved: true,
+                retailPrice: Number(purRetailPrice),
+                mechanicPrice: Number(purMechanicPrice),
+                retailMarginPct: purEffectiveMargins.retailMarginPct,
+                mechanicMarginPct: purEffectiveMargins.mechanicMarginPct,
+                marginSource: purEffectiveMargins.source,
+              },
+            }
+          : {}),
       }),
     });
     const data = await res.json();
@@ -1723,10 +2018,26 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: data.error || 'Purchase entry failed' });
       return;
     }
-    setBanner({ type: 'ok', text: `Purchase saved. Current stock is now ${data.currentStock}.` });
+    const syncNote = purApprovePriceUpdate
+      ? data.priceSyncStatus === 'SYNCED'
+        ? ' Retail & Mechanic prices synced to Google Sheets.'
+        : data.priceSyncError
+          ? ` Price sync note: ${data.priceSyncError}`
+          : ` Price sync status: ${data.priceSyncStatus}.`
+      : '';
+    setBanner({
+      type: data.priceSyncStatus === 'FAILED' ? 'err' : 'ok',
+      text: (isPurchaseBattery
+        ? `Battery purchase saved with ${purSerialNumbers.length} serial number(s). Current stock is now ${data.currentStock}.`
+        : `Purchase saved. Current stock is now ${data.currentStock}.`) + syncNote,
+    });
     setPurSupplier('');
     setPurInvoice('');
     setPurNotes('');
+    setPurSerialNumbers([]);
+    setPurBatchPasteText('');
+    setPurApprovePriceUpdate(false);
+    setPurManualPriceOverride(false);
     loadAll();
   }
 
@@ -1738,12 +2049,87 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [salePaymentMode, setSalePaymentMode] = useState('CASH');
   const [saleDraftPid, setSaleDraftPid] = useState('');
   const [saleDraftQty, setSaleDraftQty] = useState('1');
-  const [saleCart, setSaleCart] = useState<Array<{ productId: string; quantity: number }>>([]);
+  const [saleCart, setSaleCart] = useState<
+    Array<{
+      productId: string;
+      quantity: number;
+      serialNumbers?: string[];
+      warrantyMonths?: number;
+    }>
+  >([]);
+  const [saleScannerProductId, setSaleScannerProductId] = useState<string | null>(null);
+  const [saleSerialSearchByPid, setSaleSerialSearchByPid] = useState<Record<string, string>>({});
+  const [saleWalletRedeemInput, setSaleWalletRedeemInput] = useState('');
+  const [saleLoyaltyPreview, setSaleLoyaltyPreview] = useState<InvoiceLoyaltyPreview | null>(null);
+  const [saleLoyaltyWallet, setSaleLoyaltyWallet] = useState<MechanicWalletSnapshot | null>(null);
+  const [saleLoyaltyLoading, setSaleLoyaltyLoading] = useState(false);
+
+  useEffect(() => {
+    if (tab !== 'sales' || saleBuyerType !== 'MECHANIC' || !saleBuyerUserId) {
+      setSaleLoyaltyPreview(null);
+      setSaleLoyaltyWallet(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setSaleLoyaltyLoading(true);
+      try {
+        const res = await fetch('/api/owner/sales/preview-loyalty', {
+          method: 'POST',
+          headers: authHeaders(),
+          signal: controller.signal,
+          body: JSON.stringify({
+            buyerType: 'MECHANIC',
+            buyerUserId: saleBuyerUserId,
+            walletRedeemAmount: Number(saleWalletRedeemInput || 0),
+            items: saleCart.map((l) => ({ productId: l.productId, quantity: l.quantity })),
+          }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ok) {
+          setSaleLoyaltyPreview(data.preview || null);
+          setSaleLoyaltyWallet(data.wallet || null);
+        }
+      } catch {
+        // Ignore aborted or transient preview requests
+      } finally {
+        setSaleLoyaltyLoading(false);
+      }
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [tab, saleBuyerType, saleBuyerUserId, saleCart, saleWalletRedeemInput, authHeaders]);
+
   const [salesPaymentFilter, setSalesPaymentFilter] = useState<
-    'ALL' | 'CASH' | 'UPI' | 'CREDIT_PENDING' | 'CREDIT_PAID'
+    'ALL' | 'FINALIZED' | 'DRAFT' | 'CANCELLED' | 'CASH' | 'UPI' | 'CREDIT_PENDING' | 'CREDIT_PAID'
   >('ALL');
   const [salesQuery, setSalesQuery] = useState('');
   const [settlingSaleId, setSettlingSaleId] = useState<string | null>(null);
+  const [printingSale, setPrintingSale] = useState<SaleRecord | null>(null);
+  const [cancelConfirmSaleId, setCancelConfirmSaleId] = useState<string | null>(null);
+  const [cancellingSale, setCancellingSale] = useState(false);
+
+  // Draft finalization modal state
+  const [finalizingDraftSale, setFinalizingDraftSale] = useState<SaleRecord | null>(null);
+  const [draftFinalizeLines, setDraftFinalizeLines] = useState<
+    Array<{
+      productId: string;
+      productName: string;
+      sku: string;
+      quantity: number;
+      unitPrice: number;
+      isBattery: boolean;
+      serialNumbers: string[];
+      warrantyMonths: number;
+    }>
+  >([]);
+  const [draftFinalizePaymentMode, setDraftFinalizePaymentMode] = useState('CASH');
+  const [draftFinalizePhone, setDraftFinalizePhone] = useState('');
+  const [draftFinalizeBusy, setDraftFinalizeBusy] = useState(false);
+  const [draftFinalizeError, setDraftFinalizeError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!saleDraftPid && products.length > 0) {
@@ -1754,6 +2140,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   function addToSaleCart() {
     const qty = Math.floor(Number(saleDraftQty || 0));
     if (!saleDraftPid || qty <= 0) return;
+    const prod = products.find((p) => p.Product_ID === saleDraftPid);
+    const isBattery = Boolean(prod && isBatteryProduct(prod));
     setSaleCart((prev) => {
       const existing = prev.find((i) => i.productId === saleDraftPid);
       if (existing) {
@@ -1761,24 +2149,88 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           i.productId === saleDraftPid ? { ...i, quantity: i.quantity + qty } : i
         );
       }
-      return [...prev, { productId: saleDraftPid, quantity: qty }];
+      return [
+        ...prev,
+        {
+          productId: saleDraftPid,
+          quantity: qty,
+          ...(isBattery ? { serialNumbers: [], warrantyMonths: 24 } : {}),
+        },
+      ];
     });
   }
 
-  async function handleRecordSale(e: FormEvent) {
-    e.preventDefault();
+  function toggleCartBatterySerial(productId: string, serialNumber: string, maxQty: number) {
+    const norm = normalizeSerialNumber(serialNumber);
+    setSaleCart((prev) =>
+      prev.map((line) => {
+        if (line.productId !== productId) return line;
+        const current = line.serialNumbers || [];
+        const existsIdx = current.findIndex((s) => normalizeSerialNumber(s) === norm);
+        if (existsIdx !== -1) {
+          return {
+            ...line,
+            serialNumbers: current.filter((_, idx) => idx !== existsIdx),
+          };
+        }
+        if (current.length >= maxQty) {
+          if (maxQty === 1) {
+            return { ...line, serialNumbers: [serialNumber] };
+          }
+          setBanner({
+            type: 'err',
+            text: `Already selected ${maxQty} serial number(s) for this line. Increase quantity or deselect one first.`,
+          });
+          return line;
+        }
+        return {
+          ...line,
+          serialNumbers: [...current, serialNumber],
+        };
+      })
+    );
+  }
+
+  async function submitSaleInvoice(status: 'FINALIZED' | 'DRAFT') {
     setBanner(null);
+
+    if (status === 'FINALIZED') {
+      for (const line of saleCart) {
+        const prod = products.find((p) => p.Product_ID === line.productId);
+        if (prod && isBatteryProduct(prod)) {
+          const picked = line.serialNumbers || [];
+          if (picked.length !== line.quantity) {
+            setBanner({
+              type: 'err',
+              text: `Select ${line.quantity} available serial number(s) for battery "${prod.Product_Name}" before finalizing, or save as Draft.`,
+            });
+            return;
+          }
+        }
+      }
+    }
+
     const res = await fetch('/api/owner/sales', {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify({
+        status,
         buyerType: saleBuyerType,
         buyerUserId: saleBuyerUserId,
         buyerName: saleBuyerName || (saleBuyerType === 'MECHANIC' ? 'Mechanic Buyer' : 'Walk-in Customer'),
         buyerPhone: saleBuyerPhone.trim(),
         paymentMode: salePaymentMode,
-        orderId: activeBillingOrderId || '',
-        items: saleCart,
+        walletRedeemAmount:
+          saleBuyerType === 'MECHANIC' && saleBuyerUserId
+            ? Math.max(0, Number(saleWalletRedeemInput || 0))
+            : 0,
+        orderId: status === 'FINALIZED' ? activeBillingOrderId || '' : '',
+        items: saleCart.map((line) => ({
+          productId: line.productId,
+          quantity: line.quantity,
+          serialNumbers: status === 'FINALIZED' ? line.serialNumbers : undefined,
+          warrantyMonths: line.warrantyMonths,
+        })),
       }),
     });
     const data = await res.json();
@@ -1786,17 +2238,154 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: data.error || 'Sale entry failed' });
       return;
     }
-    const ptsText = Number(data.sale.Points_Earned || 0) > 0 ? ` · +${data.sale.Points_Earned} pts credited` : '';
-    setBanner({
-      type: 'ok',
-      text: `Sale ${data.sale.Invoice_No} recorded (₹${data.sale.Total_Amount.toFixed(2)}${ptsText}). Stock updated.`,
-    });
+    if (status === 'DRAFT') {
+      setBanner({
+        type: 'ok',
+        text: `Draft invoice ${data.sale.Invoice_No} saved without reserving battery serials or deducting stock.`,
+      });
+    } else {
+      const ptsText = Number(data.sale.Points_Earned || 0) > 0 ? ` · +${data.sale.Points_Earned} pts credited` : '';
+      const discText =
+        Number(data.sale.Invoice_Discount_Amount || 0) > 0
+          ? ` · Slab Discount -₹${Number(data.sale.Invoice_Discount_Amount).toFixed(2)}`
+          : '';
+      const walText =
+        Number(data.sale.Wallet_Redeemed_Amount || 0) > 0
+          ? ` · Wallet -₹${Number(data.sale.Wallet_Redeemed_Amount).toFixed(2)}`
+          : '';
+      const upgradeText = data.loyaltySummary?.crossedHigherSlab
+        ? ` 🎉 Unlocked ${data.loyaltySummary.projectedSlab?.label || 'higher loyalty slab'}!`
+        : '';
+      setBanner({
+        type: 'ok',
+        text: `Sale ${data.sale.Invoice_No} finalized (Net ₹${data.sale.Total_Amount.toFixed(2)}${discText}${walText}${ptsText}).${upgradeText}`,
+      });
+    }
     setSaleCart([]);
     setSaleBuyerUserId('');
     setSaleBuyerName('');
     setSaleBuyerPhone('');
+    setSaleWalletRedeemInput('');
+    setSaleLoyaltyPreview(null);
+    setSaleLoyaltyWallet(null);
     setActiveBillingOrderId(null);
     loadAll();
+  }
+
+  async function handleRecordSale(e: FormEvent) {
+    e.preventDefault();
+    await submitSaleInvoice('FINALIZED');
+  }
+
+  async function handleOpenFinalizeDraft(sale: SaleRecord) {
+    setDraftFinalizeError(null);
+    const items = saleItems.filter((it) => it.Sale_ID === sale.Sale_ID);
+    const freshBatRes = await fetchJson('/api/owner/battery-serials?status=IN_STOCK');
+    if (freshBatRes.ok) {
+      setAvailableBatterySerials(Array.isArray(freshBatRes.serials) ? freshBatRes.serials : []);
+    }
+    setDraftFinalizeLines(
+      items.map((it) => {
+        const prod = products.find((p) => p.Product_ID === it.Product_ID);
+        const isBat = Boolean(prod && isBatteryProduct(prod));
+        return {
+          productId: it.Product_ID,
+          productName: it.Product_Name,
+          sku: it.SKU,
+          quantity: it.Quantity,
+          unitPrice: it.Unit_Price,
+          isBattery: isBat,
+          serialNumbers: [],
+          warrantyMonths: it.Warranty_Months ?? 24,
+        };
+      })
+    );
+    setDraftFinalizePaymentMode(sale.Payment_Mode || 'CASH');
+    setDraftFinalizePhone(sale.Buyer_Phone || '');
+    setFinalizingDraftSale(sale);
+  }
+
+  async function handleConfirmFinalizeDraft(e: FormEvent) {
+    e.preventDefault();
+    if (!finalizingDraftSale) return;
+    setDraftFinalizeError(null);
+
+    for (const line of draftFinalizeLines) {
+      if (line.isBattery && line.serialNumbers.length !== line.quantity) {
+        setDraftFinalizeError(
+          `Select ${line.quantity} available IN_STOCK serial number(s) for ${line.productName}.`
+        );
+        return;
+      }
+    }
+
+    setDraftFinalizeBusy(true);
+    try {
+      const res = await fetch(
+        `/api/owner/sales/${encodeURIComponent(finalizingDraftSale.Sale_ID)}/finalize`,
+        {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            paymentMode: draftFinalizePaymentMode,
+            buyerPhone: draftFinalizePhone.trim(),
+            items: draftFinalizeLines.map((l) => ({
+              productId: l.productId,
+              quantity: l.quantity,
+              unitPrice: l.unitPrice,
+              serialNumbers: l.isBattery ? l.serialNumbers : undefined,
+              warrantyMonths: l.isBattery ? l.warrantyMonths : undefined,
+            })),
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not finalize draft invoice.');
+      }
+      setBanner({
+        type: 'ok',
+        text: `Invoice ${data.sale.Invoice_No} finalized! Stock deducted & battery serials marked SOLD.`,
+      });
+      setFinalizingDraftSale(null);
+      loadAll();
+    } catch (err) {
+      setDraftFinalizeError(err instanceof Error ? err.message : 'Unable to finalize draft.');
+    } finally {
+      setDraftFinalizeBusy(false);
+    }
+  }
+
+  async function handleCancelSale(saleId: string, invoiceNo: string) {
+    setBanner(null);
+    setCancellingSale(true);
+    try {
+      const res = await fetch(`/api/owner/sales/${encodeURIComponent(saleId)}/cancel`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to cancel sale invoice.');
+      }
+      const serialMsg =
+        Number(data.restoredSerialCount || 0) > 0
+          ? ` ${data.restoredSerialCount} battery serial(s) restored to IN_STOCK.`
+          : '';
+      setBanner({
+        type: 'ok',
+        text: `Invoice ${invoiceNo} cancelled and stock restored.${serialMsg}`,
+      });
+      setCancelConfirmSaleId(null);
+      loadAll();
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to cancel sale invoice.',
+      });
+    } finally {
+      setCancellingSale(false);
+    }
   }
 
   async function handleSettleCredit(
@@ -1867,6 +2456,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   async function handleDeletePurchase(purId: string, invoiceNo: string) {
     setBanner(null);
+    setDeletingPurchase(true);
     try {
       const res = await fetch(`/api/owner/purchases/${purId}`, {
         method: 'DELETE',
@@ -1875,14 +2465,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || 'Failed to delete purchase.');
       setBanner({ type: 'ok', text: `Purchase ${invoiceNo} deleted and stock adjusted.` });
+      setConfirmDeletePurchase(null);
       loadAll();
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Unable to delete purchase.' });
+    } finally {
+      setDeletingPurchase(false);
     }
   }
 
   async function handleDeleteSale(saleId: string, invoiceNo: string) {
     setBanner(null);
+    setDeletingSale(true);
     try {
       const res = await fetch(`/api/owner/sales/${saleId}`, {
         method: 'DELETE',
@@ -1891,9 +2485,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || 'Failed to delete sale invoice.');
       setBanner({ type: 'ok', text: `Sale invoice ${invoiceNo} deleted and stock restored.` });
+      setConfirmDeleteSale(null);
       loadAll();
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Unable to delete sale invoice.' });
+    } finally {
+      setDeletingSale(false);
     }
   }
 
@@ -1915,17 +2512,23 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   async function handleClearSearchLeads() {
     setBanner(null);
-    const res = await fetch('/api/owner/search-leads', {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (!data.ok) {
-      setBanner({ type: 'err', text: data.error || 'Failed to clear customer search log' });
-      return;
+    setClearingLeads(true);
+    try {
+      const res = await fetch('/api/owner/search-leads', {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setBanner({ type: 'err', text: data.error || 'Failed to clear customer search log' });
+        return;
+      }
+      setBanner({ type: 'ok', text: 'Customer search history cleared.' });
+      setConfirmClearLeads(false);
+      loadAll();
+    } finally {
+      setClearingLeads(false);
     }
-    setBanner({ type: 'ok', text: 'Customer search history cleared.' });
-    loadAll();
   }
 
   function handleBillOrderInSales(order: OrderRequestRecord) {
@@ -1936,10 +2539,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     );
     setSaleBuyerPhone(order.Contact_Phone || '');
     setSaleCart(
-      order.Items.map((it) => ({
-        productId: it.Product_ID,
-        quantity: it.Quantity,
-      }))
+      order.Items.map((it) => {
+        const prod = products.find((p) => p.Product_ID === it.Product_ID);
+        const isBattery = Boolean(prod && isBatteryProduct(prod));
+        return {
+          productId: it.Product_ID,
+          quantity: it.Quantity,
+          ...(isBattery ? { serialNumbers: [], warrantyMonths: 24 } : {}),
+        };
+      })
     );
     setActiveBillingOrderId(order.Order_ID);
     setTab('sales');
@@ -2092,6 +2700,15 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     if (data.urlChanged) {
       hasLoadedProductsRef.current = false;
       loadedSecondaryTabsRef.current.delete('products');
+      setSheetsAuthStatus({
+        status: 'NOT_AUTHENTICATED',
+        connected: false,
+        expired: false,
+        username: '',
+        expiresAt: 0,
+        expiredAt: 0,
+      });
+      void loadSheetsAuthStatus();
     }
     return persistedUrl;
   }
@@ -2180,6 +2797,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       }
       setSheetsConnectionFeedback({ type: 'ok', text: msg });
       setBanner({ type: 'ok', text: msg });
+      void loadSheetsAuthStatus();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Test connection failed.';
       setSheetsConnectionFeedback({ type: 'err', text: msg });
@@ -2207,12 +2825,24 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         body: JSON.stringify(targetUrl ? { appsScriptUrl: targetUrl } : {}),
       });
       if (res.status === 401 || res.status === 403) {
-        onLogout();
-        throw new Error('Unauthorized Owner session');
+        let authErrData: { sheetsCredentialError?: boolean; error?: string } = {};
+        try {
+          authErrData = await safeJson<{ sheetsCredentialError?: boolean; error?: string }>(res);
+        } catch {
+          // Non-JSON 401/403 triggers portal logout
+        }
+        if (!authErrData.sheetsCredentialError) {
+          onLogout();
+          throw new Error('Unauthorized Owner session');
+        }
+        throw new Error(authErrData.error || 'Google Sheet Owner access denied.');
       }
       const data = await safeJson<{
         ok?: boolean;
         sheetsAuthRequired?: boolean;
+        sheetsAuthExpired?: boolean;
+        sheetsAuthStatus?: 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED';
+        username?: string;
         error?: string;
         imported?: number;
         updated?: number;
@@ -2222,8 +2852,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         savedAppsScriptUrl?: string;
       }>(res);
       if (!res.ok || !data.ok) {
-        if (data.sheetsAuthRequired) {
+        if (data.sheetsAuthRequired || res.status === 428) {
+          const isExpired = Boolean(data.sheetsAuthExpired || data.sheetsAuthStatus === 'EXPIRED');
           setSheetsAuthRequired(true);
+          setSheetsAuthStatus((prev) => ({
+            status: isExpired ? 'EXPIRED' : 'NOT_AUTHENTICATED',
+            connected: false,
+            expired: isExpired,
+            username: String(data.username ?? prev?.username ?? ''),
+            expiresAt: isExpired ? Number(prev?.expiresAt ?? 0) : 0,
+            expiredAt: isExpired ? Date.now() : 0,
+          }));
+          void loadSheetsAuthStatus();
         }
         throw new Error(data.error || 'Could not pull products from Google Sheet.');
       }
@@ -2240,6 +2880,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       }.`;
       setSheetsConnectionFeedback({ type: 'ok', text: msg });
       setBanner({ type: 'ok', text: msg });
+      void loadSheetsAuthStatus();
       loadAll();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Pull from Google Sheet failed.';
@@ -2280,20 +2921,23 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           password: sheetPassword,
         }),
       });
-      if (res.status === 401 || res.status === 403) {
-        onLogout();
-        throw new Error('Unauthorized Owner session');
-      }
       const data = await safeJson<{
         ok?: boolean;
         error?: string;
+        sheetsCredentialError?: boolean;
+        status?: 'AUTHENTICATED' | 'EXPIRED' | 'NOT_AUTHENTICATED';
         connected?: boolean;
+        expired?: boolean;
         username?: string;
         expiresAt?: number;
         totalProducts?: number;
         withPurchasePrice?: number;
         withMechanicPrice?: number;
       }>(res);
+      if ((res.status === 401 || res.status === 403) && !data.sheetsCredentialError) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Google Sheet Owner authentication failed.');
       }
@@ -2303,11 +2947,14 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setProductsError(null);
       setPricingNotice(null);
       setSheetsAuthStatus({
-        connected: Boolean(data.connected),
+        status: 'AUTHENTICATED',
+        connected: Boolean(data.connected ?? true),
+        expired: false,
         username: String(data.username || trimmedUser),
         expiresAt: Number(data.expiresAt || 0),
+        expiredAt: 0,
       });
-      const okMsg = `Google Sheet Owner authenticated (@${data.username || trimmedUser}). Loaded ${data.totalProducts ?? 0} products (${data.withPurchasePrice ?? 0} Purchase_Price, ${data.withMechanicPrice ?? 0} Mechanic_Price) and persisted session across restarts.`;
+      const okMsg = `Google Sheet Owner Authenticated (@${data.username || trimmedUser}). Loaded ${data.totalProducts ?? 0} products (${data.withPurchasePrice ?? 0} Purchase_Price, ${data.withMechanicPrice ?? 0} Mechanic_Price) with persisted encrypted session.`;
       setSheetsConnectionFeedback({ type: 'ok', text: okMsg });
       setBanner({ type: 'ok', text: okMsg });
       await Promise.all([loadProducts({ refresh: true }), loadDashboardSummary()]);
@@ -2316,6 +2963,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setSheetsConnectionFeedback({ type: 'err', text: msg });
       setProductsError(msg);
       setBanner({ type: 'err', text: msg });
+      void loadSheetsAuthStatus();
     } finally {
       setSheetsAuthLoading(false);
     }
@@ -2340,9 +2988,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Could not clear Google Sheet Owner session.');
       }
-      setSheetsAuthStatus({ connected: false, username: '', expiresAt: 0 });
+      setSheetPassword('');
+      setSheetsAuthStatus({
+        status: 'NOT_AUTHENTICATED',
+        connected: false,
+        expired: false,
+        username: '',
+        expiresAt: 0,
+        expiredAt: 0,
+      });
       setSheetsAuthRequired(true);
-      const msg = 'Google Sheet Owner token cleared from this server.';
+      const msg = 'Google Sheet Owner session signed out and cleared from this server.';
       setSheetsConnectionFeedback({ type: 'ok', text: msg });
       setBanner({ type: 'ok', text: msg });
     } catch (err) {
@@ -2398,6 +3054,213 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setBanner({ type: 'err', text: msg });
     } finally {
       setCopyingCodeGs(false);
+    }
+  }
+
+  async function handleDownloadAppsScriptCode() {
+    setBanner(null);
+    setSheetsConnectionFeedback(null);
+    setDownloadingCodeGs(true);
+    try {
+      const res = await fetch('/api/owner/apps-script-code/download', {
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        throw new Error('Unauthorized Owner session');
+      }
+      if (!res.ok) {
+        throw new Error('Could not download google-apps-script/Code.gs.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'Code.gs';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      const msg = `Downloaded exact Code.gs (${blob.size.toLocaleString('en-IN')} bytes). Open Google Sheet -> Extensions -> Apps Script, replace Code.gs, save, and deploy a New version.`;
+      setSheetsConnectionFeedback({ type: 'ok', text: msg });
+      setBanner({ type: 'ok', text: `Downloaded Code.gs (${blob.size.toLocaleString('en-IN')} bytes).` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not download Code.gs.';
+      setSheetsConnectionFeedback({ type: 'err', text: msg });
+      setBanner({ type: 'err', text: msg });
+    } finally {
+      setDownloadingCodeGs(false);
+    }
+  }
+
+  async function handleCheckOwnerPasswordStatus() {
+    const trimmedUser = recoveryUsername.trim();
+    if (!trimmedUser) {
+      setRecoveryFeedback({
+        type: 'err',
+        text: 'Enter the existing Owner Username (or 10-digit Phone) from the Google Sheet USERS tab.',
+      });
+      return;
+    }
+    setRecoveryChecking(true);
+    setRecoveryFeedback(null);
+    setRecoveryStatus(null);
+    setRecoveryAuthorized(false);
+    try {
+      const res = await fetch('/api/owner/sheets-auth/password-status', {
+        method: 'POST',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          appsScriptUrl: appsScriptUrl.trim() || undefined,
+          username: trimmedUser,
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<{
+        ok?: boolean;
+        found?: boolean;
+        username?: string;
+        role?: string;
+        active?: boolean;
+        saltPopulated?: boolean;
+        hashPopulated?: boolean;
+        hashFormatValid?: boolean;
+        setupEligible?: boolean;
+        duplicateOwnerCount?: number;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        setRecoveryFeedback({
+          type: 'err',
+          text: data.error || 'Failed to check Owner account status in Google Sheet.',
+        });
+        return;
+      }
+      setRecoveryStatus({
+        found: Boolean(data.found),
+        username: data.username,
+        role: data.role,
+        active: data.active,
+        saltPopulated: Boolean(data.saltPopulated),
+        hashPopulated: Boolean(data.hashPopulated),
+        hashFormatValid: data.hashFormatValid,
+        setupEligible: Boolean(data.setupEligible),
+        duplicateOwnerCount: data.duplicateOwnerCount,
+        message: data.message,
+      });
+    } catch (err) {
+      setRecoveryFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to check Owner account status.',
+      });
+    } finally {
+      setRecoveryChecking(false);
+    }
+  }
+
+  async function handleSetupMissingOwnerPassword() {
+    if (!recoveryStatus?.setupEligible) return;
+    if (!recoveryAuthorized) {
+      setRecoveryFeedback({
+        type: 'err',
+        text: 'Please check the authorization box before setting the missing Owner password.',
+      });
+      return;
+    }
+    if (recoveryNewPassword.length < 8) {
+      setRecoveryFeedback({
+        type: 'err',
+        text: 'New password must be at least 8 characters long.',
+      });
+      return;
+    }
+    if (recoveryConfirmPassword !== recoveryNewPassword) {
+      setRecoveryFeedback({
+        type: 'err',
+        text: 'New password and confirmation password do not match.',
+      });
+      return;
+    }
+    setRecoverySubmitting(true);
+    setRecoveryFeedback(null);
+    const targetUser = recoveryStatus.username || recoveryUsername.trim();
+    const submittedPassword = recoveryNewPassword;
+    const submittedConfirm = recoveryConfirmPassword;
+    try {
+      const res = await fetch('/api/owner/sheets-auth/setup-password', {
+        method: 'POST',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          appsScriptUrl: appsScriptUrl.trim() || undefined,
+          username: targetUser,
+          newPassword: submittedPassword,
+          confirmPassword: submittedConfirm,
+          confirmAuthorized: true,
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await safeJson<{
+        ok?: boolean;
+        verified?: boolean;
+        saltPopulated?: boolean;
+        hashPopulated?: boolean;
+        username?: string;
+        message?: string;
+        error?: string;
+      }>(res);
+      setRecoveryNewPassword('');
+      setRecoveryConfirmPassword('');
+      setRecoveryAuthorized(false);
+      if (!res.ok || !data.ok || !data.verified) {
+        setRecoveryFeedback({
+          type: 'err',
+          text: data.error || 'One-time Owner password setup failed verification.',
+        });
+        return;
+      }
+      setRecoveryStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              saltPopulated: Boolean(data.saltPopulated),
+              hashPopulated: Boolean(data.hashPopulated),
+              hashFormatValid: true,
+              setupEligible: false,
+              message: data.message,
+            }
+          : null
+      );
+      if (data.username) {
+        setSheetUsername(data.username);
+      }
+      const msg =
+        data.message ||
+        'Owner Salt and Password_Hash initialized and read-back verified. Sign in above with your new password to load Private Prices.';
+      setRecoveryFeedback({ type: 'ok', text: msg });
+      setSheetsConnectionFeedback({ type: 'ok', text: msg });
+    } catch (err) {
+      setRecoveryNewPassword('');
+      setRecoveryConfirmPassword('');
+      setRecoveryAuthorized(false);
+      setRecoveryFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to save missing Owner password.',
+      });
+    } finally {
+      setRecoverySubmitting(false);
     }
   }
 
@@ -2474,20 +3337,172 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   const newOrdersCount = orders.filter((o) => o.Status === 'NEW').length;
 
-  const tabs: Array<{ id: OwnerTab; label: string; icon: typeof Package }> = [
-    { id: 'overview', label: 'Overview', icon: BarChart3 },
-    {
-      id: 'orders',
-      label: newOrdersCount > 0 ? `Orders & Leads (${newOrdersCount})` : 'Orders & Leads',
-      icon: Inbox,
-    },
-    { id: 'products', label: 'Products & Categories', icon: Package },
-    { id: 'purchases', label: 'Purchases', icon: Truck },
-    { id: 'sales', label: 'Sales & Invoices', icon: ShoppingCart },
-    { id: 'accounting', label: 'Day Book, P&L & Balance Sheet', icon: Scale },
-    { id: 'reports', label: 'Reports & Stock', icon: History },
-    { id: 'users', label: 'Users & Settings', icon: Users },
-  ];
+  const tabs: Array<SidebarNavItem<OwnerTab>> = useMemo(
+    () => [
+      { id: 'overview', label: 'Overview', icon: BarChart3 },
+      {
+        id: 'orders',
+        label: 'Orders & Leads',
+        icon: Inbox,
+        badgeCount: newOrdersCount,
+      },
+      { id: 'products', label: 'Products & Categories', icon: Package },
+      { id: 'batteries', label: 'Battery Serials', icon: BatteryCharging },
+      { id: 'purchases', label: 'Purchases', icon: Truck },
+      { id: 'pricing', label: 'Auto Pricing', icon: Calculator },
+      { id: 'sales', label: 'Sales & Invoices', icon: ShoppingCart },
+      { id: 'loyalty', label: 'Mechanic Loyalty & Rewards', icon: Gift },
+      { id: 'accounting', label: 'Day Book, P&L & Balance Sheet', icon: Scale },
+      { id: 'reports', label: 'Reports & Stock', icon: History },
+      { id: 'analytics', label: 'Visitor Analytics & Leads', icon: Activity },
+      { id: 'staff', label: 'Staff & Incentives', icon: Award },
+      { id: 'users', label: 'Users & Settings', icon: Users },
+    ],
+    [newOrdersCount]
+  );
+
+  const notifications = useMemo<NotificationItem[]>(() => {
+    const list: NotificationItem[] = [];
+    if (newOrdersCount > 0) {
+      list.push({
+        id: 'new-orders',
+        title: `${newOrdersCount} New Order Request${newOrdersCount === 1 ? '' : 's'}`,
+        detail: 'Incoming spare part requests awaiting review or sales billing.',
+        tone: 'info',
+        actionLabel: 'Review Orders',
+        onAction: () => setTab('orders'),
+      });
+    }
+    if ((summary?.lowStockCount ?? 0) > 0) {
+      list.push({
+        id: 'low-stock',
+        title: `${summary?.lowStockCount} Low-Stock Alert${summary?.lowStockCount === 1 ? '' : 's'}`,
+        detail: 'Active parts have fallen at or below minimum stock threshold.',
+        tone: 'warning',
+        actionLabel: 'View Catalog',
+        onAction: () => setTab('products'),
+      });
+    }
+    if ((overviewCharts?.kpis.pendingCreditCount ?? 0) > 0) {
+      list.push({
+        id: 'pending-credit',
+        title: `${overviewCharts?.kpis.pendingCreditCount} Pending Credit Bill${overviewCharts?.kpis.pendingCreditCount === 1 ? '' : 's'}`,
+        detail: `₹${Number(overviewCharts?.kpis.pendingCreditTotal || 0).toFixed(2)} receivable awaiting collection.`,
+        tone: 'warning',
+        actionLabel: 'Open Credit Bills',
+        onAction: () => {
+          setSalesPaymentFilter('CREDIT_PENDING');
+          setTab('sales');
+        },
+      });
+    }
+    if (sheetsAuthStatus?.expired || sheetsAuthRequired) {
+      list.push({
+        id: 'sheets-auth',
+        title: 'Google Sheets Private Feed Auth Required',
+        detail: 'Sign in with your Sheet Owner credentials to load Purchase & Mechanic prices.',
+        tone: 'error',
+        actionLabel: 'Authenticate',
+        onAction: () => setTab('users'),
+      });
+    }
+    return list;
+  }, [newOrdersCount, summary?.lowStockCount, overviewCharts, sheetsAuthStatus?.expired, sheetsAuthRequired]);
+
+  const globalSearchMatches = useMemo<GlobalSearchMatch[]>(() => {
+    const q = globalSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const results: GlobalSearchMatch[] = [];
+
+    for (const item of tabs) {
+      if (item.label.toLowerCase().includes(q) || item.id.toLowerCase().includes(q)) {
+        results.push({
+          id: `nav-${item.id}`,
+          label: item.label,
+          meta: 'Navigate to ERP module',
+          group: 'Module',
+          onSelect: () => setTab(item.id),
+        });
+      }
+    }
+    for (const p of products) {
+      if (
+        p.Product_Name.toLowerCase().includes(q) ||
+        p.SKU.toLowerCase().includes(q) ||
+        p.Category.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: `prd-${p.Product_ID}`,
+          label: p.Product_Name,
+          meta: `${p.SKU} · Stock ${p.Current_Stock} · ₹${p.Retail_Price}`,
+          group: 'Product',
+          onSelect: () => {
+            setProductQuery(p.SKU || p.Product_Name);
+            setTab('products');
+          },
+        });
+        if (results.length >= 12) break;
+      }
+    }
+    for (const ord of orders) {
+      if (
+        ord.Order_No.toLowerCase().includes(q) ||
+        ord.Buyer_Name.toLowerCase().includes(q) ||
+        ord.Contact_Phone.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: `ord-${ord.Order_ID}`,
+          label: `${ord.Order_No} · ${ord.Buyer_Name}`,
+          meta: `${ord.Status} · ₹${ord.Total_Amount.toFixed(2)}`,
+          group: 'Order',
+          onSelect: () => {
+            setOrderQuery(ord.Order_No);
+            setTab('orders');
+          },
+        });
+        if (results.length >= 16) break;
+      }
+    }
+    for (const sal of sales) {
+      if (
+        sal.Invoice_No.toLowerCase().includes(q) ||
+        sal.Buyer_Name.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: `sal-${sal.Sale_ID}`,
+          label: `${sal.Invoice_No} · ${sal.Buyer_Name}`,
+          meta: `${sal.Payment_Mode} · ₹${sal.Total_Amount.toFixed(2)}`,
+          group: 'Invoice',
+          onSelect: () => {
+            setSalesQuery(sal.Invoice_No);
+            setTab('sales');
+          },
+        });
+        if (results.length >= 20) break;
+      }
+    }
+    for (const usr of users) {
+      if (
+        usr.Full_Name.toLowerCase().includes(q) ||
+        usr.Username.toLowerCase().includes(q) ||
+        (usr.Customer_Code || '').toLowerCase().includes(q) ||
+        (usr.Phone || '').toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: `usr-${usr.User_ID}`,
+          label: usr.Full_Name,
+          meta: `${usr.Role} · ${usr.Customer_Code || `@${usr.Username}`}`,
+          group: 'Account',
+          onSelect: () => {
+            setUserQuery(usr.Customer_Code || usr.Username);
+            setTab('users');
+          },
+        });
+        if (results.length >= 24) break;
+      }
+    }
+    return results.slice(0, 12);
+  }, [globalSearchQuery, tabs, products, orders, sales, users]);
 
   const categoryBreakdown = useMemo(() => {
     const map = new Map<
@@ -2558,9 +3573,47 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const activeMechanics = users.filter((u) => u.Role === 'MECHANIC' && u.Active);
   const activeCustomers = users.filter((u) => u.Role === 'CUSTOMER' && u.Active);
   const filteredAccounts = useMemo(() => {
-    if (userListFilter === 'ALL') return users;
-    return users.filter((u) => u.Role === userListFilter);
-  }, [users, userListFilter]);
+    const q = userQuery.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userListFilter !== 'ALL' && u.Role !== userListFilter) return false;
+      if (!q) return true;
+      return (
+        u.Full_Name.toLowerCase().includes(q) ||
+        u.Username.toLowerCase().includes(q) ||
+        (u.Customer_Code || '').toLowerCase().includes(q) ||
+        (u.Phone || '').toLowerCase().includes(q)
+      );
+    });
+  }, [users, userListFilter, userQuery]);
+
+  const filteredPurchases = useMemo(() => {
+    const q = purchaseQuery.trim().toLowerCase();
+    if (!q) return purchases;
+    return purchases.filter(
+      (p) =>
+        p.Product_Name.toLowerCase().includes(q) ||
+        p.Supplier_Name.toLowerCase().includes(q) ||
+        p.Invoice_No.toLowerCase().includes(q) ||
+        (p.Brand || '').toLowerCase().includes(q) ||
+        (Array.isArray(p.Serial_Numbers) && p.Serial_Numbers.some((s) => s.toLowerCase().includes(q)))
+    );
+  }, [purchases, purchaseQuery]);
+
+  const filteredMovements = useMemo(() => {
+    const q = movementQuery.trim().toLowerCase();
+    return movements.filter((m) => {
+      if (movementTypeFilter !== 'ALL' && !m.Movement_Type.toUpperCase().includes(movementTypeFilter)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.Product_Name.toLowerCase().includes(q) ||
+        m.SKU.toLowerCase().includes(q) ||
+        m.Movement_Type.toLowerCase().includes(q) ||
+        (m.Notes || '').toLowerCase().includes(q)
+      );
+    });
+  }, [movements, movementQuery, movementTypeFilter]);
 
   const withPhotoCount = useMemo(
     () => products.filter((p) => Boolean(p.Image_URL && p.Image_URL.trim())).length,
@@ -2921,8 +3974,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     let creditPendingCount = 0;
     let creditPaidTotal = 0;
     let creditPaidCount = 0;
+    let draftCount = 0;
+    let cancelledCount = 0;
 
     for (const s of sales) {
+      if (s.Status === 'DRAFT') {
+        draftCount++;
+        continue;
+      }
+      if (s.Status === 'CANCELLED') {
+        cancelledCount++;
+        continue;
+      }
       const mode = s.Payment_Mode.toUpperCase();
       if (mode === 'CASH') {
         cashTotal += s.Total_Amount;
@@ -2950,31 +4013,49 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       creditPendingCount,
       creditPaidTotal,
       creditPaidCount,
+      draftCount,
+      cancelledCount,
     };
   }, [sales]);
 
   const filteredSales = useMemo(() => {
     const q = salesQuery.trim().toLowerCase();
     return sales.filter((s) => {
+      const invStatus = s.Status || 'FINALIZED';
       const mode = s.Payment_Mode.toUpperCase();
       const creditStatus = s.Credit_Status || 'PENDING';
-      if (salesPaymentFilter === 'CASH' && mode !== 'CASH') return false;
-      if (salesPaymentFilter === 'UPI' && mode !== 'UPI') return false;
-      if (salesPaymentFilter === 'CREDIT_PENDING' && (mode !== 'CREDIT' || creditStatus !== 'PENDING')) {
+      if (salesPaymentFilter === 'FINALIZED' && invStatus !== 'FINALIZED') return false;
+      if (salesPaymentFilter === 'DRAFT' && invStatus !== 'DRAFT') return false;
+      if (salesPaymentFilter === 'CANCELLED' && invStatus !== 'CANCELLED') return false;
+      if (salesPaymentFilter === 'CASH' && (invStatus !== 'FINALIZED' || mode !== 'CASH')) return false;
+      if (salesPaymentFilter === 'UPI' && (invStatus !== 'FINALIZED' || mode !== 'UPI')) return false;
+      if (
+        salesPaymentFilter === 'CREDIT_PENDING' &&
+        (invStatus !== 'FINALIZED' || mode !== 'CREDIT' || creditStatus !== 'PENDING')
+      ) {
         return false;
       }
-      if (salesPaymentFilter === 'CREDIT_PAID' && (mode !== 'CREDIT' || creditStatus !== 'PAID')) {
+      if (
+        salesPaymentFilter === 'CREDIT_PAID' &&
+        (invStatus !== 'FINALIZED' || mode !== 'CREDIT' || creditStatus !== 'PAID')
+      ) {
         return false;
       }
       if (!q) return true;
       const phone = resolveSaleBuyerPhone(s).toLowerCase();
+      const lineSerials = saleItems
+        .filter((it) => it.Sale_ID === s.Sale_ID)
+        .flatMap((it) => it.Serial_Numbers || [])
+        .join(' ')
+        .toLowerCase();
       return (
         s.Invoice_No.toLowerCase().includes(q) ||
         s.Buyer_Name.toLowerCase().includes(q) ||
-        phone.includes(q)
+        phone.includes(q) ||
+        lineSerials.includes(q)
       );
     });
-  }, [sales, salesPaymentFilter, salesQuery, resolveSaleBuyerPhone]);
+  }, [sales, saleItems, salesPaymentFilter, salesQuery, resolveSaleBuyerPhone]);
 
   const pendingCreditByBuyer = useMemo(() => {
     const map = new Map<
@@ -2991,6 +4072,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     >();
 
     for (const s of sales) {
+      if (s.Status === 'DRAFT' || s.Status === 'CANCELLED') continue;
       if (s.Payment_Mode.toUpperCase() !== 'CREDIT') continue;
       if ((s.Credit_Status || 'PENDING') === 'PAID') continue;
 
@@ -3040,366 +4122,394 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     });
   }, [orders, orderFilter, orderBuyerFilter, orderQuery]);
 
+  const activeTabLabel = tabs.find((t) => t.id === tab)?.label || 'Overview';
+  const kpiData = overviewCharts?.kpis;
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
-      <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-base font-extrabold truncate">KMS Auto Traders · Owner Console</h1>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
-              {session.fullName} (@{session.username})
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton compact />
-            <button
-              type="button"
-              onClick={loadAll}
-              aria-label="Refresh data"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              Logout
-            </button>
-          </div>
+    <DashboardLayout<OwnerTab>
+      navItems={tabs}
+      activeId={tab}
+      sidebarCollapsed={sidebarCollapsed}
+      mobileMenuOpen={mobileMenuOpen}
+      pageTitle={activeTabLabel}
+      breadcrumbLabel={activeTabLabel}
+      session={session}
+      refreshing={loading || secondaryLoading}
+      notifications={notifications}
+      searchMatches={globalSearchMatches}
+      searchQuery={globalSearchQuery}
+      onSearchQueryChange={setGlobalSearchQuery}
+      onSelectNav={(id) => setTab(id)}
+      onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+      onOpenMobileMenu={() => setMobileMenuOpen(true)}
+      onCloseMobileMenu={() => setMobileMenuOpen(false)}
+      onRefresh={loadAll}
+      onOpenSettings={() => setTab('users')}
+      onLogout={onLogout}
+      mobileQuickNavIds={['overview', 'orders', 'products', 'sales', 'purchases']}
+    >
+      {banner && (
+        <div
+          role="status"
+          className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between shadow-xs ${
+            banner.type === 'ok'
+              ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+              : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button type="button" onClick={() => setBanner(null)} className="underline ml-4 cursor-pointer shrink-0">
+            Dismiss
+          </button>
         </div>
+      )}
 
-        {/* Navigation Tabs */}
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 border-t border-slate-100 dark:border-zinc-800 flex items-center gap-1 overflow-x-auto py-2">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-emerald-700 text-white'
-                    : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
-      </header>
+      {/* 1. OVERVIEW TAB */}
+      {tab === 'overview' && loading && !summary && (
+        <LoadingState label="Loading KMS Auto Traders ERP overview..." rows={5} />
+      )}
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {banner && (
-          <div
-            className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between ${
-              banner.type === 'ok'
-                ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
-            }`}
+      {tab === 'overview' && !loading && dashboardError && !summary && (
+        <div className="p-5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm font-bold text-red-800 dark:text-red-200">
+                Unable to load Owner Dashboard Summary
+              </div>
+              <div className="text-xs text-red-700 dark:text-red-300 mt-0.5">{dashboardError}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadDashboardSummary()}
+            className="min-h-[40px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
-            <span>{banner.text}</span>
-            <button type="button" onClick={() => setBanner(null)} className="underline ml-4 cursor-pointer">
-              Dismiss
-            </button>
-          </div>
-        )}
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry
+          </button>
+        </div>
+      )}
 
-        {/* 1. OVERVIEW TAB */}
-        {tab === 'overview' && loading && !summary && (
-          <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard summary">
-            <div className="p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center gap-3 text-sm font-semibold text-slate-600 dark:text-zinc-300">
-              <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
-              Loading Owner Dashboard summary...
-            </div>
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              {[0, 1, 2, 3].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-24 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 animate-pulse"
-                />
-              ))}
-            </div>
-          </div>
-        )}
+      {tab === 'overview' && summary && (
+        <div className="space-y-6">
+          <PWAInstallBanner portalLabel="Owner App" />
 
-        {tab === 'overview' && !loading && dashboardError && !summary && (
-          <div className="p-5 rounded-2xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="text-sm font-bold text-red-800 dark:text-red-200">
-                  Unable to load Owner Dashboard Summary
-                </div>
-                <div className="text-xs text-red-700 dark:text-red-300 mt-0.5">{dashboardError}</div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadDashboardSummary()}
-              className="min-h-[40px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Retry
-            </button>
-          </div>
-        )}
+          <PageHeader
+            title="Executive ERP Overview"
+            subtitle="Real-time daily trading, inventory valuation, profitability, and order pipeline."
+            icon={<BarChart3 className="w-5 h-5" />}
+            actions={
+              <>
+                <button
+                  type="button"
+                  disabled={csvDownloading || summary.totalProducts === 0}
+                  onClick={handleDownloadInventoryCsv}
+                  className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-bold text-[#1E293B] dark:text-zinc-200 inline-flex items-center gap-2 cursor-pointer"
+                >
+                  {csvDownloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4 text-[#2563EB]" />}
+                  {csvDownloading ? 'Preparing CSV...' : 'Export Inventory CSV'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('sales')}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  New Sale Invoice
+                </button>
+              </>
+            }
+          />
 
-        {tab === 'overview' && summary && (
-          <div className="space-y-6">
-            <PWAInstallBanner portalLabel="Owner App" />
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <MetricCard label="Total SKUs" value={String(summary.totalProducts)} sub={`${summary.totalUnits} total units`} />
-              <MetricCard
-                label="Low Stock Alerts"
-                value={String(summary.lowStockCount)}
-                sub="At or below min stock"
-                alert={summary.lowStockCount > 0}
+          {/* 10 Real KPI Stat Cards */}
+          <div className="space-y-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3.5">
+              <KPIStatCard
+                label="Today's Sales"
+                value={`₹${(kpiData?.todaySales ?? summary.dailySales).toFixed(2)}`}
+                subtitle={`${kpiData?.todaySalesCount ?? 0} finalized invoice(s) · Mo ₹${summary.monthlySales.toFixed(0)}`}
+                icon={IndianRupee}
+                tone="primary"
+                onClick={() => setTab('sales')}
               />
-              <MetricCard
-                label="Today Sales"
-                value={`₹${summary.dailySales.toFixed(0)}`}
-                sub={`Month: ₹${summary.monthlySales.toFixed(0)}`}
+              <KPIStatCard
+                label="Today's Purchase"
+                value={`₹${(kpiData?.todayPurchase ?? 0).toFixed(2)}`}
+                subtitle={`${kpiData?.todayPurchaseCount ?? 0} stock inflow bill(s) today`}
+                icon={Truck}
+                tone="default"
+                onClick={() => setTab('purchases')}
               />
-              <MetricCard
-                label="Stock Cost Value"
-                value={`₹${summary.stockCostValue.toFixed(0)}`}
-                sub={`Retail: ₹${summary.stockRetailValue.toFixed(0)}`}
+              <KPIStatCard
+                label="Today's Gross Profit"
+                value={`₹${(kpiData?.todayGrossProfit ?? 0).toFixed(2)}`}
+                subtitle="Today sales minus COGS"
+                icon={TrendingUp}
+                tone={(kpiData?.todayGrossProfit ?? 0) >= 0 ? 'success' : 'error'}
+                onClick={() => setTab('accounting')}
+              />
+              <KPIStatCard
+                label="Today's Expenses"
+                value={`₹${(kpiData?.todayExpenses ?? 0).toFixed(2)}`}
+                subtitle="Loyalty rewards & outflows"
+                icon={Receipt}
+                tone="warning"
+                onClick={() => setTab('accounting')}
+              />
+              <KPIStatCard
+                label="Today's Net Profit"
+                value={`₹${(kpiData?.todayNetProfit ?? 0).toFixed(2)}`}
+                subtitle={`Overall net ₹${(kpiData?.overallNetOperatingProfit ?? 0).toFixed(0)}`}
+                icon={Wallet}
+                tone={(kpiData?.todayNetProfit ?? 0) >= 0 ? 'success' : 'error'}
+                onClick={() => setTab('accounting')}
               />
             </div>
 
-            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Offline Inventory Reporting
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                  Export the current inventory ({products.length > 0 ? products.length : summary.totalProducts} spare part{(products.length > 0 ? products.length : summary.totalProducts) === 1 ? '' : 's'}) with pricing and stock values as a CSV file.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={csvDownloading || summary.totalProducts === 0}
-                onClick={handleDownloadInventoryCsv}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-              >
-                {csvDownloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                {csvDownloading ? 'Preparing CSV...' : 'Download Inventory CSV'}
-              </button>
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3.5">
+              <KPIStatCard
+                label="Total Products"
+                value={String(kpiData?.totalProducts ?? summary.totalProducts)}
+                subtitle={`${kpiData?.totalUnits ?? summary.totalUnits} total units in stock`}
+                icon={Package}
+                tone="primary"
+                onClick={() => setTab('products')}
+              />
+              <KPIStatCard
+                label="Total Stock Value"
+                value={`₹${(kpiData?.stockCostValue ?? summary.stockCostValue).toFixed(0)}`}
+                subtitle={`Retail value ₹${(kpiData?.stockRetailValue ?? summary.stockRetailValue).toFixed(0)}`}
+                icon={Boxes}
+                tone="default"
+                onClick={() => setTab('products')}
+              />
+              <KPIStatCard
+                label="Low Stock Products"
+                value={String(kpiData?.lowStockCount ?? summary.lowStockCount)}
+                subtitle="At or below minimum stock"
+                icon={AlertTriangle}
+                tone={(kpiData?.lowStockCount ?? summary.lowStockCount) > 0 ? 'error' : 'success'}
+                onClick={() => setTab('products')}
+              />
+              <KPIStatCard
+                label="Total Customers"
+                value={String(kpiData?.totalCustomers ?? activeCustomers.length)}
+                subtitle={`${kpiData?.totalMechanics ?? activeMechanics.length} active mechanics`}
+                icon={UserCheck}
+                tone="default"
+                onClick={() => setTab('users')}
+              />
+              <KPIStatCard
+                label="Pending Orders"
+                value={String(kpiData?.pendingOrdersCount ?? newOrdersCount)}
+                subtitle={`${newOrdersCount} new incoming request(s)`}
+                icon={Clock}
+                tone={(kpiData?.pendingOrdersCount ?? newOrdersCount) > 0 ? 'warning' : 'success'}
+                onClick={() => setTab('orders')}
+              />
             </div>
+          </div>
 
-            {newOrdersCount > 0 && (
-              <div className="bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 rounded-2xl p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* 6 Real Database-Backed Business Charts */}
+          <OverviewCharts data={overviewCharts} loading={loading} onNavigateTab={(next) => setTab(next)} />
+
+          {newOrdersCount > 0 && (
+            <div className="bg-white dark:bg-zinc-900 border border-blue-200 dark:border-blue-900/60 rounded-xl p-5 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <span className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-blue-400 flex items-center justify-center shrink-0">
+                    <Inbox className="w-4 h-4" />
+                  </span>
                   <div>
-                    <h2 className="text-base font-bold flex items-center gap-2 text-emerald-900 dark:text-emerald-200">
-                      <Inbox className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                    <h3 className="text-sm font-extrabold text-[#1E293B] dark:text-white flex items-center gap-2">
                       New Incoming Orders ({newOrdersCount})
-                    </h2>
-                    <p className="text-xs text-emerald-800/80 dark:text-emerald-300/80 mt-0.5">
+                      <StatusBadge label="Action Needed" tone="info" />
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
                       Recent mechanic and customer orders waiting to be reviewed or billed in Sales.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setTab('orders')}
-                    className="min-h-[40px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
-                  >
-                    Open Orders &amp; Leads →
-                  </button>
                 </div>
-                <div className="divide-y divide-emerald-200/70 dark:divide-emerald-900/60">
-                  {orders
-                    .filter((o) => o.Status === 'NEW')
-                    .slice(0, 4)
-                    .map((ord) => (
-                      <div key={ord.Order_ID} className="py-2 flex items-center justify-between gap-3 text-xs">
-                        <div className="min-w-0 truncate">
-                          <span className="font-mono font-bold text-slate-900 dark:text-white">{ord.Order_No}</span>
-                          <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-bold text-emerald-800 dark:text-emerald-300">{ord.Buyer_Type}</span>
-                          <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-semibold text-slate-800 dark:text-zinc-200">{ord.Buyer_Name}</span>
-                        </div>
-                        <span className="font-mono font-bold tabular-nums shrink-0 text-emerald-800 dark:text-emerald-300">
-                          ₹{ord.Total_Amount.toFixed(2)}
-                        </span>
-                      </div>
-                    ))}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('orders')}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Open Orders &amp; Leads →
+                </button>
               </div>
-            )}
-
-            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5">
-              <h2 className="text-base font-bold mb-4 flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-600" />
-                Low-Stock &amp; Out-of-Stock Products
-              </h2>
-              {lowStock.length === 0 ? (
-                <p className="text-sm text-slate-500 dark:text-zinc-400">
-                  All active products are healthy and above minimum stock levels.
-                </p>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-                  {lowStock.map((p) => (
-                    <div key={p.Product_ID} className="py-3 flex items-center justify-between gap-4">
-                      <div>
-                        <div className="text-sm font-bold">{p.Product_Name}</div>
-                        <div className="text-xs text-slate-500 dark:text-zinc-400 font-mono">
-                          {p.SKU} · Min Stock {p.Minimum_Stock}
-                        </div>
+              <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                {orders
+                  .filter((o) => o.Status === 'NEW')
+                  .slice(0, 4)
+                  .map((ord) => (
+                    <div key={ord.Order_ID} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0 flex items-center gap-2 truncate">
+                        <span className="font-mono font-bold text-[#1E293B] dark:text-white">{ord.Order_No}</span>
+                        <StatusBadge label={ord.Buyer_Type} tone="neutral" />
+                        <span className="font-semibold text-slate-700 dark:text-zinc-200 truncate">{ord.Buyer_Name}</span>
                       </div>
-                      <div className="text-right">
-                        <div className="text-sm font-extrabold font-mono text-red-600 dark:text-red-400">
-                          {p.Current_Stock} left
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPurProductId(p.Product_ID);
-                            setPurPrice(String(p.Purchase_Price));
-                            setTab('purchases');
-                          }}
-                          className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                        >
-                          Restock now
-                        </button>
-                      </div>
+                      <span className="font-mono font-bold tabular-nums shrink-0 text-[#12345A] dark:text-blue-300">
+                        ₹{ord.Total_Amount.toFixed(2)}
+                      </span>
                     </div>
                   ))}
-                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <h3 className="text-sm sm:text-base font-extrabold text-[#1E293B] dark:text-white flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                Low-Stock &amp; Out-of-Stock Products ({lowStock.length})
+              </h3>
+              {lowStock.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTab('products')}
+                  className="text-xs font-bold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Open Catalog →
+                </button>
               )}
             </div>
+            {lowStock.length === 0 ? (
+              <EmptyState
+                title="All inventory levels are healthy"
+                description="No active products are at or below their minimum stock threshold."
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                {lowStock.slice(0, 12).map((p) => (
+                  <div key={p.Product_ID} className="py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-[#1E293B] dark:text-white truncate">{p.Product_Name}</div>
+                      <div className="text-xs text-slate-500 dark:text-zinc-400 font-mono">
+                        {p.SKU} · Min Stock {p.Minimum_Stock}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 flex items-center gap-3">
+                      <StatusBadge
+                        label={`${p.Current_Stock} left`}
+                        tone={p.Current_Stock <= 0 ? 'error' : 'warning'}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurProductId(p.Product_ID);
+                          setPurPrice(String(p.Purchase_Price));
+                          setTab('purchases');
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold text-[#2563EB] dark:text-blue-400 cursor-pointer"
+                      >
+                        Restock
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* 1B. ORDERS & CUSTOMER SEARCH LEADS TAB */}
-        {tab === 'orders' && (
-          <div className="space-y-6">
-            <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-bold flex items-center gap-2">
-                    <Inbox className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                    Incoming Order &amp; Part Enquiry Messages ({filteredOrders.length})
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                    Orders and part enquiries sent by Customers and Mechanics. Call directly or bill in Sales to deduct stock.
-                  </p>
-                </div>
+      {/* 1B. ORDERS & CUSTOMER SEARCH LEADS TAB */}
+      {tab === 'orders' && (
+        <div className="space-y-6">
+          <PageHeader
+            title={`Orders & Customer Leads (${filteredOrders.length})`}
+            subtitle="Review customer and mechanic part requests, call directly, or bill in Sales to deduct stock."
+            icon={<Inbox className="w-5 h-5" />}
+            actions={
+              <button
+                type="button"
+                onClick={() => refreshOrdersOnly()}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
+                Refresh Orders
+              </button>
+            }
+          />
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => refreshOrdersOnly()}
-                    className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Refresh
-                  </button>
-                  <div className="flex flex-wrap items-center gap-1">
-                    {(['ALL', 'MECHANIC', 'CUSTOMER'] as const).map((buyerKey) => (
-                      <button
-                        key={buyerKey}
-                        type="button"
-                        onClick={() => setOrderBuyerFilter(buyerKey)}
-                        className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                          orderBuyerFilter === buyerKey
-                            ? 'bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
-                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-                        }`}
-                      >
-                        {buyerKey === 'ALL' ? 'All Buyers' : buyerKey === 'MECHANIC' ? 'Mechanics' : 'Customers'}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1">
-                    {(['ALL', 'NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'] as const).map((statusKey) => (
-                      <button
-                        key={statusKey}
-                        type="button"
-                        onClick={() => setOrderFilter(statusKey)}
-                        className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                          orderFilter === statusKey
-                            ? 'bg-emerald-700 text-white'
-                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-                        }`}
-                      >
-                        {statusKey}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
+          <FilterPanel>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['ALL', 'MECHANIC', 'CUSTOMER'] as const).map((buyerKey) => (
+                <button
+                  key={buyerKey}
+                  type="button"
+                  onClick={() => setOrderBuyerFilter(buyerKey)}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                    orderBuyerFilter === buyerKey
+                      ? 'bg-[#12345A] text-white'
+                      : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                  }`}
+                >
+                  {buyerKey === 'ALL' ? 'All Buyers' : buyerKey === 'MECHANIC' ? 'Mechanics' : 'Customers'}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['ALL', 'NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'] as const).map((statusKey) => (
+                <button
+                  key={statusKey}
+                  type="button"
+                  onClick={() => setOrderFilter(statusKey)}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                    orderFilter === statusKey
+                      ? 'bg-[#2563EB] text-white'
+                      : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                  }`}
+                >
+                  {statusKey}
+                </button>
+              ))}
+            </div>
+          </FilterPanel>
 
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={orderQuery}
-                  onChange={(e) => setOrderQuery(e.target.value)}
-                  placeholder="Search orders by customer/mechanic name, phone number, order no., or part..."
-                  className="w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-                {orderQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setOrderQuery('')}
-                    aria-label="Clear order search"
-                    className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
+          <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
+            <SearchBar
+              value={orderQuery}
+              onChange={setOrderQuery}
+              placeholder="Search orders by customer/mechanic name, phone number, order no., or part..."
+              ariaLabel="Search incoming orders"
+            />
 
-              {filteredOrders.length === 0 ? (
-                <div className="py-10 text-center text-sm text-slate-500 dark:text-zinc-400">
-                  No incoming orders or part enquiries match the current filter.
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-                  {filteredOrders.map((ord) => (
-                    <div key={ord.Order_ID} className="py-4 space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
-                            <span className="font-mono tabular-nums">{ord.Order_No}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{ord.Buyer_Name}</span>
-                            {ord.Customer_Code && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono text-xs text-emerald-700 dark:text-emerald-400">
-                                  {ord.Customer_Code}
-                                </span>
-                              </>
-                            )}
-                            <span aria-hidden="true">·</span>
-                            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                              {ord.Buyer_Type}
+            {filteredOrders.length === 0 ? (
+              <EmptyState
+                title="No incoming orders match your filters"
+                description="Try clearing your search or switching status filters."
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                {filteredOrders.map((ord) => (
+                  <div key={ord.Order_ID} className="py-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
+                          <span className="font-mono tabular-nums">{ord.Order_No}</span>
+                          <span>{ord.Buyer_Name}</span>
+                          {ord.Customer_Code && (
+                            <span className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
+                              {ord.Customer_Code}
                             </span>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={`text-xs font-bold ${
-                                ord.Status === 'NEW'
-                                  ? 'text-amber-700 dark:text-amber-400'
-                                  : ord.Status === 'CONFIRMED'
-                                  ? 'text-blue-700 dark:text-blue-400'
+                          )}
+                          <StatusBadge label={ord.Buyer_Type} tone="neutral" />
+                          <StatusBadge
+                            label={ord.Status}
+                            tone={
+                              ord.Status === 'NEW'
+                                ? 'warning'
+                                : ord.Status === 'CONFIRMED'
+                                  ? 'info'
                                   : ord.Status === 'COMPLETED'
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : 'text-slate-500 dark:text-zinc-400'
-                              }`}
-                            >
-                              {ord.Status}
-                            </span>
-                          </div>
+                                    ? 'success'
+                                    : 'neutral'
+                            }
+                          />
+                        </div>
                           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-zinc-300">
                             {ord.Contact_Phone ? (
                               <div className="flex items-center gap-2">
@@ -3529,7 +4639,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 {customerSearches.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleClearSearchLeads}
+                    onClick={() => setConfirmClearLeads(true)}
                     className="min-h-[44px] px-4 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -3603,9 +4713,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
                     <div className="space-y-0.5">
                       <div className="text-xs font-bold text-red-800 dark:text-red-200">
-                        {sheetsAuthRequired
-                          ? 'Google Sheets Owner Authentication Required (Private Price Feed)'
-                          : 'Google Sheets Product API Connection Error'}
+                        {sheetsAuthStatus?.expired || sheetsAuthStatus?.status === 'EXPIRED'
+                          ? 'Session Expired — Re-authenticate Google Sheet Owner (Private Price Feed)'
+                          : sheetsAuthRequired
+                            ? 'Google Sheets Owner Authentication Required (Private Price Feed)'
+                            : 'Google Sheets Product API Connection Error'}
                       </div>
                       <div className="text-xs text-red-700 dark:text-red-300">{productsError}</div>
                     </div>
@@ -3635,10 +4747,10 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   >
                     <div className="sm:col-span-4">
                       <InputField
-                        label="Sheet Owner Username"
+                        label="Sheet Owner Username / Mobile"
                         value={sheetUsername}
                         onChange={setSheetUsername}
-                        placeholder="Owner username in USERS sheet"
+                        placeholder="Owner username or mobile in USERS sheet"
                         required
                       />
                     </div>
@@ -3688,86 +4800,90 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-lg font-bold">Spare Parts Inventory ({products.length})</h2>
-              <div className="flex flex-wrap items-center gap-2">
-                {products.length > 0 && (
+            <PageHeader
+              title={`Spare Parts Inventory (${products.length})`}
+              subtitle="Manage catalogue SKUs, category stock levels, retail & mechanic rates, and Google Sheets sync."
+              icon={<Package className="w-5 h-5" />}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  {products.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveAllProducts(true)}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Remove All
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setConfirmRemoveAllProducts(true)}
-                    className="min-h-[44px] px-4 py-2 rounded-xl border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                    onClick={() => {
+                      if (showAuditPanel) {
+                        setShowAuditPanel(false);
+                      } else {
+                        handleRunSyncAudit();
+                      }
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    Remove All
+                    <Scale className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                    {showAuditPanel ? 'Hide Sync Audit' : 'Master Sync Audit'}
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (showAuditPanel) {
-                      setShowAuditPanel(false);
-                    } else {
-                      handleRunSyncAudit();
-                    }
-                  }}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <Scale className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  {showAuditPanel ? 'Hide Sync Audit' : 'Master Sync Audit'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCategoryPanel((v) => !v)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <FolderKanban className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  {showCategoryPanel ? 'Hide Categories' : `Categories (${categoryBreakdown.length})`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowMechanicImportModal(true)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-amber-600 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  Import Mechanic Price Excel
-                </button>
-                <button
-                  type="button"
-                  disabled={csvDownloading || productsLoading || products.length === 0}
-                  onClick={handleDownloadInventoryCsv}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  {csvDownloading ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-emerald-700 dark:text-emerald-400" />
-                  ) : (
-                    <Download className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  )}
-                  Download Inventory CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowExcelPanel((v) => !v);
-                    setExcelErrors([]);
-                  }}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  {showExcelPanel ? 'Close Excel Upload' : 'Excel Upload / Export'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (showProductForm) resetProductForm();
-                    else setShowProductForm(true);
-                  }}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  {showProductForm ? 'Close Form' : 'Add Spare Part'}
-                </button>
-              </div>
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCategoryPanel((v) => !v)}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <FolderKanban className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                    {showCategoryPanel ? 'Hide Categories' : `Categories (${categoryBreakdown.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMechanicImportModal(true)}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-amber-500/50 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    Import Mechanic Price Excel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={csvDownloading || productsLoading || products.length === 0}
+                    onClick={handleDownloadInventoryCsv}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    {csvDownloading ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#2563EB] dark:text-blue-400" />
+                    ) : (
+                      <Download className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                    )}
+                    Download Inventory CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExcelPanel((v) => !v);
+                      setExcelErrors([]);
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#2563EB] text-[#2563EB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    {showExcelPanel ? 'Close Excel Upload' : 'Excel Upload / Export'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (showProductForm) resetProductForm();
+                      else setShowProductForm(true);
+                    }}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    {showProductForm ? 'Close Form' : 'Add Spare Part'}
+                  </button>
+                </div>
+              }
+            />
 
             {showAuditPanel && (
               <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
@@ -5314,6 +6430,49 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           </div>
         )}
 
+        {/* 2B. BATTERY SERIAL NUMBERS & WARRANTY REGISTER TAB */}
+        {tab === 'batteries' && (
+          <BatterySerialsPanel
+            authHeaders={authHeaders}
+            onUnauthorized={onLogout}
+            onJumpToPurchase={(pid) => {
+              const found = products.find((p) => p.Product_ID === pid);
+              setPurProductId(pid);
+              if (found) {
+                setPurPrice(String(found.Purchase_Price));
+                setPurBrand(found.Brand || found.Product_Name.split(/\s+/)[0] || '');
+              }
+              setTab('purchases');
+            }}
+          />
+        )}
+
+        {/* 2C. WEBSITE VISITOR ANALYTICS, EMAIL LEADS & CUSTOMER ENQUIRIES TAB */}
+        {tab === 'analytics' && (
+          <VisitorAnalyticsPanel
+            authHeaders={authHeaders}
+            onUnauthorized={onLogout}
+          />
+        )}
+
+        {/* 2D. AUTOMATIC PRICING & GOOGLE SHEETS SYNCHRONIZATION */}
+        {tab === 'pricing' && (
+          <AutomaticPricingPanel
+            authHeaders={authHeaders}
+            products={products}
+            onRefreshParentProducts={() => loadAll()}
+            onLogout={onLogout}
+          />
+        )}
+
+        {/* 2E. MECHANIC LOYALTY & REWARDS */}
+        {tab === 'loyalty' && (
+          <OwnerLoyaltyPanel
+            authHeaders={authHeaders}
+            onLogout={onLogout}
+          />
+        )}
+
         {/* 3. PURCHASES TAB */}
         {tab === 'purchases' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -5321,32 +6480,328 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               onSubmit={handleRecordPurchase}
               className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 h-fit"
             >
-              <h2 className="text-base font-bold">Record Purchase Entry (+Stock)</h2>
-              <div>
-                <label className="block text-xs font-semibold mb-1.5">Spare Part</label>
-                <select
-                  value={purProductId}
-                  onChange={(e) => {
-                    const pid = e.target.value;
-                    setPurProductId(pid);
-                    const found = products.find((p) => p.Product_ID === pid);
-                    if (found) setPurPrice(String(found.Purchase_Price));
-                  }}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm"
-                >
-                  {products.map((p) => (
-                    <option key={p.Product_ID} value={p.Product_ID}>
-                      {p.Product_Name} (Stock: {p.Current_Stock})
-                    </option>
-                  ))}
-                </select>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold">Record Purchase Entry (+Stock)</h2>
+                {isPurchaseBattery && (
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                    <BatteryCharging className="w-3.5 h-3.5" />
+                    Battery Serial Mode
+                  </span>
+                )}
               </div>
+              <div className="flex gap-2 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPurMode('existing');
+                    setPurManualPriceOverride(false);
+                    setPurApprovePriceUpdate(false);
+                  }}
+                  className={`flex-1 min-h-[34px] rounded-lg text-xs font-bold cursor-pointer ${
+                    purMode === 'existing'
+                      ? 'bg-white dark:bg-zinc-800 text-emerald-700 dark:text-emerald-400 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  Existing Product
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPurMode('new');
+                    setPurManualPriceOverride(false);
+                    setPurApprovePriceUpdate(false);
+                  }}
+                  className={`flex-1 min-h-[34px] rounded-lg text-xs font-bold cursor-pointer ${
+                    purMode === 'new'
+                      ? 'bg-white dark:bg-zinc-800 text-emerald-700 dark:text-emerald-400 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  + New Product
+                </button>
+              </div>
+
+              {purMode === 'existing' ? (
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold">Spare Part (Search by Product ID, SKU, or Name)</label>
+                  <input
+                    type="text"
+                    value={purProductSearch}
+                    onChange={(e) => setPurProductSearch(e.target.value)}
+                    placeholder="Search SKU or Product ID..."
+                    className="w-full min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                  />
+                  <select
+                    value={purProductId}
+                    onChange={(e) => {
+                      const pid = e.target.value;
+                      setPurProductId(pid);
+                      const found = products.find((p) => p.Product_ID === pid);
+                      if (found) {
+                        setPurPrice(String(found.Purchase_Price));
+                        setPurBrand(found.Brand || found.Product_Name.split(/\s+/)[0] || '');
+                        setPurManualPriceOverride(false);
+                        setPurApprovePriceUpdate(false);
+                      }
+                      setPurSerialNumbers([]);
+                    }}
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm"
+                  >
+                    {purFilteredProducts.slice(0, 200).map((p) => (
+                      <option key={p.Product_ID} value={p.Product_ID}>
+                        {p.Product_Name} · {p.SKU} (Stock: {p.Current_Stock})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <InputField label="Product Name" value={purNewName} onChange={setPurNewName} required placeholder="e.g. Amaron Pro Bike Battery" />
+                  <div className="grid grid-cols-2 gap-3">
+                    <InputField label="SKU" value={purNewSku} onChange={setPurNewSku} required placeholder="e.g. AMR-4LB" />
+                    <InputField label="Category" value={purNewCategory} onChange={setPurNewCategory} placeholder="e.g. Battery" />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <InputField label="Brand" value={purBrand} onChange={setPurBrand} placeholder="e.g. Amaron" />
+                    <InputField label="MRP (₹)" type="number" value={purNewMrp} onChange={setPurNewMrp} required />
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <InputField label="Quantity Purchased" type="number" value={purQty} onChange={setPurQty} required />
-                <InputField label="Purchase Price / Unit (₹)" type="number" value={purPrice} onChange={setPurPrice} required />
+                <InputField
+                  label="Purchase Rate / Unit (₹)"
+                  type="number"
+                  value={purPrice}
+                  onChange={(v) => {
+                    setPurPrice(v);
+                    setPurManualPriceOverride(false);
+                  }}
+                  required
+                />
               </div>
-              <InputField label="Supplier Name" value={purSupplier} onChange={setPurSupplier} placeholder="e.g. Sri Balaji Auto" />
-              <InputField label="Supplier Invoice No" value={purInvoice} onChange={setPurInvoice} placeholder="e.g. INV-2026-01" />
+
+              {/* Automatic Pricing & MRP Validation Card */}
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold flex items-center gap-1.5 text-slate-800 dark:text-zinc-100">
+                    <Calculator className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                    Automatic Pricing ({purEffectiveMargins.source}: {purEffectiveMargins.retailMarginPct}% / {purEffectiveMargins.mechanicMarginPct}%)
+                  </div>
+                  <span className="text-[11px] font-mono font-bold text-slate-600 dark:text-zinc-300">
+                    MRP: {purCurrentMrp > 0 ? `₹${purCurrentMrp.toFixed(2)}` : 'Missing'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">
+                      Retail Price (₹) {purManualPriceOverride ? '· Manual' : '· Auto'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={purRetailPrice}
+                      onChange={(e) => {
+                        setPurRetailPrice(e.target.value);
+                        setPurManualPriceOverride(true);
+                      }}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">
+                      Mechanic Price (₹) {purManualPriceOverride ? '· Manual' : '· Auto'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={purMechanicPrice}
+                      onChange={(e) => {
+                        setPurMechanicPrice(e.target.value);
+                        setPurManualPriceOverride(true);
+                      }}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                {purValidationWarnings.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-[11px] font-bold text-red-700 dark:text-red-300 space-y-0.5">
+                    {purValidationWarnings.map((w, i) => (
+                      <div key={i} className="flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="text-[11px] text-slate-600 dark:text-zinc-400 font-mono">
+                  Total Purchase: ₹{((Number(purQty) || 0) * (Number(purPrice) || 0)).toFixed(2)}
+                  {purMode === 'existing' && selectedPurchaseProduct && (
+                    <span> · Current Retail: ₹{selectedPurchaseProduct.Retail_Price.toFixed(2)} · Current Mech: ₹{selectedPurchaseProduct.Mechanic_Price.toFixed(2)}</span>
+                  )}
+                </div>
+
+                <label className="flex items-start gap-2 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={purApprovePriceUpdate}
+                    disabled={purValidationWarnings.length > 0}
+                    onChange={(e) => setPurApprovePriceUpdate(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-emerald-700 disabled:cursor-not-allowed"
+                  />
+                  <span>
+                    Approve updating Retail_Price &amp; Mechanic_Price in Google Sheets (MRP is preserved and never overwritten).
+                  </span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <InputField label="Supplier Name" value={purSupplier} onChange={setPurSupplier} placeholder="e.g. Sri Balaji Auto" />
+                <InputField label="Supplier Invoice No" value={purInvoice} onChange={setPurInvoice} placeholder="e.g. INV-2026-01" />
+              </div>
+
+              {isPurchaseBattery && (
+                <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                      Battery Serial Tracking ({purchaseSerialDiagnostics.filledCount}/{purSerialNumbers.length} entered)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPurScannerTargetIdx(-1)}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <ScanLine className="w-3.5 h-3.5" />
+                      Scan Barcode / QR
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-1">
+                      <label className="block text-[11px] font-semibold mb-1">Brand</label>
+                      <input
+                        type="text"
+                        value={purBrand}
+                        onChange={(e) => setPurBrand(e.target.value)}
+                        placeholder="e.g. Amaron"
+                        className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-1">
+                      <label className="block text-[11px] font-semibold mb-1">Purchase Date</label>
+                      <input
+                        type="date"
+                        value={purDate}
+                        onChange={(e) => setPurDate(e.target.value)}
+                        className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="col-span-1">
+                      <label className="block text-[11px] font-semibold mb-1">Warranty</label>
+                      <select
+                        value={purWarrantyMonths}
+                        onChange={(e) => setPurWarrantyMonths(e.target.value)}
+                        className="w-full min-h-[38px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                      >
+                        <option value="0">None</option>
+                        <option value="12">12 Mo</option>
+                        <option value="18">18 Mo</option>
+                        <option value="24">24 Mo</option>
+                        <option value="30">30 Mo</option>
+                        <option value="36">36 Mo</option>
+                        <option value="48">48 Mo</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Quick Paste / Multi-line Barcode Gun Box */}
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-zinc-300">
+                      Paste or Batch-Scan Serials (comma or newline separated)
+                    </label>
+                    <div className="flex gap-2">
+                      <textarea
+                        rows={2}
+                        value={purBatchPasteText}
+                        onChange={(e) => setPurBatchPasteText(e.target.value)}
+                        placeholder="AMR-001&#10;AMR-002"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-mono uppercase"
+                      />
+                      <button
+                        type="button"
+                        onClick={applyBatchSerialPaste}
+                        disabled={!purBatchPasteText.trim()}
+                        className="px-3 rounded-lg border border-emerald-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-40 text-[11px] font-bold cursor-pointer"
+                      >
+                        Fill List
+                      </button>
+                    </div>
+                  </div>
+
+                  {purchaseSerialDiagnostics.duplicates.size > 0 && (
+                    <div className="p-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-[11px] font-semibold text-red-700 dark:text-red-300">
+                      Duplicate serial number(s): {Array.from(purchaseSerialDiagnostics.duplicates).join(', ')}
+                    </div>
+                  )}
+
+                  {/* Per-unit individual serial inputs (1 per unit) */}
+                  <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                    {purSerialNumbers.map((val, idx) => {
+                      const norm = normalizeSerialNumber(val);
+                      const isDup = Boolean(norm && purchaseSerialDiagnostics.duplicates.has(norm));
+                      return (
+                        <div key={idx} className="flex items-center gap-1.5">
+                          <span className="w-7 text-[11px] font-mono text-slate-500 dark:text-zinc-400 shrink-0">
+                            #{idx + 1}
+                          </span>
+                          <input
+                            ref={(el) => {
+                              purSerialInputRefs.current[idx] = el;
+                            }}
+                            type="text"
+                            value={val}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setPurSerialNumbers((prev) =>
+                                prev.map((item, i) => (i === idx ? nextVal : item))
+                              );
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const nextEl = purSerialInputRefs.current[idx + 1];
+                                if (nextEl) nextEl.focus();
+                              }
+                            }}
+                            placeholder={`Serial #${idx + 1} (scan or type)`}
+                            className={`flex-1 min-h-[36px] px-2.5 rounded-lg border bg-white dark:bg-zinc-950 text-xs font-mono uppercase focus:outline-none focus:ring-2 focus:ring-emerald-600 ${
+                              isDup
+                                ? 'border-red-500 text-red-700 dark:text-red-300'
+                                : 'border-slate-200 dark:border-zinc-700'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setPurScannerTargetIdx(idx)}
+                            aria-label={`Scan barcode for unit ${idx + 1}`}
+                            className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <InputField label="Notes" value={purNotes} onChange={setPurNotes} placeholder="Optional batch notes" />
 
               <button
@@ -5357,35 +6812,72 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </button>
             </form>
 
-            <div className="lg:col-span-7 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5">
-              <h2 className="text-base font-bold mb-4">Purchase History</h2>
-              <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-                {purchases.map((pur) => (
-                  <div key={pur.Purchase_ID} className="py-3 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="text-sm font-bold">{pur.Product_Name}</div>
-                      <div className="text-xs text-slate-500 dark:text-zinc-400">
-                        {pur.Supplier_Name} · {pur.Invoice_No} · {new Date(pur.Date).toLocaleDateString()}
-                      </div>
+            <div className="lg:col-span-7 space-y-4">
+              <PageHeader
+                title={`Purchase History (${filteredPurchases.length})`}
+                subtitle="Stock inward bills, batch serial intake, and supplier invoices."
+                icon={<Truck className="w-5 h-5" />}
+                actions={
+                  <div className="text-right font-mono">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                      Total Recorded Inflow
                     </div>
-                    <div className="flex items-center gap-3">
-                      <div className="text-right font-mono">
-                        <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
-                          +{pur.Quantity} units
-                        </div>
-                        <div className="text-xs text-slate-500">₹{pur.Total_Amount.toFixed(2)}</div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeletePurchase(pur.Purchase_ID, pur.Invoice_No)}
-                        className="min-h-[34px] px-2.5 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete
-                      </button>
+                    <div className="text-sm font-extrabold text-[#12345A] dark:text-blue-300 tabular-nums">
+                      ₹{purchases.reduce((sum, p) => sum + Number(p.Total_Amount || 0), 0).toFixed(2)}
                     </div>
                   </div>
-                ))}
+                }
+              />
+
+              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
+                <SearchBar
+                  value={purchaseQuery}
+                  onChange={setPurchaseQuery}
+                  placeholder="Search purchases by part name, supplier, invoice no., brand, or battery serial..."
+                  ariaLabel="Search purchases"
+                />
+
+                {filteredPurchases.length === 0 ? (
+                  <EmptyState
+                    title="No purchase records found"
+                    description="Record a new stock inward bill on the left or adjust your search."
+                  />
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                    {filteredPurchases.map((pur) => (
+                      <div key={pur.Purchase_ID} className="py-3.5 flex items-start justify-between gap-4">
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-sm font-bold text-[#1E293B] dark:text-white">{pur.Product_Name}</div>
+                          <div className="text-xs text-slate-500 dark:text-zinc-400">
+                            {pur.Supplier_Name} · <span className="font-mono">{pur.Invoice_No}</span> · {new Date(pur.Date).toLocaleDateString()}
+                            {pur.Brand ? ` · ${pur.Brand}` : ''}
+                          </div>
+                          {Array.isArray(pur.Serial_Numbers) && pur.Serial_Numbers.length > 0 && (
+                            <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 break-all">
+                              SN: {pur.Serial_Numbers.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div className="text-right font-mono tabular-nums">
+                            <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                              +{pur.Quantity} units
+                            </div>
+                            <div className="text-xs text-slate-500">₹{pur.Total_Amount.toFixed(2)}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeletePurchase({ id: pur.Purchase_ID, invoiceNo: pur.Invoice_No })}
+                            className="min-h-[38px] px-3 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -5393,49 +6885,55 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
         {/* 4. SALES TAB */}
         {tab === 'sales' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleRecordSale}
-              className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 h-fit"
-            >
-              <h2 className="text-base font-bold">New Sale Invoice (-Stock)</h2>
+          <div className="space-y-6">
+            <PageHeader
+              title="Sales & Invoices"
+              subtitle="Create retail and mechanic trade invoices, manage battery warranty serials, drafts, and credit settlements."
+              icon={<ShoppingCart className="w-5 h-5" />}
+            />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <form
+                onSubmit={handleRecordSale}
+                className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4 h-fit"
+              >
+                <h2 className="text-base font-extrabold text-[#1E293B] dark:text-white">New Sale Invoice (-Stock)</h2>
 
-              {activeBillingOrderId && (
-                <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
-                  <span>Billing incoming order request (auto-marks Completed on save)</span>
+                {activeBillingOrderId && (
+                  <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 text-xs font-semibold text-[#12345A] dark:text-blue-200 flex items-center justify-between gap-2">
+                    <span>Billing incoming order request (auto-marks Completed on finalize)</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveBillingOrderId(null)}
+                      className="underline shrink-0 cursor-pointer"
+                    >
+                      Unlink
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-zinc-950 rounded-xl">
                   <button
                     type="button"
-                    onClick={() => setActiveBillingOrderId(null)}
-                    className="underline shrink-0 cursor-pointer"
+                    onClick={() => {
+                      setSaleBuyerType('CUSTOMER');
+                      setSaleBuyerUserId('');
+                    }}
+                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
+                      saleBuyerType === 'CUSTOMER' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
+                    }`}
                   >
-                    Unlink
+                    Customer (Retail)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSaleBuyerType('MECHANIC')}
+                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
+                      saleBuyerType === 'MECHANIC' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    Mechanic (Trade)
                   </button>
                 </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-zinc-950 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSaleBuyerType('CUSTOMER');
-                    setSaleBuyerUserId('');
-                  }}
-                  className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                    saleBuyerType === 'CUSTOMER' ? 'bg-emerald-700 text-white' : 'text-slate-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Customer (Retail)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSaleBuyerType('MECHANIC')}
-                  className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                    saleBuyerType === 'MECHANIC' ? 'bg-emerald-700 text-white' : 'text-slate-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Mechanic (Trade)
-                </button>
-              </div>
 
               {saleBuyerType === 'CUSTOMER' && activeCustomers.length > 0 && (
                 <div>
@@ -5520,15 +7018,13 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </div>
               </div>
 
-              {salePaymentMode === 'CREDIT' && (
-                <InputField
-                  label="Mobile No. (for Credit Reminder)"
-                  type="tel"
-                  value={saleBuyerPhone}
-                  onChange={setSaleBuyerPhone}
-                  placeholder="e.g. 9876543210"
-                />
-              )}
+              <InputField
+                label="Customer Mobile (Warranty & Credit)"
+                type="tel"
+                value={saleBuyerPhone}
+                onChange={setSaleBuyerPhone}
+                placeholder="e.g. 9876543210"
+              />
 
               <div className="pt-2 border-t border-slate-200 dark:border-zinc-800 space-y-3">
                 <label className="block text-xs font-semibold">Add Spare Part Line</label>
@@ -5563,37 +7059,247 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </div>
 
               {saleCart.length > 0 && (
-                <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-2">
+                <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-3">
                   {saleCart.map((line) => {
                     const prod = products.find((p) => p.Product_ID === line.productId);
                     if (!prod) return null;
                     const price = saleBuyerType === 'MECHANIC' ? prod.Mechanic_Price : prod.Retail_Price;
                     const exceeds = line.quantity > prod.Current_Stock;
+                    const isBat = isBatteryProduct(prod);
+                    const inStockSerials = isBat
+                      ? availableBatterySerials.filter((s) => s.Product_ID === prod.Product_ID)
+                      : [];
+                    const selectedSerials = line.serialNumbers || [];
+                    const serialSearch = (saleSerialSearchByPid[prod.Product_ID] || '').trim().toLowerCase();
+                    const visibleSerials = serialSearch
+                      ? inStockSerials.filter(
+                          (s) =>
+                            s.Serial_Number.toLowerCase().includes(serialSearch) ||
+                            s.Brand.toLowerCase().includes(serialSearch)
+                        )
+                      : inStockSerials;
+
                     return (
-                      <div key={line.productId} className="flex items-center justify-between text-xs gap-2">
-                        <div className="min-w-0">
-                          <div className="font-semibold truncate">{prod.Product_Name}</div>
-                          <div className={`font-mono ${exceeds ? 'text-red-600 font-bold' : 'text-slate-500'}`}>
-                            {line.quantity} x ₹{price} {exceeds ? `(Only ${prod.Current_Stock} in stock!)` : ''}
+                      <div key={line.productId} className="space-y-2 pb-2.5 border-b border-slate-100 dark:border-zinc-800 last:border-b-0 last:pb-0">
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">{prod.Product_Name}</div>
+                            <div className={`font-mono ${exceeds ? 'text-red-600 font-bold' : 'text-slate-500'}`}>
+                              {line.quantity} x ₹{price} {exceeds ? `(Only ${prod.Current_Stock} in stock!)` : ''}
+                            </div>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => setSaleCart((c) => c.filter((x) => x.productId !== line.productId))}
+                            className="text-red-600 font-semibold cursor-pointer shrink-0"
+                          >
+                            Remove
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setSaleCart((c) => c.filter((x) => x.productId !== line.productId))}
-                          className="text-red-600 font-semibold cursor-pointer"
-                        >
-                          Remove
-                        </button>
+
+                        {isBat && (
+                          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 space-y-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span
+                                className={`font-bold text-[11px] ${
+                                  selectedSerials.length === line.quantity
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                Select {line.quantity} Serial(s) ({selectedSerials.length}/{line.quantity})
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <select
+                                  value={String(line.warrantyMonths ?? 24)}
+                                  onChange={(e) => {
+                                    const wm = Number(e.target.value || 0);
+                                    setSaleCart((prev) =>
+                                      prev.map((x) =>
+                                        x.productId === line.productId ? { ...x, warrantyMonths: wm } : x
+                                      )
+                                    );
+                                  }}
+                                  className="min-h-[30px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px]"
+                                  aria-label={`Warranty duration for ${prod.Product_Name}`}
+                                >
+                                  <option value="0">No Warranty</option>
+                                  <option value="6">6m Warranty</option>
+                                  <option value="12">12m Warranty</option>
+                                  <option value="18">18m Warranty</option>
+                                  <option value="24">24m Warranty</option>
+                                  <option value="30">30m Warranty</option>
+                                  <option value="36">36m Warranty</option>
+                                  <option value="48">48m Warranty</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => setSaleScannerProductId(prod.Product_ID)}
+                                  className="min-h-[30px] px-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <ScanLine className="w-3 h-3" />
+                                  Scan
+                                </button>
+                              </div>
+                            </div>
+
+                            {inStockSerials.length === 0 ? (
+                              <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                No IN_STOCK serials registered for this battery. Record Purchase or Save as Draft.
+                              </div>
+                            ) : (
+                              <>
+                                <input
+                                  type="text"
+                                  value={saleSerialSearchByPid[prod.Product_ID] || ''}
+                                  onChange={(e) =>
+                                    setSaleSerialSearchByPid((prev) => ({
+                                      ...prev,
+                                      [prod.Product_ID]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Filter available serials..."
+                                  className="w-full min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-mono"
+                                />
+                                <div className="max-h-36 overflow-y-auto divide-y divide-slate-200/70 dark:divide-zinc-800 border border-slate-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-900">
+                                  {visibleSerials.map((s) => {
+                                    const checked = selectedSerials.some(
+                                      (sel) => normalizeSerialNumber(sel) === normalizeSerialNumber(s.Serial_Number)
+                                    );
+                                    return (
+                                      <label
+                                        key={s.Serial_ID}
+                                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] cursor-pointer hover:bg-slate-50 dark:hover:bg-zinc-800"
+                                      >
+                                        <span className="flex items-center gap-2 min-w-0">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={() =>
+                                              toggleCartBatterySerial(
+                                                prod.Product_ID,
+                                                s.Serial_Number,
+                                                line.quantity
+                                              )
+                                            }
+                                            className="rounded accent-emerald-700"
+                                          />
+                                          <span className="font-mono font-bold truncate">{s.Serial_Number}</span>
+                                        </span>
+                                        <span className="text-[10px] text-slate-500 dark:text-zinc-400 shrink-0 font-mono">
+                                          {s.Brand} · {s.Purchase_Date}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
-                  <div className="pt-2 border-t border-slate-200 dark:border-zinc-800 space-y-1">
-                    <div className="flex justify-between font-bold text-sm">
-                      <span>Invoice Total</span>
-                      <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                        ₹{cartTotal.toFixed(2)}
-                      </span>
+                  {saleBuyerType === 'MECHANIC' && saleBuyerUserId && saleLoyaltyPreview && (
+                    <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/25 space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-[#12345A] dark:text-blue-300 flex items-center gap-1.5">
+                          <Gift className="w-3.5 h-3.5" />
+                          Mechanic Loyalty &amp; Wallet Preview
+                          {saleLoyaltyLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+                        </span>
+                        <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                          {saleLoyaltyPreview.appliedSlabLabel || 'Qualifying Pending'}
+                          {saleLoyaltyPreview.invoiceDiscountPct > 0
+                            ? ` (${saleLoyaltyPreview.invoiceDiscountPct}% Auto Disc)`
+                            : ''}
+                        </span>
+                      </div>
+
+                      {saleLoyaltyWallet && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                          <div className="text-[11px] text-slate-600 dark:text-zinc-300">
+                            Spendable Reward Wallet:{' '}
+                            <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                              ₹{saleLoyaltyWallet.spendableBalance.toFixed(2)}
+                            </span>
+                            {saleLoyaltyPreview.maxAllowedWalletRedeem > 0 && (
+                              <span className="block text-[10px] text-slate-500">
+                                Max allowed on bill: ₹{saleLoyaltyPreview.maxAllowedWalletRedeem.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max={Math.max(0, saleLoyaltyPreview.maxAllowedWalletRedeem)}
+                              disabled={saleLoyaltyWallet.spendableBalance <= 0}
+                              value={saleWalletRedeemInput}
+                              onChange={(e) => setSaleWalletRedeemInput(e.target.value)}
+                              placeholder="Redeem Wallet ₹ (optional)"
+                              className="w-full min-h-[34px] px-2.5 rounded-lg border border-blue-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {saleLoyaltyPreview.walletRejectedReason && (
+                        <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                          Notice: {saleLoyaltyPreview.walletRejectedReason}
+                        </div>
+                      )}
+
+                      {saleLoyaltyPreview.crossedHigherSlab && saleLoyaltyPreview.projectedSlab && (
+                        <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                          Finalizing this invoice unlocks {saleLoyaltyPreview.projectedSlab.label}!
+                        </div>
+                      )}
                     </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-200 dark:border-zinc-800 space-y-1">
+                    {saleLoyaltyPreview &&
+                    saleBuyerType === 'MECHANIC' &&
+                    saleBuyerUserId &&
+                    (saleLoyaltyPreview.invoiceDiscountAmount > 0 || saleLoyaltyPreview.appliedWalletRedeem > 0) ? (
+                      <>
+                        <div className="flex justify-between text-xs text-slate-600 dark:text-zinc-300">
+                          <span>Gross Subtotal</span>
+                          <span className="font-mono tabular-nums">₹{cartTotal.toFixed(2)}</span>
+                        </div>
+                        {saleLoyaltyPreview.invoiceDiscountAmount > 0 && (
+                          <div className="flex justify-between text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                            <span>Auto Slab Discount ({saleLoyaltyPreview.invoiceDiscountPct}%)</span>
+                            <span className="font-mono tabular-nums">
+                              -₹{saleLoyaltyPreview.invoiceDiscountAmount.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                        {saleLoyaltyPreview.appliedWalletRedeem > 0 && (
+                          <div className="flex justify-between text-xs font-semibold text-blue-700 dark:text-blue-400">
+                            <span>Reward Wallet Redeemed</span>
+                            <span className="font-mono tabular-nums">
+                              -₹{saleLoyaltyPreview.appliedWalletRedeem.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-100 dark:border-zinc-800">
+                          <span>Final Net Payable</span>
+                          <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                            ₹{saleLoyaltyPreview.finalNetPayable.toFixed(2)}
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex justify-between font-bold text-sm">
+                        <span>Invoice Total</span>
+                        <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                          ₹{cartTotal.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between text-xs font-semibold text-slate-600 dark:text-zinc-300">
                       <span>{saleBuyerType === 'MECHANIC' ? 'Mechanic' : 'Customer'} Points to Credit</span>
                       <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
@@ -5604,24 +7310,49 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </div>
               )}
 
-              <button
-                type="submit"
-                disabled={saleCart.length === 0}
-                className="w-full min-h-[48px] rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-sm font-bold cursor-pointer"
-              >
-                Complete Sale &amp; Deduct Stock
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={saleCart.length === 0}
+                  onClick={() => void submitSaleInvoice('DRAFT')}
+                  className="min-h-[46px] rounded-xl border border-slate-300 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 text-xs font-bold cursor-pointer"
+                >
+                  Save as Draft (No Reserve)
+                </button>
+                <button
+                  type="submit"
+                  disabled={saleCart.length === 0}
+                  className="min-h-[46px] rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
+                >
+                  Complete Sale &amp; Deduct Stock
+                </button>
+              </div>
             </form>
 
-            <div className="lg:col-span-7 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
+            <div className="lg:col-span-7 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-bold">
+                <h2 className="text-base font-extrabold text-[#1E293B] dark:text-white">
                   Sales History ({filteredSales.length})
                 </h2>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
                       { id: 'ALL', label: 'All' },
+                      { id: 'FINALIZED', label: 'Finalized' },
+                      {
+                        id: 'DRAFT',
+                        label:
+                          paymentSummary.draftCount > 0
+                            ? `Drafts (${paymentSummary.draftCount})`
+                            : 'Drafts',
+                      },
+                      {
+                        id: 'CANCELLED',
+                        label:
+                          paymentSummary.cancelledCount > 0
+                            ? `Cancelled (${paymentSummary.cancelledCount})`
+                            : 'Cancelled',
+                      },
                       { id: 'CASH', label: 'Cash' },
                       { id: 'UPI', label: 'UPI' },
                       {
@@ -5640,7 +7371,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       onClick={() => setSalesPaymentFilter(f.id)}
                       className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
                         salesPaymentFilter === f.id
-                          ? 'bg-emerald-700 text-white'
+                          ? 'bg-[#2563EB] text-white'
                           : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
                       }`}
                     >
@@ -5685,7 +7416,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   type="text"
                   value={salesQuery}
                   onChange={(e) => setSalesQuery(e.target.value)}
-                  placeholder="Search sales by invoice no., buyer name, or mobile..."
+                  placeholder="Search sales by invoice no., buyer name, mobile, or battery serial..."
                   className="w-full min-h-[40px] pl-10 pr-9 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
                 {salesQuery && (
@@ -5702,14 +7433,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
               {filteredSales.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-zinc-400 py-8 text-center">
-                  No transactions matched this payment filter.
+                  No transactions matched this filter.
                 </p>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-zinc-800">
                   {filteredSales.map((s) => {
+                    const invStatus = s.Status || 'FINALIZED';
+                    const isDraft = invStatus === 'DRAFT';
+                    const isCancelled = invStatus === 'CANCELLED';
                     const isCredit = s.Payment_Mode.toUpperCase() === 'CREDIT';
                     const isPaid = isCredit && s.Credit_Status === 'PAID';
                     const buyerPhone = resolveSaleBuyerPhone(s);
+                    const thisSaleItems = saleItems.filter((it) => it.Sale_ID === s.Sale_ID);
                     const reminderMsg = `KMS Auto Traders — Credit Payment Reminder\nHello ${s.Buyer_Name},\nPending Invoice: ${s.Invoice_No}\nDate: ${new Date(
                       s.Date
                     ).toLocaleDateString()}\nAmount Due: ₹${s.Total_Amount.toFixed(
@@ -5720,37 +7455,75 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       <div key={s.Sale_ID} className="py-3.5 space-y-2">
                         <div className="flex items-start justify-between gap-4">
                           <div className="min-w-0">
-                            <div className="text-sm font-bold truncate">
-                              {s.Invoice_No} · {s.Buyer_Name}
+                            <div className="text-sm font-bold truncate flex items-center gap-2">
+                              <span>{s.Invoice_No} · {s.Buyer_Name}</span>
+                              {isDraft && (
+                                <span className="text-[11px] font-mono font-extrabold text-amber-700 dark:text-amber-400">
+                                  [DRAFT]
+                                </span>
+                              )}
+                              {isCancelled && (
+                                <span className="text-[11px] font-mono font-extrabold text-red-600 dark:text-red-400">
+                                  [CANCELLED]
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs text-slate-500 dark:text-zinc-400 flex flex-wrap items-center gap-1.5">
                               <span>{s.Buyer_Type}</span>
                               <span aria-hidden="true">·</span>
                               <span
                                 className={`font-semibold ${
-                                  isCredit
-                                    ? isPaid
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-amber-700 dark:text-amber-400'
-                                    : ''
+                                  isCancelled
+                                    ? 'line-through text-slate-400'
+                                    : isCredit
+                                      ? isPaid
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                      : ''
                                 }`}
                               >
-                                {isCredit
-                                  ? isPaid
-                                    ? `CREDIT · Paid (${s.Credit_Settled_Mode || 'CASH'})`
-                                    : 'CREDIT · Pending Due'
-                                  : s.Payment_Mode}
+                                {isDraft
+                                  ? `DRAFT (${s.Payment_Mode})`
+                                  : isCancelled
+                                    ? `CANCELLED (${s.Payment_Mode})`
+                                    : isCredit
+                                      ? isPaid
+                                        ? `CREDIT · Paid (${s.Credit_Settled_Mode || 'CASH'})`
+                                        : 'CREDIT · Pending Due'
+                                      : s.Payment_Mode}
                               </span>
                               <span aria-hidden="true">·</span>
                               <span className="font-mono tabular-nums">{new Date(s.Date).toLocaleString()}</span>
                             </div>
+
+                            {thisSaleItems.length > 0 && (
+                              <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-600 dark:text-zinc-300">
+                                {thisSaleItems.map((it) => (
+                                  <div key={it.Item_ID} className="flex flex-wrap items-center gap-x-2">
+                                    <span>
+                                      {it.Product_Name} × {it.Quantity}
+                                    </span>
+                                    {Array.isArray(it.Serial_Numbers) && it.Serial_Numbers.length > 0 && (
+                                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                                        SN: {it.Serial_Numbers.join(', ')}
+                                        {it.Warranty_Expiry_Date ? ` (Warranty exp: ${it.Warranty_Expiry_Date})` : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                           <div className="text-right font-mono tabular-nums shrink-0">
                             <div
                               className={`text-sm font-extrabold ${
-                                isCredit && !isPaid
-                                  ? 'text-amber-700 dark:text-amber-400'
-                                  : 'text-emerald-700 dark:text-emerald-400'
+                                isCancelled
+                                  ? 'line-through text-slate-400'
+                                  : isDraft
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : isCredit && !isPaid
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
                               }`}
                             >
                               ₹{s.Total_Amount.toFixed(2)}
@@ -5761,16 +7534,36 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-zinc-800">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-zinc-800">
                           <div className="flex flex-wrap items-center gap-2">
-                            {isCredit && (
+                            <button
+                              type="button"
+                              onClick={() => setPrintingSale(s)}
+                              className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Printer className="w-3 h-3" />
+                              Print Invoice
+                            </button>
+
+                            {isDraft && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenFinalizeDraft(s)}
+                                className="min-h-[32px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <CheckCircle2 className="w-3 h-3" />
+                                Finalize Draft
+                              </button>
+                            )}
+
+                            {!isDraft && !isCancelled && isCredit && (
                               <div className="flex flex-wrap items-center gap-2">
                                 {!isPaid ? (
                                   <>
                                     <button
                                       type="button"
                                       onClick={() => copyShareText(reminderMsg, `Credit reminder for ${s.Invoice_No}`)}
-                                      className="min-h-[34px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                                      className="min-h-[32px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                                     >
                                       <Copy className="w-3 h-3" />
                                       Copy Reminder
@@ -5778,7 +7571,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                                     {buyerPhone && (
                                       <a
                                         href={`tel:${buyerPhone}`}
-                                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold inline-flex items-center gap-1"
+                                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold inline-flex items-center gap-1"
                                       >
                                         <Phone className="w-3 h-3" />
                                         {buyerPhone}
@@ -5788,7 +7581,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                                       type="button"
                                       disabled={settlingSaleId === s.Sale_ID}
                                       onClick={() => handleSettleCredit(s.Sale_ID, 'PAID', 'CASH')}
-                                      className="min-h-[34px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                                      className="min-h-[32px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
                                     >
                                       Close · Cash
                                     </button>
@@ -5796,7 +7589,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                                       type="button"
                                       disabled={settlingSaleId === s.Sale_ID}
                                       onClick={() => handleSettleCredit(s.Sale_ID, 'PAID', 'UPI')}
-                                      className="min-h-[34px] px-2.5 rounded-lg bg-slate-900 dark:bg-zinc-700 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                                      className="min-h-[32px] px-2.5 rounded-lg bg-slate-900 dark:bg-zinc-700 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
                                     >
                                       Close · UPI
                                     </button>
@@ -5819,14 +7612,46 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                               </div>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSale(s.Sale_ID, s.Invoice_No)}
-                            className="min-h-[32px] px-2.5 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            Delete Invoice
-                          </button>
+
+                          <div className="flex items-center gap-1.5">
+                            {!isCancelled && (
+                              cancelConfirmSaleId === s.Sale_ID ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={cancellingSale}
+                                    onClick={() => void handleCancelSale(s.Sale_ID, s.Invoice_No)}
+                                    className="min-h-[32px] px-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    {cancellingSale ? 'Cancelling...' : 'Confirm Cancel'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setCancelConfirmSaleId(null)}
+                                    className="min-h-[32px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-[11px] cursor-pointer"
+                                  >
+                                    Keep
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setCancelConfirmSaleId(s.Sale_ID)}
+                                  className="min-h-[32px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Cancel Invoice
+                                </button>
+                              )
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSale({ id: s.Sale_ID, invoiceNo: s.Invoice_No })}
+                              className="min-h-[34px] px-2.5 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -5835,15 +7660,39 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               )}
             </div>
           </div>
+          </div>
         )}
 
         {/* 5. REPORTS TAB */}
         {tab === 'reports' && summary && (
           <div className="space-y-6">
+            <PageHeader
+              title="Reports & Stock Ledger"
+              subtitle="Daily/monthly/yearly revenue performance, cash/UPI/credit breakdown, and chronological stock audit trail."
+              icon={<BarChart3 className="w-5 h-5" />}
+            />
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <MetricCard label="Daily Sales (Today)" value={`₹${summary.dailySales.toFixed(2)}`} sub="Current calendar day" />
-              <MetricCard label="Monthly Sales" value={`₹${summary.monthlySales.toFixed(2)}`} sub="Current month" />
-              <MetricCard label="Yearly Sales" value={`₹${summary.yearlySales.toFixed(2)}`} sub="Current year" />
+              <KPIStatCard
+                label="Daily Sales (Today)"
+                value={`₹${summary.dailySales.toFixed(2)}`}
+                subtitle="Current calendar day"
+                icon={IndianRupee}
+                tone="primary"
+              />
+              <KPIStatCard
+                label="Monthly Sales"
+                value={`₹${summary.monthlySales.toFixed(2)}`}
+                subtitle="Current month"
+                icon={TrendingUp}
+                tone="default"
+              />
+              <KPIStatCard
+                label="Yearly Sales"
+                value={`₹${summary.yearlySales.toFixed(2)}`}
+                subtitle="Current year"
+                icon={BarChart3}
+                tone="success"
+              />
             </div>
 
             {/* Cash, UPI & Credit Reminder Ledger */}
@@ -6121,47 +7970,118 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </div>
             )}
 
-            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5">
-              <h2 className="text-base font-bold mb-4">Stock Movement Ledger (Audit Trail)</h2>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400">
-                    <tr>
-                      <th className="py-3 px-3">Date</th>
-                      <th className="py-3 px-3">Part / SKU</th>
-                      <th className="py-3 px-3">Type</th>
-                      <th className="py-3 px-3 text-right">Change</th>
-                      <th className="py-3 px-3 text-right">Before &rarr; After</th>
-                      <th className="py-3 px-3">Notes</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                    {movements.map((m) => (
-                      <tr key={m.Movement_ID}>
-                        <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                          {new Date(m.Date).toLocaleDateString()}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className="font-semibold">{m.Product_Name}</span>
-                          <span className="text-slate-400 ml-1.5 font-mono">{m.SKU}</span>
-                        </td>
-                        <td className="py-2.5 px-3 font-semibold">{m.Movement_Type}</td>
-                        <td
-                          className={`py-2.5 px-3 text-right font-mono font-bold ${
-                            m.Qty_Change >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
-                          }`}
-                        >
-                          {m.Qty_Change >= 0 ? `+${m.Qty_Change}` : m.Qty_Change}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono">
-                          {m.Stock_Before} &rarr; {m.Stock_After}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-500 dark:text-zinc-400">{m.Notes}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-extrabold text-[#1E293B] dark:text-white">
+                    Stock Movement Ledger ({filteredMovements.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Chronological inventory audit trail for purchases, sales, and adjustments.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['ALL', 'PURCHASE', 'SALE', 'ADJUSTMENT'] as const).map((mt) => (
+                    <button
+                      key={mt}
+                      type="button"
+                      onClick={() => setMovementTypeFilter(mt)}
+                      className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                        movementTypeFilter === mt
+                          ? 'bg-[#2563EB] text-white'
+                          : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      {mt === 'ALL' ? 'All Types' : mt}
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              <SearchBar
+                value={movementQuery}
+                onChange={setMovementQuery}
+                placeholder="Filter stock movements by product, SKU, type, or notes..."
+                ariaLabel="Filter stock movements"
+              />
+
+              <DataTable
+                rows={filteredMovements}
+                rowKey={(m) => m.Movement_ID}
+                pageSize={15}
+                emptyTitle="No stock movements match"
+                emptyDescription="Adjust your search filter or movement type to view entries."
+                columns={[
+                  {
+                    key: 'date',
+                    header: 'Date',
+                    sortValue: (m) => new Date(m.Date).getTime(),
+                    render: (m) => (
+                      <span className="font-mono whitespace-nowrap text-slate-600 dark:text-zinc-300">
+                        {new Date(m.Date).toLocaleDateString()}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'product',
+                    header: 'Part / SKU',
+                    sortValue: (m) => m.Product_Name,
+                    render: (m) => (
+                      <div>
+                        <span className="font-semibold text-[#1E293B] dark:text-white">{m.Product_Name}</span>
+                        <span className="text-slate-400 ml-1.5 font-mono">{m.SKU}</span>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'type',
+                    header: 'Type',
+                    sortValue: (m) => m.Movement_Type,
+                    render: (m) => (
+                      <StatusBadge
+                        label={m.Movement_Type}
+                        tone={
+                          m.Movement_Type.includes('PURCHASE')
+                            ? 'success'
+                            : m.Movement_Type.includes('SALE')
+                              ? 'info'
+                              : 'neutral'
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    key: 'change',
+                    header: 'Change',
+                    align: 'right',
+                    sortValue: (m) => m.Qty_Change,
+                    render: (m) => (
+                      <span
+                        className={`font-mono font-bold tabular-nums ${
+                          m.Qty_Change >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {m.Qty_Change >= 0 ? `+${m.Qty_Change}` : m.Qty_Change}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'stock',
+                    header: 'Before → After',
+                    align: 'right',
+                    render: (m) => (
+                      <span className="font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+                        {m.Stock_Before} → {m.Stock_After}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'notes',
+                    header: 'Notes',
+                    render: (m) => <span className="text-slate-500 dark:text-zinc-400">{m.Notes}</span>,
+                  },
+                ]}
+              />
             </div>
           </div>
         )}
@@ -6169,17 +8089,23 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         {/* 5B. ACCOUNTING TAB (DAY BOOK, PROFIT & LOSS, BALANCE SHEET) */}
         {tab === 'accounting' && (
           <div className="space-y-6">
-            {!accountingData ? (
-              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 text-sm text-slate-500 dark:text-zinc-400 flex items-center justify-between gap-4">
-                <span>Loading server-verified Day Book, Profit &amp; Loss, and Balance Sheet...</span>
+            <PageHeader
+              title="Day Book, P&L & Balance Sheet"
+              subtitle="Server-verified financial statements, inventory asset valuation, and chronological voucher ledger."
+              icon={<Scale className="w-5 h-5" />}
+              actions={
                 <button
                   type="button"
                   onClick={loadAll}
-                  className="min-h-[40px] px-4 rounded-xl bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                  className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  Refresh
+                  <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
+                  Refresh Ledger
                 </button>
-              </div>
+              }
+            />
+            {!accountingData ? (
+              <LoadingState label="Loading server-verified Day Book, Profit & Loss, and Balance Sheet..." rows={4} />
             ) : (
               <>
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -6193,7 +8119,21 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     </div>
                     <div className="divide-y divide-slate-100 dark:divide-zinc-800 text-xs">
                       <div className="py-2.5 flex justify-between gap-4">
-                        <span className="text-slate-600 dark:text-zinc-400">Total Sales Revenue</span>
+                        <span className="text-slate-600 dark:text-zinc-400">Gross Sales (Before Slab Discount)</span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          ₹{Number(accountingData.profitAndLoss.grossSalesBeforeDiscount ?? accountingData.profitAndLoss.totalRevenue).toFixed(2)}
+                        </span>
+                      </div>
+                      {(accountingData.profitAndLoss.invoiceDiscountsAllowed ?? 0) > 0 && (
+                        <div className="py-2.5 flex justify-between gap-4">
+                          <span className="text-slate-600 dark:text-zinc-400">Auto Slab Invoice Discounts Allowed</span>
+                          <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                            -₹{Number(accountingData.profitAndLoss.invoiceDiscountsAllowed || 0).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
+                      <div className="py-2.5 flex justify-between gap-4">
+                        <span className="text-slate-600 dark:text-zinc-400">Net Sales Revenue</span>
                         <span className="font-mono font-bold tabular-nums">
                           ₹{accountingData.profitAndLoss.totalRevenue.toFixed(2)}
                         </span>
@@ -6211,11 +8151,33 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         </span>
                       </div>
                       <div className="py-2.5 flex justify-between gap-4">
-                        <span className="text-slate-600 dark:text-zinc-400">Loyalty Reward Liability Issued</span>
+                        <span className="text-slate-600 dark:text-zinc-400">Points Loyalty Liability</span>
                         <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
-                          -₹{accountingData.profitAndLoss.loyaltyLiability.toFixed(2)}
+                          -₹{Number(accountingData.profitAndLoss.loyaltyPointsLiability ?? accountingData.profitAndLoss.loyaltyLiability).toFixed(2)}
                         </span>
                       </div>
+                      <div className="py-2.5 flex justify-between gap-4">
+                        <span className="text-slate-600 dark:text-zinc-400">Mechanic Month-End Reward Expense</span>
+                        <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                          -₹{Number(accountingData.profitAndLoss.mechanicMonthEndRewardExpense ?? 0).toFixed(2)}
+                        </span>
+                      </div>
+                      {(accountingData.profitAndLoss.pendingMonthEndRewardEstimate ?? 0) > 0 && (
+                        <div className="py-2.5 flex justify-between gap-4">
+                          <span className="text-slate-600 dark:text-zinc-400">Accrued Pending Month-End Rewards</span>
+                          <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                            -₹{Number(accountingData.profitAndLoss.pendingMonthEndRewardEstimate || 0).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
+                      {(accountingData.profitAndLoss.manualWalletAdjustmentExpense ?? 0) > 0 && (
+                        <div className="py-2.5 flex justify-between gap-4">
+                          <span className="text-slate-600 dark:text-zinc-400">Manual Wallet Adjustment Expense</span>
+                          <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                            -₹{Number(accountingData.profitAndLoss.manualWalletAdjustmentExpense || 0).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
                       <div className="py-2.5 flex justify-between gap-4">
                         <span className="text-slate-600 dark:text-zinc-400">Total Stock Purchases Recorded</span>
                         <span className="font-mono font-semibold tabular-nums">
@@ -6239,7 +8201,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
                   {/* Balance Sheet */}
                   <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
-                    <h2 className="text-base font-bold">Balance Sheet</h2>
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-base font-bold">Balance Sheet</h2>
+                      <span className="text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                        {Math.abs(
+                          accountingData.balanceSheet.assets.totalAssets -
+                            accountingData.balanceSheet.liabilitiesAndEquity.totalLiabilitiesAndEquity
+                        ) < 0.02
+                          ? 'Balanced (Assets = L + E)'
+                          : 'Reconciling'}
+                      </span>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                       <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/60 p-4 space-y-2.5">
                         <div className="font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
@@ -6276,9 +8248,27 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           Liabilities &amp; Equity
                         </div>
                         <div className="flex justify-between gap-2">
-                          <span>Reward Points Liability</span>
+                          <span>Points Loyalty Liability</span>
                           <span className="font-mono font-semibold">
-                            ₹{accountingData.balanceSheet.liabilitiesAndEquity.loyaltyLiability.toFixed(2)}
+                            ₹{Number(accountingData.balanceSheet.liabilitiesAndEquity.pointsLiability ?? accountingData.balanceSheet.liabilitiesAndEquity.loyaltyLiability).toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span>Reward Wallet Liability</span>
+                          <span className="font-mono font-semibold">
+                            ₹{Number(accountingData.balanceSheet.liabilitiesAndEquity.rewardWalletLiability ?? 0).toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span>Pending Reward Accrual</span>
+                          <span className="font-mono font-semibold">
+                            ₹{Number(accountingData.balanceSheet.liabilitiesAndEquity.pendingRewardLiability ?? 0).toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span>Credit Note Liability</span>
+                          <span className="font-mono font-semibold">
+                            ₹{Number(accountingData.balanceSheet.liabilitiesAndEquity.creditNoteLiability ?? 0).toFixed(2)}
                           </span>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -6307,10 +8297,10 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <div>
                       <h2 className="text-base font-bold">Day Book (Chronological Vouchers)</h2>
                       <p className="text-xs text-slate-500 dark:text-zinc-400">
-                        Daily receipts (Credits) from sales/credit settlements and stock purchase outflows (Debits).
+                        Sales, purchases, credit settlements, automatic slab discounts, reward wallet credits/redemptions, and credit notes.
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <input
                         type="date"
                         value={dayBookDate}
@@ -6327,24 +8317,30 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           Clear date
                         </button>
                       )}
-                      {(['ALL', 'SALE', 'PURCHASE', 'CREDIT_SETTLEMENT'] as const).map((vt) => (
+                      {(
+                        [
+                          { id: 'ALL', label: 'All' },
+                          { id: 'SALE', label: 'Sales' },
+                          { id: 'PURCHASE', label: 'Purchases' },
+                          { id: 'CREDIT_SETTLEMENT', label: 'Credit Settled' },
+                          { id: 'INVOICE_DISCOUNT', label: 'Inv Discounts' },
+                          { id: 'WALLET_CREDIT', label: 'Wallet Credits' },
+                          { id: 'WALLET_REDEMPTION', label: 'Redemptions' },
+                          { id: 'CREDIT_NOTE', label: 'Credit Notes' },
+                          { id: 'WALLET_ADJUSTMENT', label: 'Adjustments' },
+                        ] as const
+                      ).map((vt) => (
                         <button
-                          key={vt}
+                          key={vt.id}
                           type="button"
-                          onClick={() => setDayBookFilter(vt)}
-                          className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
-                            dayBookFilter === vt
-                              ? 'bg-emerald-700 text-white'
+                          onClick={() => setDayBookFilter(vt.id)}
+                          className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                            dayBookFilter === vt.id
+                              ? 'bg-[#2563EB] text-white'
                               : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
                           }`}
                         >
-                          {vt === 'ALL'
-                            ? 'All'
-                            : vt === 'SALE'
-                              ? 'Sales'
-                              : vt === 'PURCHASE'
-                                ? 'Purchases'
-                                : 'Settlements'}
+                          {vt.label}
                         </button>
                       ))}
                     </div>
@@ -6396,43 +8392,221 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           </div>
         )}
 
+        {/* STAFF & INCENTIVES TAB */}
+        {tab === 'staff' && (
+          <div className="space-y-6">
+            <PageHeader
+              title="Staff & Trade Incentives"
+              subtitle="Track mechanic and regular customer loyalty points, trade spend, and reward liabilities."
+              icon={<Award className="w-5 h-5" />}
+              actions={
+                <button
+                  type="button"
+                  onClick={() => setTab('users')}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  Configure Points Rules →
+                </button>
+              }
+            />
+
+            {!pointsSummary ? (
+              <LoadingState label="Loading staff and trade incentives summary..." rows={3} />
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <KPIStatCard
+                    label="Mechanic Points Awarded"
+                    value={`${pointsSummary.totalMechanicPoints} pts`}
+                    subtitle={`${pointsSummary.totalMechanicOrders} invoices · ₹${pointsSummary.totalMechanicSpend.toFixed(0)} spend`}
+                    icon={Award}
+                    tone="primary"
+                  />
+                  <KPIStatCard
+                    label="Customer Points Awarded"
+                    value={`${pointsSummary.totalCustomerPoints} pts`}
+                    subtitle={`${pointsSummary.totalCustomerOrders} invoices · ₹${pointsSummary.totalCustomerSpend.toFixed(0)} spend`}
+                    icon={UserCheck}
+                    tone="success"
+                  />
+                  <KPIStatCard
+                    label="Total Reward Liability"
+                    value={`₹${((pointsSummary.totalMechanicPoints + pointsSummary.totalCustomerPoints) * pointsRules.pointValueInr).toFixed(0)}`}
+                    subtitle={`Rates: Cust ${pointsRules.customerPointsPer100}/₹100 · Mech ${pointsRules.mechanicPointsPer100}/₹100 · 1 pt = ₹${pointsRules.pointValueInr}`}
+                    icon={Wallet}
+                    tone="warning"
+                  />
+                </div>
+
+                <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
+                  <h3 className="text-sm font-extrabold text-[#1E293B] dark:text-white">
+                    Mechanic Trade Points Leaderboard ({pointsSummary.mechanicBreakdown.length})
+                  </h3>
+                  <DataTable
+                    rows={pointsSummary.mechanicBreakdown}
+                    rowKey={(m, i) => m.buyerUserId || `${m.buyerName}-${i}`}
+                    pageSize={10}
+                    initialSortKey="points"
+                    emptyTitle="No mechanic sales recorded yet"
+                    emptyDescription="Mechanic loyalty points appear automatically when trade invoices are finalized."
+                    columns={[
+                      {
+                        key: 'name',
+                        header: 'Mechanic / Garage',
+                        sortValue: (m) => m.buyerName,
+                        render: (m) => (
+                          <div>
+                            <span className="font-bold text-[#1E293B] dark:text-white">{m.buyerName}</span>
+                            {m.username && (
+                              <span className="font-mono text-slate-400 ml-1.5">@{m.username}</span>
+                            )}
+                          </div>
+                        ),
+                      },
+                      {
+                        key: 'orders',
+                        header: 'Invoices',
+                        align: 'right',
+                        sortValue: (m) => m.ordersCount,
+                        render: (m) => <span className="font-mono tabular-nums">{m.ordersCount}</span>,
+                      },
+                      {
+                        key: 'spend',
+                        header: 'Trade Spend',
+                        align: 'right',
+                        sortValue: (m) => m.totalSpend,
+                        render: (m) => <span className="font-mono tabular-nums">₹{m.totalSpend.toFixed(2)}</span>,
+                      },
+                      {
+                        key: 'points',
+                        header: 'Points Earned',
+                        align: 'right',
+                        sortValue: (m) => m.pointsEarned,
+                        render: (m) => (
+                          <span className="font-mono tabular-nums font-bold text-[#2563EB] dark:text-blue-400">
+                            {m.pointsEarned} pts
+                          </span>
+                        ),
+                      },
+                      {
+                        key: 'value',
+                        header: 'Reward Value',
+                        align: 'right',
+                        sortValue: (m) => m.rewardValueInr,
+                        render: (m) => <span className="font-mono tabular-nums">₹{m.rewardValueInr.toFixed(0)}</span>,
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
+                  <h3 className="text-sm font-extrabold text-[#1E293B] dark:text-white">
+                    Regular Customer Incentives ({pointsSummary.customerBreakdown?.length || 0})
+                  </h3>
+                  <DataTable
+                    rows={pointsSummary.customerBreakdown || []}
+                    rowKey={(c, i) => c.buyerUserId || `${c.buyerName}-${i}`}
+                    pageSize={10}
+                    initialSortKey="points"
+                    emptyTitle="No regular customer incentive records yet"
+                    emptyDescription="Create Regular Customer IDs under Users & Settings to track repeat buyer points."
+                    columns={[
+                      {
+                        key: 'name',
+                        header: 'Customer Name & ID',
+                        sortValue: (c) => c.buyerName,
+                        render: (c) => (
+                          <div>
+                            <span className="font-bold text-[#1E293B] dark:text-white">{c.buyerName}</span>
+                            <span className="font-mono text-[#2563EB] dark:text-blue-400 ml-1.5">
+                              {c.customerCode || c.username}
+                            </span>
+                          </div>
+                        ),
+                      },
+                      {
+                        key: 'orders',
+                        header: 'Invoices',
+                        align: 'right',
+                        sortValue: (c) => c.ordersCount,
+                        render: (c) => <span className="font-mono tabular-nums">{c.ordersCount}</span>,
+                      },
+                      {
+                        key: 'spend',
+                        header: 'Retail Spend',
+                        align: 'right',
+                        sortValue: (c) => c.totalSpend,
+                        render: (c) => <span className="font-mono tabular-nums">₹{c.totalSpend.toFixed(2)}</span>,
+                      },
+                      {
+                        key: 'points',
+                        header: 'Points Earned',
+                        align: 'right',
+                        sortValue: (c) => c.pointsEarned,
+                        render: (c) => (
+                          <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
+                            {c.pointsEarned} pts
+                          </span>
+                        ),
+                      },
+                      {
+                        key: 'value',
+                        header: 'Reward Value',
+                        align: 'right',
+                        sortValue: (c) => c.rewardValueInr,
+                        render: (c) => <span className="font-mono tabular-nums">₹{c.rewardValueInr.toFixed(0)}</span>,
+                      },
+                    ]}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {/* 6. USERS & SETTINGS TAB */}
         {tab === 'users' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleCreateUser}
-              className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 h-fit"
-            >
-              <div>
-                <h2 className="text-base font-bold flex items-center gap-2">
-                  <IdCard className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                  Create Regular Customer ID / Mechanic Login
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                  Issue a Regular Customer ID for repeat buyers or a Trade login for mechanics.
-                </p>
-              </div>
+          <div className="space-y-6">
+            <PageHeader
+              title="Users & Settings"
+              subtitle="Manage Regular Customer IDs, Mechanic logins, loyalty rules, and Google Sheets owner authentication."
+              icon={<Users className="w-5 h-5" />}
+            />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <form
+                onSubmit={handleCreateUser}
+                className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4 h-fit"
+              >
+                <div>
+                  <h2 className="text-base font-extrabold text-[#1E293B] dark:text-white flex items-center gap-2">
+                    <IdCard className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                    Create Regular Customer ID / Mechanic Login
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Issue a Regular Customer ID for repeat buyers or a Trade login for mechanics.
+                  </p>
+                </div>
 
-              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-zinc-950 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => setURole('CUSTOMER')}
-                  className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                    uRole === 'CUSTOMER' ? 'bg-emerald-700 text-white' : 'text-slate-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Regular Customer ID
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setURole('MECHANIC')}
-                  className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                    uRole === 'MECHANIC' ? 'bg-emerald-700 text-white' : 'text-slate-600 dark:text-zinc-400'
-                  }`}
-                >
-                  Mechanic Login
-                </button>
-              </div>
+                <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-zinc-950 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setURole('CUSTOMER')}
+                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
+                      uRole === 'CUSTOMER' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    Regular Customer ID
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setURole('MECHANIC')}
+                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
+                      uRole === 'MECHANIC' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    Mechanic Login
+                  </button>
+                </div>
 
               {uRole === 'CUSTOMER' ? (
                 <>
@@ -6622,7 +8796,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </div>
               </div>
 
-              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
+              <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 shadow-xs space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-base font-bold">Registered Accounts ({filteredAccounts.length})</h2>
                   <div className="flex items-center gap-1.5">
@@ -6633,7 +8807,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         onClick={() => setUserListFilter(filterRole)}
                         className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
                           userListFilter === filterRole
-                            ? 'bg-emerald-700 text-white'
+                            ? 'bg-[#2563EB] text-white'
                             : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
                         }`}
                       >
@@ -6642,6 +8816,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     ))}
                   </div>
                 </div>
+                <SearchBar
+                  value={userQuery}
+                  onChange={setUserQuery}
+                  placeholder="Search registered accounts by name, ID, username, or phone..."
+                  ariaLabel="Search registered accounts"
+                />
                 <div className="divide-y divide-slate-100 dark:divide-zinc-800">
                   {filteredAccounts.map((u) => (
                     <div key={u.User_ID} className="py-3 flex items-center justify-between gap-4">
@@ -6843,6 +9023,19 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                     <Copy className="w-3.5 h-3.5" />
                     {copyingCodeGs ? 'Copying...' : 'Copy Code.gs'}
                   </button>
+                  <button
+                    type="button"
+                    disabled={downloadingCodeGs}
+                    onClick={() => void handleDownloadAppsScriptCode()}
+                    className="min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {downloadingCodeGs ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {downloadingCodeGs ? 'Downloading...' : 'Download Apps Script v4.2'}
+                  </button>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
                   In your Google Sheet: open <span className="font-semibold">Extensions → Apps Script</span>, paste <span className="font-mono">Code.gs</span>, save, then click <span className="font-semibold">Deploy → Manage deployments → Edit → Version: New version → Deploy</span> (Execute as: Me, Who has access: Anyone).
@@ -6870,223 +9063,219 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       </p>
                     </div>
                     {sheetsAuthStatus?.connected ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                          Active (@{sheetsAuthStatus.username || 'owner'})
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          Authenticated (@{sheetsAuthStatus.username || 'owner'})
                         </span>
+                        {sheetsAuthStatus.expiresAt > 0 && (
+                          <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            Expires {new Date(sheetsAuthStatus.expiresAt).toLocaleDateString('en-IN')}
+                          </span>
+                        )}
                         <button
                           type="button"
                           disabled={sheetsAuthLoading}
                           onClick={handleDisconnectSheetsAuth}
                           className="min-h-[34px] px-3 rounded-lg border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-bold cursor-pointer"
                         >
-                          Disconnect Session
+                          Logout Session
                         </button>
                       </div>
+                    ) : sheetsAuthStatus?.expired || sheetsAuthStatus?.status === 'EXPIRED' ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs font-bold text-red-700 dark:text-red-400">
+                        Session Expired{sheetsAuthStatus.username ? ` (@${sheetsAuthStatus.username})` : ''}
+                      </span>
                     ) : (
-                      <span className="text-xs font-bold text-amber-700 dark:text-amber-400">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-bold text-amber-700 dark:text-amber-400">
                         Not Authenticated
                       </span>
                     )}
                   </div>
 
                   {!sheetsAuthStatus?.connected && (
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="sm:col-span-4">
-                        <InputField
-                          label="Sheet Owner Username"
-                          value={sheetUsername}
-                          onChange={setSheetUsername}
-                          placeholder="Owner username in USERS sheet"
-                        />
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <div className="sm:col-span-4">
+                          <InputField
+                            label="Sheet Owner Username"
+                            value={sheetUsername}
+                            onChange={setSheetUsername}
+                            placeholder="Owner username or mobile in USERS sheet"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <InputField
+                            label="Sheet Owner Password"
+                            type="password"
+                            value={sheetPassword}
+                            onChange={setSheetPassword}
+                            placeholder="Password in USERS sheet"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <button
+                            type="button"
+                            disabled={sheetsAuthLoading || !sheetUsername.trim() || !sheetPassword}
+                            onClick={() => void handleAuthenticateSheetsOwner()}
+                            className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            {sheetsAuthLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            {sheetsAuthLoading ? 'Authenticating...' : 'Authenticate'}
+                          </button>
+                        </div>
                       </div>
-                      <div className="sm:col-span-4">
-                        <InputField
-                          label="Sheet Owner Password"
-                          type="password"
-                          value={sheetPassword}
-                          onChange={setSheetPassword}
-                          placeholder="Password in USERS sheet"
-                        />
-                      </div>
-                      <div className="sm:col-span-4">
+
+                      <div className="pt-2 border-t border-dashed border-slate-200 dark:border-zinc-800">
                         <button
                           type="button"
-                          disabled={sheetsAuthLoading || !sheetUsername.trim() || !sheetPassword}
-                          onClick={() => void handleAuthenticateSheetsOwner()}
-                          className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                          onClick={() => {
+                            setRecoveryOpen((prev) => !prev);
+                            if (!recoveryUsername && sheetUsername) setRecoveryUsername(sheetUsername);
+                          }}
+                          className="text-[11px] font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
                         >
-                          {sheetsAuthLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          {sheetsAuthLoading ? 'Authenticating...' : 'Authenticate Sheet Owner'}
+                          {recoveryOpen
+                            ? 'Hide One-Time Sheet Owner Password Setup / Recovery'
+                            : 'Empty Password_Hash or Salt? Open One-Time Sheet Owner Password Setup / Recovery'}
                         </button>
+
+                        {recoveryOpen && (
+                          <div className="mt-2.5 p-3.5 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/20 space-y-3">
+                            <p className="text-[11px] text-slate-700 dark:text-zinc-300 leading-relaxed">
+                              One-time recovery for an existing active <span className="font-mono font-bold">OWNER</span> row in the <span className="font-mono">USERS</span> tab whose <span className="font-mono">Salt</span> or <span className="font-mono">Password_Hash</span> is empty. Never creates a duplicate account, locks automatically once both fields are populated, and never displays or logs passwords, salts, or hashes.
+                            </p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                              <div className="sm:col-span-8">
+                                <InputField
+                                  label="Existing OWNER Username / 10-digit Phone"
+                                  value={recoveryUsername}
+                                  onChange={(val) => {
+                                    setRecoveryUsername(val);
+                                    setRecoveryStatus(null);
+                                    setRecoveryAuthorized(false);
+                                  }}
+                                  placeholder="Exact Username or 10-digit Phone in USERS tab"
+                                />
+                              </div>
+                              <div className="sm:col-span-4">
+                                <button
+                                  type="button"
+                                  disabled={recoveryChecking || !recoveryUsername.trim()}
+                                  onClick={() => void handleCheckOwnerPasswordStatus()}
+                                  className="w-full min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-60 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                  {recoveryChecking && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                  {recoveryChecking ? 'Checking...' : 'Check Account Status'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {recoveryStatus && (
+                              <div className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-[11px] space-y-1.5">
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                                  <div>
+                                    <div className="text-slate-500 dark:text-zinc-400">Found</div>
+                                    <div className="font-bold">{recoveryStatus.found ? 'Yes' : 'No'}</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-slate-500 dark:text-zinc-400">Role</div>
+                                    <div className="font-bold">{recoveryStatus.role || '—'}</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-slate-500 dark:text-zinc-400">Active</div>
+                                    <div className="font-bold">
+                                      {typeof recoveryStatus.active === 'boolean'
+                                        ? recoveryStatus.active
+                                          ? 'TRUE'
+                                          : 'FALSE'
+                                        : '—'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-slate-500 dark:text-zinc-400">Salt Populated</div>
+                                    <div className="font-bold">
+                                      {recoveryStatus.saltPopulated ? 'Yes' : 'Empty'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-slate-500 dark:text-zinc-400">Hash Populated</div>
+                                    <div className="font-bold">
+                                      {recoveryStatus.hashPopulated ? 'Yes' : 'Empty'}
+                                    </div>
+                                  </div>
+                                </div>
+                                {recoveryStatus.message && (
+                                  <div className="text-slate-600 dark:text-zinc-300 pt-1">
+                                    {recoveryStatus.message}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {recoveryStatus?.setupEligible && (
+                              <div className="space-y-2.5 pt-1">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                  <InputField
+                                    label="New Owner Password (min 8 chars)"
+                                    type="password"
+                                    value={recoveryNewPassword}
+                                    onChange={setRecoveryNewPassword}
+                                    placeholder="Minimum 8 characters"
+                                  />
+                                  <InputField
+                                    label="Confirm New Owner Password"
+                                    type="password"
+                                    value={recoveryConfirmPassword}
+                                    onChange={setRecoveryConfirmPassword}
+                                    placeholder="Re-enter new password"
+                                  />
+                                </div>
+                                <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-zinc-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={recoveryAuthorized}
+                                    onChange={(e) => setRecoveryAuthorized(e.target.checked)}
+                                    className="mt-0.5 rounded border-slate-300"
+                                  />
+                                  <span>
+                                    I authorize setting <span className="font-bold">ONLY</span> the empty <span className="font-mono">Salt</span> and <span className="font-mono">Password_Hash</span> cells on existing <span className="font-mono">OWNER</span> row <span className="font-mono font-bold">@{recoveryStatus.username || recoveryUsername.trim()}</span>.
+                                  </span>
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    recoverySubmitting ||
+                                    !recoveryAuthorized ||
+                                    recoveryNewPassword.length < 8 ||
+                                    recoveryConfirmPassword !== recoveryNewPassword
+                                  }
+                                  onClick={() => void handleSetupMissingOwnerPassword()}
+                                  className="min-h-[42px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                  {recoverySubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                  {recoverySubmitting ? 'Saving & Verifying...' : 'Set Missing Owner Password'}
+                                </button>
+                              </div>
+                            )}
+
+                            {recoveryFeedback && (
+                              <div
+                                className={`p-2.5 rounded-lg border text-[11px] font-semibold ${
+                                  recoveryFeedback.type === 'ok'
+                                    ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                                    : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+                                }`}
+                              >
+                                {recoveryFeedback.text}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </div>
+                    </>
                   )}
                 </div>
-              </form>
-
-              <form
-                onSubmit={handleSaveZohoConfig}
-                className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h2 className="text-base font-bold">Zoho Books &amp; Inventory OAuth Connection</h2>
-                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Connect your Zoho Books account to synchronize inventory items, prices, and stock levels.
-                    </p>
-                  </div>
-                  {zohoStatus?.connected ? (
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                        Connected ({zohoStatus.organizationName || 'Zoho Org'})
-                      </span>
-                      <button
-                        type="button"
-                        disabled={zohoLoading}
-                        onClick={() => void handleDisconnectZoho()}
-                        className="min-h-[34px] px-3 rounded-lg border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-bold cursor-pointer"
-                      >
-                        Disconnect Zoho
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="text-xs font-bold text-amber-700 dark:text-amber-400">
-                      Not Connected
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1">Zoho Region</label>
-                    <select
-                      value={zohoRegionInput}
-                      onChange={(e) => setZohoRegionInput(e.target.value)}
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
-                    >
-                      <option value="com">US (.com)</option>
-                      <option value="in">India (.in)</option>
-                      <option value="eu">Europe (.eu)</option>
-                      <option value="com.au">Australia (.com.au)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <InputField
-                      label="Client ID"
-                      value={zohoClientIdInput}
-                      onChange={setZohoClientIdInput}
-                      placeholder="Zoho API Client ID"
-                    />
-                  </div>
-                  <div>
-                    <InputField
-                      label={zohoStatus?.hasSecret ? 'Client Secret (Saved on server)' : 'Client Secret (Required)'}
-                      type="password"
-                      value={zohoClientSecretInput}
-                      onChange={setZohoClientSecretInput}
-                      placeholder={zohoStatus?.hasSecret ? 'Leave blank to keep saved secret' : 'Paste Zoho Client Secret'}
-                    />
-                  </div>
-                </div>
-
-                <div className="bg-slate-50 dark:bg-zinc-950 p-3.5 rounded-xl border border-slate-200 dark:border-zinc-800 space-y-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-slate-800 dark:text-zinc-200">
-                      Option 1 — Server-based App Redirect URI:
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const uri = zohoStatus?.redirectUri || `${window.location.origin}/auth/zoho/callback`;
-                        navigator.clipboard.writeText(uri);
-                        setZohoCopiedRedirect(true);
-                        setTimeout(() => setZohoCopiedRedirect(false), 2500);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 font-semibold inline-flex items-center gap-1.5 cursor-pointer border border-indigo-200 dark:border-indigo-800"
-                    >
-                      {zohoCopiedRedirect ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                      {zohoCopiedRedirect ? 'Copied to Clipboard!' : 'Copy Redirect URI'}
-                    </button>
-                  </div>
-                  <div className="font-mono text-[11px] text-indigo-700 dark:text-indigo-400 bg-white dark:bg-zinc-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 break-all select-all">
-                    {zohoStatus?.redirectUri || `${window.location.origin}/auth/zoho/callback`}
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
-                    In <a href="https://api-console.zoho.in" target="_blank" rel="noopener noreferrer" className="underline font-semibold text-indigo-600 dark:text-indigo-400">Zoho API Console (India)</a>, use a <b>Server-based Application</b>, paste the exact Redirect URI above, then click <b>Connect via Zoho OAuth</b>.
-                  </p>
-                </div>
-
-                {!zohoStatus?.connected && (
-                  <div className="bg-slate-50 dark:bg-zinc-950 p-3.5 rounded-xl border border-slate-200 dark:border-zinc-800 space-y-2 text-xs">
-                    <div className="font-bold text-slate-800 dark:text-zinc-200">
-                      Option 2 — Self Client Direct Grant Code (No Redirect URI needed):
-                    </div>
-                    <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                      If you created a <b>Self Client</b> in Zoho API Console, click <b>Generate Code</b> with scope{' '}
-                      <span className="font-mono">ZohoBooks.fullaccess.all</span>, paste the code below, and click <b>Connect with Code</b>.
-                    </p>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={zohoSelfClientCode}
-                        onChange={(e) => setZohoSelfClientCode(e.target.value)}
-                        placeholder="Paste 1000.xxxx Self Client code from Zoho API Console"
-                        className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
-                      />
-                      <button
-                        type="button"
-                        disabled={zohoLoading || !zohoSelfClientCode.trim() || !zohoClientIdInput.trim()}
-                        onClick={() => void handleExchangeZohoSelfClientCode()}
-                        className="min-h-[40px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-                      >
-                        {zohoLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        Connect with Code
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  <button
-                    type="submit"
-                    disabled={zohoLoading}
-                    className="min-h-[40px] px-4 rounded-xl bg-slate-900 dark:bg-zinc-800 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {zohoLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    Save Zoho Config
-                  </button>
-                  <button
-                    type="button"
-                    disabled={zohoLoading || !zohoClientIdInput.trim()}
-                    onClick={() => void handleConnectZoho()}
-                    className="min-h-[40px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {zohoLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    Connect via Zoho OAuth
-                  </button>
-                  <button
-                    type="button"
-                    disabled={zohoSyncing || !zohoStatus?.connected}
-                    onClick={() => void handleSyncZoho()}
-                    className="min-h-[40px] px-4 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 disabled:opacity-50 text-emerald-800 dark:text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {zohoSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                    {zohoSyncing ? 'Syncing...' : 'Sync Items from Zoho Books'}
-                  </button>
-                </div>
-
-                {zohoFeedback && (
-                  <div
-                    className={`p-3 rounded-xl border text-xs font-semibold ${
-                      zohoFeedback.type === 'ok'
-                        ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                        : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
-                    }`}
-                  >
-                    {zohoFeedback.text}
-                  </div>
-                )}
               </form>
 
               <form
@@ -7263,6 +9452,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </form>
             </div>
           </div>
+          </div>
         )}
         <MechanicPriceImportModal
           open={showMechanicImportModal}
@@ -7275,34 +9465,307 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           }}
           onUnauthorized={onLogout}
         />
-      </main>
-    </div>
-  );
-}
 
-function MetricCard({
-  label,
-  value,
-  sub,
-  alert = false,
-}: {
-  label: string;
-  value: string;
-  sub: string;
-  alert?: boolean;
-}) {
-  return (
-    <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5">
-      <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">{label}</div>
-      <div
-        className={`text-2xl font-extrabold font-mono mt-1 ${
-          alert ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'
-        }`}
-      >
-        {value}
-      </div>
-      <div className="text-xs text-slate-500 dark:text-zinc-400 mt-1">{sub}</div>
-    </div>
+        {/* Purchase Serial Barcode/QR Scanner */}
+        <BarcodeScannerModal
+          open={purScannerTargetIdx !== null}
+          title="Scan Battery Serial (Purchase Entry)"
+          subtitle={
+            purScannerTargetIdx === -1
+              ? 'Scanned serial fills the next empty unit slot automatically.'
+              : `Scanning serial for Unit #${(purScannerTargetIdx ?? 0) + 1}`
+          }
+          onDetected={(code) => {
+            const clean = normalizeSerialNumber(code);
+            if (!clean) return;
+            const target = purScannerTargetIdx;
+            setPurSerialNumbers((prev) => {
+              if (target !== null && target >= 0 && target < prev.length) {
+                return prev.map((s, i) => (i === target ? clean : s));
+              }
+              const emptyIdx = prev.findIndex((s) => !s.trim());
+              if (emptyIdx !== -1) {
+                return prev.map((s, i) => (i === emptyIdx ? clean : s));
+              }
+              return prev;
+            });
+            setPurScannerTargetIdx(null);
+          }}
+          onClose={() => setPurScannerTargetIdx(null)}
+        />
+
+        {/* Sale Serial Barcode/QR Scanner */}
+        <BarcodeScannerModal
+          open={saleScannerProductId !== null}
+          title="Scan Battery Serial for Sale"
+          subtitle="Scan barcode/QR to select matching available IN_STOCK battery unit."
+          onDetected={(code) => {
+            const clean = normalizeSerialNumber(code);
+            const pid = saleScannerProductId;
+            if (!clean || !pid) return;
+            const match = availableBatterySerials.find(
+              (s) => s.Product_ID === pid && normalizeSerialNumber(s.Serial_Number) === clean
+            );
+            const cartLine = saleCart.find((l) => l.productId === pid);
+            if (!match) {
+              setBanner({
+                type: 'err',
+                text: `Scanned serial "${clean}" is not IN_STOCK for this battery model.`,
+              });
+            } else if (cartLine) {
+              const already = (cartLine.serialNumbers || []).some(
+                (sel) => normalizeSerialNumber(sel) === clean
+              );
+              if (!already) {
+                toggleCartBatterySerial(pid, match.Serial_Number, cartLine.quantity);
+              }
+              setBanner({
+                type: 'ok',
+                text: `Selected battery serial ${match.Serial_Number} for sale.`,
+              });
+            }
+            setSaleScannerProductId(null);
+          }}
+          onClose={() => setSaleScannerProductId(null)}
+        />
+
+        {/* Finalize Draft Invoice Modal */}
+        {finalizingDraftSale && (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs overflow-y-auto p-4 flex items-center justify-center no-print">
+            <form
+              onSubmit={handleConfirmFinalizeDraft}
+              className="w-full max-w-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-2xl overflow-hidden my-6"
+            >
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                    Finalize Draft Invoice · {finalizingDraftSale.Invoice_No}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Buyer: {finalizingDraftSale.Buyer_Name} · Total: ₹
+                    {Number(finalizingDraftSale.Total_Amount || 0).toFixed(2)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFinalizingDraftSale(null)}
+                  className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-200 dark:border-zinc-700 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
+                {draftFinalizeError && (
+                  <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 font-semibold">
+                    {draftFinalizeError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">Payment Mode</label>
+                    <select
+                      value={draftFinalizePaymentMode}
+                      onChange={(e) => setDraftFinalizePaymentMode(e.target.value)}
+                      className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                    >
+                      <option value="CASH">CASH</option>
+                      <option value="UPI">UPI</option>
+                      <option value="CREDIT">CREDIT</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">Customer Mobile</label>
+                    <input
+                      type="tel"
+                      value={draftFinalizePhone}
+                      onChange={(e) => setDraftFinalizePhone(e.target.value)}
+                      placeholder="e.g. 9876543210"
+                      className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {draftFinalizeLines.map((line, lineIdx) => {
+                  const stockSerials = line.isBattery
+                    ? availableBatterySerials.filter((s) => s.Product_ID === line.productId)
+                    : [];
+                  return (
+                    <div
+                      key={`${line.productId}-${lineIdx}`}
+                      className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="font-bold">{line.productName}</div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {line.quantity} × ₹{line.unitPrice}
+                          </div>
+                        </div>
+                        {line.isBattery && (
+                          <select
+                            value={String(line.warrantyMonths)}
+                            onChange={(e) => {
+                              const wm = Number(e.target.value || 0);
+                              setDraftFinalizeLines((prev) =>
+                                prev.map((it, i) => (i === lineIdx ? { ...it, warrantyMonths: wm } : it))
+                              );
+                            }}
+                            className="min-h-[32px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px]"
+                          >
+                            <option value="0">No Warranty</option>
+                            <option value="12">12m Warranty</option>
+                            <option value="18">18m Warranty</option>
+                            <option value="24">24m Warranty</option>
+                            <option value="30">30m Warranty</option>
+                            <option value="36">36m Warranty</option>
+                            <option value="48">48m Warranty</option>
+                          </select>
+                        )}
+                      </div>
+
+                      {line.isBattery && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                            Pick {line.quantity} IN_STOCK Serial(s) ({line.serialNumbers.length}/{line.quantity})
+                          </div>
+                          {stockSerials.length === 0 ? (
+                            <div className="text-[11px] text-red-600 dark:text-red-400">
+                              No IN_STOCK serials available for this battery. Purchase stock first.
+                            </div>
+                          ) : (
+                            <div className="max-h-36 overflow-y-auto divide-y divide-slate-200 dark:divide-zinc-800 border border-slate-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-900">
+                              {stockSerials.map((s) => {
+                                const checked = line.serialNumbers.includes(s.Serial_Number);
+                                return (
+                                  <label
+                                    key={s.Serial_ID}
+                                    className="flex items-center justify-between px-2.5 py-1.5 text-[11px] cursor-pointer"
+                                  >
+                                    <span className="flex items-center gap-2 font-mono font-bold">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => {
+                                          setDraftFinalizeLines((prev) =>
+                                            prev.map((it, i) => {
+                                              if (i !== lineIdx) return it;
+                                              if (it.serialNumbers.includes(s.Serial_Number)) {
+                                                return {
+                                                  ...it,
+                                                  serialNumbers: it.serialNumbers.filter(
+                                                    (x) => x !== s.Serial_Number
+                                                  ),
+                                                };
+                                              }
+                                              if (it.serialNumbers.length >= it.quantity) {
+                                                return it.quantity === 1
+                                                  ? { ...it, serialNumbers: [s.Serial_Number] }
+                                                  : it;
+                                              }
+                                              return {
+                                                ...it,
+                                                serialNumbers: [...it.serialNumbers, s.Serial_Number],
+                                              };
+                                            })
+                                          );
+                                        }}
+                                        className="rounded accent-emerald-700"
+                                      />
+                                      {s.Serial_Number}
+                                    </span>
+                                    <span className="text-[10px] text-slate-500 font-mono">
+                                      {s.Brand} · {s.Purchase_Date}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-slate-200 dark:border-zinc-800 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFinalizingDraftSale(null)}
+                  className="min-h-[38px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-semibold cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={draftFinalizeBusy}
+                  className="min-h-[38px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                >
+                  {draftFinalizeBusy ? 'Finalizing...' : 'Confirm Finalize & Deduct Stock'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+      {/* Printable Sales Invoice Modal */}
+      <PrintableSaleInvoiceModal
+        sale={printingSale}
+        items={printingSale ? saleItems.filter((it) => it.Sale_ID === printingSale.Sale_ID) : []}
+        buyerPhone={printingSale ? resolveSaleBuyerPhone(printingSale) : ''}
+        onClose={() => setPrintingSale(null)}
+      />
+
+      {/* Confirmation Dialogs for Destructive Actions */}
+      <ConfirmDialog
+        open={confirmDeletePurchase !== null}
+        title="Delete Purchase Record?"
+        description={
+          confirmDeletePurchase
+            ? `Delete purchase invoice ${confirmDeletePurchase.invoiceNo}? Stock quantities will be adjusted back accordingly.`
+            : ''
+        }
+        confirmLabel="Delete Purchase"
+        busy={deletingPurchase}
+        onCancel={() => !deletingPurchase && setConfirmDeletePurchase(null)}
+        onConfirm={() => {
+          if (confirmDeletePurchase) {
+            void handleDeletePurchase(confirmDeletePurchase.id, confirmDeletePurchase.invoiceNo);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmDeleteSale !== null}
+        title="Delete Sale Invoice?"
+        description={
+          confirmDeleteSale
+            ? `Delete sale invoice ${confirmDeleteSale.invoiceNo}? Inventory stock and battery serial statuses will be restored.`
+            : ''
+        }
+        confirmLabel="Delete Sale Invoice"
+        busy={deletingSale}
+        onCancel={() => !deletingSale && setConfirmDeleteSale(null)}
+        onConfirm={() => {
+          if (confirmDeleteSale) {
+            void handleDeleteSale(confirmDeleteSale.id, confirmDeleteSale.invoiceNo);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmClearLeads}
+        title="Clear Customer Search Log?"
+        description={`Remove all ${customerSearches.length} logged customer search queries from the lead history?`}
+        confirmLabel="Clear Search Log"
+        busy={clearingLeads}
+        onCancel={() => !clearingLeads && setConfirmClearLeads(false)}
+        onConfirm={() => void handleClearSearchLeads()}
+      />
+    </DashboardLayout>
   );
 }
 
@@ -7334,7 +9797,7 @@ function InputField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
       />
     </div>
   );

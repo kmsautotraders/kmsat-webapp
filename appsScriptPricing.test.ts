@@ -1,6 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
+import {
+  AppsScriptDiagnosticError,
+  classifyAppsScriptHttpResponse,
+  classifyAppsScriptThrownError,
+  executeAppsScriptFetchWithRetry,
+  isReadOnlyAppsScriptAction,
+} from './appsScriptDiagnostics.ts';
 
 function assert(condition: unknown, message: string): void {
   if (!condition) {
@@ -889,22 +896,22 @@ runTest('v4.1 upgrade: API_VERSION, role pricing isolation, image normalization,
   const healthOut = sandbox.doGet({ parameter: { page: 'api', action: 'health' } }) as { getContent(): string };
   const healthJson = JSON.parse(healthOut.getContent()) as { ok: boolean; version: string };
   assertEqual(healthJson.ok, true, 'Health endpoint ok');
-  assertEqual(healthJson.version, '4.1', 'Apps Script API version updated to 4.1');
+  assertEqual(healthJson.version, '4.2', 'Apps Script API version updated to 4.2');
 
   const ownerResp = sandbox.handleOwnerProducts(ownerToken) as { version: string; products: Array<Record<string, unknown>> };
-  assertEqual(ownerResp.version, '4.1', 'Owner products response version 4.1');
+  assertEqual(ownerResp.version, '4.2', 'Owner products response version 4.2');
   assertEqual(ownerResp.products[0].purchase_price, 101, 'Owner emits snake_case purchase_price');
   assertEqual(ownerResp.products[0].mechanic_price, 126, 'Owner emits snake_case mechanic_price');
   assertEqual(ownerResp.products[0].retail_price, 156, 'Owner emits snake_case retail_price');
 
   const mechResp = sandbox.handleMechanicProducts(mechToken, { query: '' }) as { version: string; products: Array<Record<string, unknown>> };
-  assertEqual(mechResp.version, '4.1', 'Mechanic products response version 4.1');
+  assertEqual(mechResp.version, '4.2', 'Mechanic products response version 4.2');
   assertEqual(mechResp.products[0].retailPrice, 156, 'Mechanic includes retailPrice');
   assertEqual(mechResp.products[0].retail_price, 156, 'Mechanic includes snake_case retail_price');
   assert(!('purchase_price' in mechResp.products[0]) && !('Purchase_Price' in mechResp.products[0]) && !('purchasePrice' in mechResp.products[0]), 'Mechanic omits Purchase Price');
 
   const custResp = sandbox.handleCustomerProducts({ query: '' }) as { version: string; products: Array<Record<string, unknown>> };
-  assertEqual(custResp.version, '4.1', 'Customer products response version 4.1');
+  assertEqual(custResp.version, '4.2', 'Customer products response version 4.2');
   assertEqual(custResp.products[0].retail_price, 156, 'Customer emits snake_case retail_price');
   assert(!('mechanic_price' in custResp.products[0]) && !('purchase_price' in custResp.products[0]), 'Customer strictly excludes mechanic_price & purchase_price');
 
@@ -937,7 +944,348 @@ runTest('v4.1 upgrade: API_VERSION, role pricing isolation, image normalization,
 
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
   assert(serverSrc.includes('retailPrice: parsePriceNum'), 'server.ts /api/mechanic/products emits retailPrice');
+  assert(
+    serverSrc.includes('/api/owner/sheets-diagnostics') && serverSrc.includes('executeAppsScriptFetchWithRetry'),
+    'server.ts wires /api/owner/sheets-diagnostics and retry/diagnostics helpers'
+  );
+  const diagSrc = fs.readFileSync(path.resolve(process.cwd(), 'appsScriptDiagnostics.ts'), 'utf8');
+  assert(
+    diagSrc.includes("lower.includes('script function not found') &&"),
+    'appsScriptDiagnostics.ts distinguishes Index.html from missing doGet/doPost error'
+  );
 });
 
-console.log('All Apps Script & Android pricing model tests passed!');
+runTest('Apps Script Web App doGet/doPost: health, product details by SKU/Product_ID, categories, images, metaOnly, and form POST', () => {
+  const grid = buildReordered448ProductsGrid();
+  // Add recognizable Image_URL to a sample row in existing headers
+  const hdrs = grid[0].map(String);
+  const imgIdx = hdrs.indexOf('Image_URL');
+  if (imgIdx !== -1) {
+    grid[10][imgIdx] = 'https://drive.google.com/file/d/1SampleDriveFileId123/view?usp=sharing';
+  }
+  const { sandbox } = createCodeGsSandbox(grid);
+  const ownerToken = sandbox.signToken({ User_ID: 'USR-OWN', Username: 'owner', Role: 'OWNER' }) as string;
+  const mechToken = sandbox.signToken({ User_ID: 'USR-MECH', Username: 'mech1', Role: 'MECHANIC' }) as string;
+
+  // 1. Bare GET /exec and ?page=api&action=health and POST ping
+  const bareGet = JSON.parse((sandbox.doGet({}) as { getContent(): string }).getContent()) as Record<string, unknown>;
+  assertEqual(bareGet.success, true, 'Bare doGet({}) returns success: true');
+  assertEqual(bareGet.message, 'KMS Google Sheets API Connected', 'Bare doGet({}) returns expected connection message');
+
+  const healthGet = JSON.parse((sandbox.doGet({ parameter: { page: 'api', action: 'health' } }) as { getContent(): string }).getContent()) as Record<string, unknown>;
+  assertEqual(healthGet.success, true, 'GET ?page=api&action=health success: true');
+  assertEqual(healthGet.message, 'KMS Google Sheets API Connected', 'GET health message matches');
+
+  const pingPost = JSON.parse((sandbox.doPost({ postData: { contents: JSON.stringify({ action: 'ping' }) } }) as { getContent(): string }).getContent()) as Record<string, unknown>;
+  assertEqual(pingPost.success, true, 'POST ping success: true');
+  assertEqual(pingPost.message, 'KMS Google Sheets API Connected', 'POST ping message matches');
+
+  // 2. Meta-only / limit=0 returns { success: true, total: 448, products: [] }
+  const metaGet = JSON.parse((sandbox.doGet({ parameter: { page: 'api', action: 'getAllProducts', limit: '0' } }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    total: number;
+    products: unknown[];
+  };
+  assertEqual(metaGet.success, true, 'getAllProducts limit=0 returns success: true');
+  assertEqual(metaGet.total, 448, 'getAllProducts limit=0 returns exact total 448');
+  assertEqual(metaGet.products.length, 0, 'getAllProducts limit=0 returns empty products array');
+
+  // 3. Product details by SKU & Product_ID with strict role pricing isolation
+  const pubSkuOut = JSON.parse((sandbox.doGet({ parameter: { page: 'api', action: 'product', sku: 'KMS-SKU-0010' } }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    product: Record<string, unknown>;
+  };
+  assertEqual(pubSkuOut.success, true, 'GET product by SKU succeeds');
+  assertEqual(pubSkuOut.product.SKU, 'KMS-SKU-0010', 'Matched exact SKU');
+  assertEqual(pubSkuOut.product.Image_URL, 'https://drive.google.com/thumbnail?id=1SampleDriveFileId123&sz=w800', 'Normalized Drive image URL');
+  assert(!('Mechanic_Price' in pubSkuOut.product) && !('mechanicPrice' in pubSkuOut.product), 'Public product details exclude Mechanic_Price');
+  assert(!('Purchase_Price' in pubSkuOut.product) && !('purchasePrice' in pubSkuOut.product), 'Public product details exclude Purchase_Price');
+
+  const mechPidOut = JSON.parse((sandbox.doPost({
+    postData: { contents: JSON.stringify({ action: 'getProductDetails', token: mechToken, productId: 'PRD-0015' }) },
+  }) as { getContent(): string }).getContent()) as { success: boolean; product: Record<string, unknown> };
+  assertEqual(mechPidOut.success, true, 'POST getProductDetails with MECHANIC token succeeds');
+  assertEqual(mechPidOut.product.Product_ID, 'PRD-0015', 'Matched Product_ID PRD-0015');
+  assert(Number(mechPidOut.product.Mechanic_Price) > 0, 'Mechanic receives Mechanic_Price');
+  assert(!('Purchase_Price' in mechPidOut.product) && !('purchasePrice' in mechPidOut.product), 'Mechanic product details omit Purchase_Price');
+
+  const ownerPidOut = JSON.parse((sandbox.doGet({
+    parameter: { page: 'api', action: 'getProduct', productId: 'PRD-0015', token: ownerToken },
+  }) as { getContent(): string }).getContent()) as { success: boolean; product: Record<string, unknown> };
+  assertEqual(ownerPidOut.success, true, 'GET getProduct with OWNER token succeeds');
+  assert(Number(ownerPidOut.product.Purchase_Price) > 0, 'Owner receives Purchase_Price');
+
+  // 4. Categories endpoint
+  const catsOut = JSON.parse((sandbox.doGet({ parameter: { page: 'api', action: 'categories' } }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    total: number;
+    categories: string[];
+    categoryCounts: Array<{ category: string; count: number }>;
+  };
+  assertEqual(catsOut.success, true, 'GET categories succeeds');
+  assert(catsOut.total === 2 && catsOut.categories.includes('Brake') && catsOut.categories.includes('Engine'), 'Categories include Brake and Engine');
+
+  // 5. Product images endpoint (no pricing fields leaked)
+  const imgsOut = JSON.parse((sandbox.doGet({
+    parameter: { page: 'api', action: 'productImages', onlyWithImages: 'true', pageNumber: '1', limit: '25' },
+  }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    total: number;
+    images: Array<Record<string, unknown>>;
+  };
+  assertEqual(imgsOut.success, true, 'GET productImages succeeds');
+  assertEqual(imgsOut.total, 448, 'onlyWithImages returns all 448 items with images');
+  assertEqual(imgsOut.images.length, 25, 'Paginated productImages returns 25 items');
+  assert(!('Purchase_Price' in imgsOut.images[0]) && !('Mechanic_Price' in imgsOut.images[0]) && !('Retail_Price' in imgsOut.images[0]), 'productImages omits pricing fields');
+
+  const singleSkuImgOut = JSON.parse((sandbox.doGet({
+    parameter: { page: 'api', action: 'productImage', sku: 'KMS-SKU-0010' },
+  }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    images: Array<Record<string, unknown>>;
+  };
+  assertEqual(singleSkuImgOut.success, true, 'GET productImage by sku succeeds');
+  assertEqual(singleSkuImgOut.images[0].driveFileId, '1SampleDriveFileId123', 'Extracts Drive fileId');
+
+  // 6. Form-urlencoded POST & clear JSON error on unknown action
+  const formPost = JSON.parse((sandbox.doPost({
+    postData: {
+      type: 'application/x-www-form-urlencoded',
+      contents: 'action=categories',
+    },
+  }) as { getContent(): string }).getContent()) as { success: boolean; categories: string[] };
+  assertEqual(formPost.success, true, 'Form-urlencoded POST parses cleanly');
+  assert(Array.isArray(formPost.categories) && formPost.categories.length > 0, 'Form POST returns categories');
+
+  const invalidAction = JSON.parse((sandbox.doGet({
+    parameter: { page: 'api', action: 'nonExistentAction' },
+  }) as { getContent(): string }).getContent()) as { success: boolean; ok: boolean; error: string };
+  assertEqual(invalidAction.success, false, 'Unknown action returns success: false');
+  assert(invalidAction.error.includes('Invalid API action'), 'Unknown action returns clear error message');
+
+  // 7. Diagnostics endpoint (GET & POST) returns version, handler status, active count, and zero secrets/prices
+  const diagGet = JSON.parse((sandbox.doGet({
+    parameter: { page: 'api', action: 'diagnostics' },
+  }) as { getContent(): string }).getContent()) as {
+    success: boolean;
+    ok: boolean;
+    version: string;
+    apiStatus: string;
+    handlers: { doGet: boolean; doPost: boolean };
+    spreadsheetConnected: boolean;
+    activeProductsCount: number;
+  };
+  assertEqual(diagGet.success, true, 'GET diagnostics succeeds');
+  assertEqual(diagGet.version, '4.2', 'GET diagnostics reports version 4.2');
+  assertEqual(diagGet.apiStatus, 'ONLINE', 'GET diagnostics reports ONLINE');
+  assertEqual(diagGet.handlers.doGet, true, 'GET diagnostics confirms doGet');
+  assertEqual(diagGet.handlers.doPost, true, 'GET diagnostics confirms doPost');
+  assertEqual(diagGet.spreadsheetConnected, true, 'GET diagnostics confirms spreadsheetConnected');
+  assertEqual(diagGet.activeProductsCount, 448, 'GET diagnostics reports 448 active products');
+
+  const diagPost = JSON.parse((sandbox.doPost({
+    postData: { contents: JSON.stringify({ action: 'diagnostics' }) },
+  }) as { getContent(): string }).getContent()) as typeof diagGet;
+  assertEqual(diagPost.success, true, 'POST diagnostics succeeds');
+  assertEqual(diagPost.version, '4.2', 'POST diagnostics reports version 4.2');
+});
+
+runTest('Diagnostics classifier distinguishes all 8 failure modes and never treats HTML as JSON success', () => {
+  const expectCat = (label: string, fn: () => unknown, expectedCat: string) => {
+    let thrown: unknown = null;
+    try {
+      fn();
+    } catch (e) {
+      thrown = e;
+    }
+    assert(thrown instanceof AppsScriptDiagnosticError, `${label} throws AppsScriptDiagnosticError`);
+    assertEqual((thrown as AppsScriptDiagnosticError).category, expectedCat, `${label} -> ${expectedCat}`);
+  };
+
+  // 1. HTML page containing words "doGet" and "doPost" must be HTML_RESPONSE, NOT MISSING_HANDLER
+  expectCat(
+    'Index.html mentioning doGet/doPost',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        bodyText: '<!doctype html><html><head><title>KMS AUTO TRADERS</title></head><body>doGet doPost stub</body></html>',
+      }),
+    'HTML_RESPONSE'
+  );
+
+  // 2. Actual Script function not found -> MISSING_HANDLER
+  expectCat(
+    'Script function not found: doGet',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        bodyText: '<!doctype html><html><body>Script function not found: doGet</body></html>',
+      }),
+    'MISSING_HANDLER'
+  );
+
+  // 3. Google sign-in redirect -> GOOGLE_AUTH_REQUIRED
+  expectCat(
+    'Google ServiceLogin page',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        finalUrl: 'https://accounts.google.com/v3/signin/identifier',
+        bodyText: '<html><title>Sign in - Google Accounts</title></html>',
+      }),
+    'GOOGLE_AUTH_REQUIRED'
+  );
+
+  // 4. Permission denied -> PERMISSION_DENIED
+  expectCat(
+    'Permission denied',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 403,
+        contentType: 'text/html; charset=utf-8',
+        bodyText: '<html><body>Authorization is required to perform that action. You need permission.</body></html>',
+      }),
+    'PERMISSION_DENIED'
+  );
+
+  // 5. 404 Page not found -> INVALID_DEPLOYMENT_URL
+  expectCat(
+    '404 Page not found',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 404,
+        contentType: 'text/html; charset=utf-8',
+        bodyText: '<html><title>Page not found</title></html>',
+      }),
+    'INVALID_DEPLOYMENT_URL'
+  );
+
+  // 6. Explicit 3xx -> GOOGLE_REDIRECT_FAILURE
+  expectCat(
+    'Redirect failure 302',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 302,
+        contentType: 'text/html',
+        bodyText: '<HTML><TITLE>Moved Temporarily</TITLE></HTML>',
+      }),
+    'GOOGLE_REDIRECT_FAILURE'
+  );
+
+  // 7. Corrupted JSON -> INVALID_JSON
+  expectCat(
+    'Malformed JSON',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 200,
+        contentType: 'application/json',
+        bodyText: '{"success": true, "products": [',
+      }),
+    'INVALID_JSON'
+  );
+
+  // 8. Timeout / DEADLINE_EXCEEDED -> NETWORK_TIMEOUT
+  expectCat(
+    'Timeout DEADLINE_EXCEEDED',
+    () =>
+      classifyAppsScriptHttpResponse({
+        status: 200,
+        contentType: 'text/html',
+        bodyText: '<div>Exceeded maximum execution time (DEADLINE_EXCEEDED)</div>',
+      }),
+    'NETWORK_TIMEOUT'
+  );
+  const abortErr = new Error('The operation was aborted');
+  abortErr.name = 'AbortError';
+  assertEqual(classifyAppsScriptThrownError(abortErr, 15000).category, 'NETWORK_TIMEOUT', 'AbortError -> NETWORK_TIMEOUT');
+});
+
+async function runAsyncRetryTests() {
+  assertEqual(isReadOnlyAppsScriptAction('health'), true, 'health is read-only retryable');
+  assertEqual(isReadOnlyAppsScriptAction('diagnostics'), true, 'diagnostics is read-only retryable');
+  assertEqual(isReadOnlyAppsScriptAction('saveProduct'), false, 'saveProduct write is NOT retryable');
+
+  // Read request retries transient network + 503 and recovers with JSON
+  let attempts = 0;
+  const okResult = await executeAppsScriptFetchWithRetry<{ message?: string }>({
+    url: 'https://script.google.com/macros/s/test/exec?page=api&action=health',
+    init: { method: 'GET' },
+    timeoutMs: 5000,
+    allowRetry: true,
+    maxRetries: 2,
+    retryDelayMs: 5,
+    fetchImpl: (async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('fetch failed');
+      if (attempts === 2) {
+        return new Response('Server temporarily unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, success: true, message: 'KMS Google Sheets API Connected' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assertEqual(attempts, 3, 'GET retries twice on transient network + 503 errors');
+  assertEqual(okResult.message, 'KMS Google Sheets API Connected', 'Recovered after transient errors');
+
+  // Write request (allowRetry: false) NEVER retries after first attempt
+  let writeAttempts = 0;
+  let writeFailed = false;
+  try {
+    await executeAppsScriptFetchWithRetry({
+      url: 'https://script.google.com/macros/s/test/exec',
+      init: { method: 'POST', body: JSON.stringify({ action: 'saveProduct' }) },
+      timeoutMs: 5000,
+      allowRetry: false,
+      maxRetries: 2,
+      retryDelayMs: 5,
+      fetchImpl: (async () => {
+        writeAttempts++;
+        throw new Error('fetch failed');
+      }) as typeof fetch,
+    });
+  } catch (err) {
+    writeFailed = err instanceof AppsScriptDiagnosticError && err.category === 'NETWORK_TIMEOUT';
+  }
+  assertEqual(writeAttempts, 1, 'Mutating POST does NOT auto-retry');
+  assertEqual(writeFailed, true, 'Write failure preserves NETWORK_TIMEOUT diagnostic');
+
+  // HTML HTTP 200 is NEVER treated as JSON success
+  let htmlRejected = false;
+  try {
+    await executeAppsScriptFetchWithRetry({
+      url: 'https://script.google.com/macros/s/test/exec',
+      init: { method: 'GET' },
+      timeoutMs: 5000,
+      allowRetry: false,
+      fetchImpl: (async () =>
+        new Response('<!doctype html><html><title>KMS AUTO TRADERS</title></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        })) as typeof fetch,
+    });
+  } catch (err) {
+    htmlRejected = err instanceof AppsScriptDiagnosticError && err.category === 'HTML_RESPONSE';
+  }
+  assertEqual(htmlRejected, true, 'HTML HTTP 200 is strictly rejected as HTML_RESPONSE');
+  console.log('PASS: Safe retry & non-HTML response guarantees verified');
+}
+
+runAsyncRetryTests()
+  .then(() => {
+    console.log('All Apps Script & Android pricing model tests passed!');
+  })
+  .catch((err) => {
+    console.error('FAIL: Async retry tests');
+    console.error(err);
+    process.exit(1);
+  });
+
 

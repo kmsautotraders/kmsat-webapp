@@ -10,6 +10,7 @@ import { MechanicView } from './components/MechanicView';
 import { OwnerView } from './components/OwnerView';
 import { OfflineIndicator, PWAInstallAutoPopup } from './components/PWAInstallButton';
 import { SetupCodeView } from './components/SetupCodeView';
+import { UnsubscribePage } from './components/UnsubscribePage';
 import type { AppScreen, UserSession } from './types';
 
 export const PRIVATE_OWNER_LOGIN_PATH = '/kms-owner-access';
@@ -25,6 +26,7 @@ function getInitialPortalState(): {
   customerTab: 'catalog' | 'ledger';
   customerCode: string;
   mechanicUser: string;
+  unsubscribeToken: string;
   requestedOwnerDashboard: boolean;
 } {
   if (typeof window === 'undefined') {
@@ -33,6 +35,7 @@ function getInitialPortalState(): {
       customerTab: 'catalog',
       customerCode: '',
       mechanicUser: '',
+      unsubscribeToken: '',
       requestedOwnerDashboard: false,
     };
   }
@@ -44,6 +47,7 @@ function getInitialPortalState(): {
       customerTab: 'catalog',
       customerCode: '',
       mechanicUser: '',
+      unsubscribeToken: '',
       requestedOwnerDashboard: false,
     };
   }
@@ -54,7 +58,26 @@ function getInitialPortalState(): {
       customerTab: 'catalog',
       customerCode: '',
       mechanicUser: '',
+      unsubscribeToken: '',
       requestedOwnerDashboard: true,
+    };
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const portal = (params.get('portal') || '').trim().toLowerCase();
+  const tab = (params.get('tab') || '').trim().toLowerCase();
+  const cid = (params.get('cid') || '').trim().toUpperCase().slice(0, 40);
+  const user = (params.get('user') || '').trim().slice(0, 40);
+  const unsubscribeToken = (params.get('token') || '').trim().slice(0, 128);
+
+  if (pathname === '/unsubscribe') {
+    return {
+      screen: 'unsubscribe',
+      customerTab: 'catalog',
+      customerCode: '',
+      mechanicUser: '',
+      unsubscribeToken,
+      requestedOwnerDashboard: false,
     };
   }
 
@@ -64,15 +87,10 @@ function getInitialPortalState(): {
       customerTab: 'catalog',
       customerCode: '',
       mechanicUser: '',
+      unsubscribeToken: '',
       requestedOwnerDashboard: false,
     };
   }
-
-  const params = new URLSearchParams(window.location.search);
-  const portal = (params.get('portal') || '').trim().toLowerCase();
-  const tab = (params.get('tab') || '').trim().toLowerCase();
-  const cid = (params.get('cid') || '').trim().toUpperCase().slice(0, 40);
-  const user = (params.get('user') || '').trim().slice(0, 40);
 
   if (portal === 'customer') {
     return {
@@ -80,6 +98,7 @@ function getInitialPortalState(): {
       customerTab: tab === 'ledger' ? 'ledger' : 'catalog',
       customerCode: cid,
       mechanicUser: '',
+      unsubscribeToken: '',
       requestedOwnerDashboard: false,
     };
   }
@@ -89,6 +108,7 @@ function getInitialPortalState(): {
       customerTab: 'catalog',
       customerCode: '',
       mechanicUser: user,
+      unsubscribeToken: '',
       requestedOwnerDashboard: false,
     };
   }
@@ -97,6 +117,7 @@ function getInitialPortalState(): {
     customerTab: 'catalog',
     customerCode: '',
     mechanicUser: '',
+    unsubscribeToken: '',
     requestedOwnerDashboard: false,
   };
 }
@@ -277,7 +298,7 @@ export default function App() {
           }
           setSession(hydrated);
           setOwnerVerified(true);
-          if (pathname !== '/setup-code') {
+          if (pathname !== '/setup-code' && pathname !== '/unsubscribe') {
             setScreen('owner');
             if (typeof window !== 'undefined' && pathname !== OWNER_DASHBOARD_PATH) {
               window.history.replaceState({}, '', OWNER_DASHBOARD_PATH);
@@ -292,7 +313,7 @@ export default function App() {
           if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
             window.history.replaceState({}, '', '/?portal=mechanic');
           }
-          if (pathname !== '/setup-code') {
+          if (pathname !== '/setup-code' && pathname !== '/unsubscribe') {
             setScreen('mechanic');
           }
           return;
@@ -304,7 +325,7 @@ export default function App() {
           if (pathname === OWNER_DASHBOARD_PATH && typeof window !== 'undefined') {
             window.history.replaceState({}, '', '/?portal=customer');
           }
-          if (pathname !== '/setup-code') {
+          if (pathname !== '/setup-code' && pathname !== '/unsubscribe') {
             setScreen('customer');
           }
         }
@@ -518,12 +539,19 @@ export default function App() {
         onBack={goHome}
       />
     );
+  } else if (screen === 'unsubscribe') {
+    viewContent = (
+      <UnsubscribePage
+        token={initialPortal.unsubscribeToken}
+        onBackHome={goHome}
+      />
+    );
   }
 
   return (
     <>
       {viewContent}
-      <PWAInstallAutoPopup disabled={screen === 'setup-code'} />
+      <PWAInstallAutoPopup disabled={screen === 'setup-code' || screen === 'unsubscribe'} />
       <OfflineIndicator />
     </>
   );

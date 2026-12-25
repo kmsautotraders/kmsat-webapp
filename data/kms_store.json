@@ -37,16 +37,107 @@
     "mechanicPointsPer100": 2,
     "pointValueInr": 1,
     "updatedAt": "2026-12-07T08:28:55.469Z",
-    "settingsVersion": 1,
-    "zohoClientId": "1000.RQ5H3O5CT5FJDC76TOMH7QXILGUBOA",
-    "zohoRegion": "in"
+    "settingsVersion": 1
   },
-  "ORDERS": [],
-  "CUSTOMER_SEARCHES": [],
-  "REVOKED_TOKENS": [
+  "ORDERS": [
     {
-      "jti": "5c866161-05c8-4f02-9c60-13186021db5a",
-      "exp": 1797174764414
+      "Order_ID": "ORD-1798112908207",
+      "Order_No": "KMS-ORD-908207",
+      "Date": "2026-12-24T11:48:28.207Z",
+      "Buyer_Type": "CUSTOMER",
+      "Buyer_Name": "thamarai",
+      "Contact_Phone": "6374381183",
+      "Buyer_User_ID": "",
+      "Request_Kind": "ORDER",
+      "Notes": "",
+      "Items": [
+        {
+          "Product_ID": "PRD-1796378175588-16",
+          "Product_Name": "12APBTX25",
+          "SKU": "12APBTX25",
+          "Quantity": 1,
+          "Unit_Price": 950,
+          "Line_Total": 950
+        }
+      ],
+      "Total_Amount": 950,
+      "Estimated_Points": 9,
+      "Status": "NEW"
     }
-  ]
+  ],
+  "CUSTOMER_SEARCHES": [],
+  "REVOKED_TOKENS": [],
+  "BATTERY_SERIALS": [],
+  "BATTERY_SERIAL_AUDIT": [],
+  "VISITOR_EVENTS": [
+    {
+      "Event_ID": "EV-1798096921334-63ie",
+      "Timestamp": "2026-12-24T07:22:01.334Z",
+      "Path": "/",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    },
+    {
+      "Event_ID": "EV-1798102504208-s8xn",
+      "Timestamp": "2026-12-24T08:55:04.208Z",
+      "Path": "/customer",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    },
+    {
+      "Event_ID": "EV-1798102542721-esjh",
+      "Timestamp": "2026-12-24T08:55:42.721Z",
+      "Path": "/customer",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    },
+    {
+      "Event_ID": "EV-1798112821338-13ok",
+      "Timestamp": "2026-12-24T11:47:01.338Z",
+      "Path": "/",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    },
+    {
+      "Event_ID": "EV-1798112889691-yyyv",
+      "Timestamp": "2026-12-24T11:48:09.691Z",
+      "Path": "/customer",
+      "Traffic_Source": "Direct",
+      "Device_Type": "Desktop",
+      "Country": "",
+      "City": "",
+      "Is_Returning": true,
+      "Visitor_Hash": "v-s9cx02zns2-1798096385476"
+    }
+  ],
+  "VISITOR_LEADS": [],
+  "CUSTOMER_ENQUIRIES": [],
+  "LEAD_CONSENT_AUDIT": [],
+  "PRICING_SETTINGS": {
+    "defaultRetailMarginPct": 25,
+    "defaultMechanicMarginPct": 15,
+    "autoCalcEnabled": true,
+    "ownerApprovalRequired": true,
+    "currencyPrecision": 2,
+    "brandMargins": [],
+    "productMargins": []
+  },
+  "PRICE_UPDATE_BATCHES": [],
+  "PRICE_HISTORY_AUDIT": []
 }

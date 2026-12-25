@@ -1,6 +1,9 @@
 import { ArrowRight, Moon, Settings, ShoppingBag, Sun, Wrench } from 'lucide-react';
 import { useState } from 'react';
+import { CustomerEnquiryModal } from './CustomerEnquiryModal';
+import { EmailLeadPopup } from './EmailLeadPopup';
 import { PWAInstallButton } from './PWAInstallButton';
+import { useVisitorTracker } from '../utils/useVisitorTracker';
 
 interface HomeViewProps {
   isDark: boolean;
@@ -15,7 +18,9 @@ export function HomeView({
   onCustomerClick,
   onMechanicLoginClick,
 }: HomeViewProps) {
+  useVisitorTracker('/');
   const [logoError, setLogoError] = useState(false);
+  const [showEnquiryModal, setShowEnquiryModal] = useState(false);
 
   return (
     <div className="min-h-screen flex flex-col justify-between bg-slate-50 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
@@ -56,6 +61,64 @@ export function HomeView({
           </div>
         </div>
       </header>
+
+      {/* Premam Endeavor Promotional Banner */}
+      <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6">
+        <a
+          href="https://gen-lang-client-0049776126.web.app/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block group bg-gradient-to-r from-[#082B60] via-[#064A94] to-[#087B55] text-white rounded-2xl p-5 sm:p-7 shadow-lg hover:shadow-xl transition-all duration-200 border border-amber-400/50 relative overflow-hidden cursor-pointer"
+        >
+          <div className="absolute right-0 top-0 bottom-0 w-2/5 bg-gradient-to-l from-amber-400/20 via-blue-400/10 to-transparent pointer-events-none hidden md:block" />
+
+          <div className="relative z-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
+            {/* Left: Official Logo & Brand */}
+            <div className="flex items-center gap-4 sm:gap-5 shrink-0">
+              <div className="w-16 h-16 sm:w-20 sm:h-20 bg-white rounded-2xl p-2 shadow-md border border-amber-400/60 flex items-center justify-center overflow-hidden shrink-0">
+                <img
+                  src="/assets/aistudio/Glossy_Navy_P_Finance_Logo_5884330c.png"
+                  alt="Premam Endeavor Logo"
+                  className="w-full h-full object-contain"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs sm:text-sm font-black tracking-wider text-amber-300 uppercase">
+                    PREMAM ENDEAVOR
+                  </span>
+                  <span className="text-[10px] sm:text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-200 border border-amber-400/40">
+                    Manage Better. Grow Smarter.
+                  </span>
+                </div>
+                <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-white group-hover:text-amber-200 transition-colors">
+                  Accounting. Administration. Business Support.
+                </h2>
+              </div>
+            </div>
+
+            {/* Center: Description & Highlights */}
+            <div className="space-y-2 max-w-xl">
+              <p className="text-xs sm:text-sm text-slate-100 font-medium leading-relaxed">
+                Reliable Accounting, Administration &amp; Back-Office Support for Startups and Growing Businesses.
+              </p>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-amber-300 font-semibold">
+                <span className="flex items-center gap-1.5">📈 Grow Your Business</span>
+                <span className="flex items-center gap-1.5">⚙️ Streamline Operations</span>
+                <span className="flex items-center gap-1.5">🚀 Focus on Growth</span>
+              </div>
+            </div>
+
+            {/* Right: CTA Button */}
+            <div className="shrink-0 w-full lg:w-auto flex justify-end">
+              <span className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#F2C14E] hover:bg-amber-300 text-[#082B60] text-xs sm:text-sm font-extrabold shadow-md transition-all whitespace-nowrap cursor-pointer">
+                Explore Premam Endeavor →
+              </span>
+            </div>
+          </div>
+        </a>
+      </div>
 
       {/* Main Split Content */}
       <main className="flex-1 flex items-center">
@@ -160,11 +223,23 @@ export function HomeView({
 
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-zinc-400">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-zinc-400">
           <span>KMS Auto Traders · Two-Wheeler Spare Parts Retail &amp; Wholesale</span>
-          <span>Role-Verified Stock &amp; Pricing System</span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setShowEnquiryModal(true)}
+              className="text-emerald-700 dark:text-emerald-400 hover:underline font-semibold cursor-pointer"
+            >
+              Spare Parts Enquiry Form
+            </button>
+            <span>·</span>
+            <span>Role-Verified Stock &amp; Pricing System</span>
+          </div>
         </div>
       </footer>
+      <EmailLeadPopup />
+      <CustomerEnquiryModal isOpen={showEnquiryModal} onClose={() => setShowEnquiryModal(false)} />
     </div>
   );
 }

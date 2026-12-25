@@ -50,8 +50,9 @@ export function validateAndNormalizeAppsScriptUrl(
         'You pasted the /dev test URL. In Apps Script click Deploy > New deployment > Web app and copy the /exec URL.',
     };
   }
-  // Strip any trailing query/hash so the authoritative base URL is always the clean /exec endpoint
-  const normalized = new URL(`${parsed.origin}${parsed.pathname}`);
+  // Strip any trailing query/hash/slash so the authoritative base URL is always the clean /exec endpoint
+  const cleanPathname = parsed.pathname.replace(/\/+$/, '') || parsed.pathname;
+  const normalized = new URL(`${parsed.origin}${cleanPathname}`);
   return { ok: true, url: normalized, normalizedUrl: normalized.toString() };
 }
 
@@ -182,11 +183,16 @@ export function saveAuthoritativeSettings<T extends StoreWithSettingsShape>(opts
     };
   }
 
+  const prevCheck = previousAppsScriptUrl
+    ? validateAndNormalizeAppsScriptUrl(previousAppsScriptUrl)
+    : null;
+  const previousNormalizedUrl = prevCheck && prevCheck.ok ? prevCheck.normalizedUrl : previousAppsScriptUrl;
+
   return {
     ok: true,
     store: nextStore,
     settings: nextSettings,
     previousAppsScriptUrl,
-    urlChanged: previousAppsScriptUrl !== nextAppsScriptUrl,
+    urlChanged: previousNormalizedUrl !== nextAppsScriptUrl,
   };
 }

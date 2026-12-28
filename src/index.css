@@ -41,3 +41,123 @@
   }
 }
 
+@keyframes kmsFloat {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-5px); }
+}
+
+@keyframes kmsGlowPulse {
+  0%, 100% { box-shadow: 0 0 15px rgba(6, 82, 149, 0.15), 0 0 5px rgba(16, 185, 129, 0.1); }
+  50% { box-shadow: 0 0 25px rgba(16, 185, 129, 0.28), 0 0 10px rgba(6, 82, 149, 0.2); }
+}
+
+@keyframes kmsFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes kmsCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-kms-float {
+  animation: kmsFloat 4s ease-in-out infinite;
+}
+
+.animate-kms-glow {
+  animation: kmsGlowPulse 3.5s ease-in-out infinite;
+}
+
+.animate-kms-fade-in {
+  animation: kmsFadeIn 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-kms-card-in {
+  animation: kmsCardEnter 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes kmsHeroFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes kmsHeroFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+@keyframes kmsHeroGreenGlow {
+  0%, 100% {
+    box-shadow:
+      0 12px 30px -10px rgba(15, 23, 42, 0.14),
+      0 0 18px 0 rgba(22, 163, 74, 0.18),
+      0 0 38px -8px rgba(16, 185, 129, 0.12);
+  }
+  50% {
+    box-shadow:
+      0 16px 36px -10px rgba(15, 23, 42, 0.16),
+      0 0 28px 2px rgba(22, 163, 74, 0.28),
+      0 0 50px -4px rgba(16, 185, 129, 0.18);
+  }
+}
+
+@keyframes kmsHeroSmoothZoom {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.025);
+  }
+}
+
+.animate-kms-hero-showcase {
+  animation:
+    kmsHeroFadeIn 1.2s cubic-bezier(0.22, 1, 0.36, 1) both,
+    kmsHeroFloat 5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-kms-hero-glow {
+  animation: kmsHeroGreenGlow 5s ease-in-out infinite;
+}
+
+.animate-kms-hero-zoom {
+  animation: kmsHeroSmoothZoom 8s ease-in-out infinite;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-kms-float,
+  .animate-kms-glow,
+  .animate-kms-fade-in,
+  .animate-kms-card-in,
+  .animate-kms-hero-showcase,
+  .animate-kms-hero-glow,
+  .animate-kms-hero-zoom {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}

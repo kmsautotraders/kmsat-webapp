@@ -1,6 +1,64 @@
 import fs from 'fs';
 import path from 'path';
 
+export type PublicHomeGroupKey =
+  | 'amaron_batteries'
+  | 'engine_oils'
+  | 'two_wheeler_tyres';
+
+export interface PublicHomeVisibilityConfig {
+  enabled: boolean;
+  hiddenGroups: PublicHomeGroupKey[];
+  hiddenCategories: string[];
+  hiddenBrands: string[];
+  maxItemsPerGroup: number;
+}
+
+export interface HomeOfferSlotItem {
+  slot: 1 | 2;
+  productId: string;
+  active: boolean;
+  offerTitle: string;
+  offerDescription: string;
+  offerBadge: string;
+  offerPrice: number | null;
+  discountText: string;
+  startDate: string;
+  expiryDate: string;
+}
+
+export type HomeOffersPublishStatus = 'DRAFT' | 'UNPUBLISHED' | 'PUBLISHED' | 'EXPIRED';
+
+export interface HomeOffersConfig {
+  enabled: boolean;
+  publishStatus?: HomeOffersPublishStatus;
+  offers: [HomeOfferSlotItem, HomeOfferSlotItem];
+  publishedAt?: string;
+  publishedBy?: string;
+  unpublishedAt?: string;
+  unpublishedBy?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface OwnerNotificationPrefs {
+  whatsappEnabled: boolean;
+  smsEnabled: boolean;
+  ownerMobileNumber: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface WhatsAppOtpLiveTestRecord {
+  status: 'NOT_TESTED' | 'PASSED' | 'FAILED';
+  testedAt?: string;
+  testedBy?: string;
+  provider?: 'META_CLOUD_API' | 'WHATSAPP_WEBHOOK' | null;
+  mobileMasked?: string;
+  providerMessageId?: string;
+  error?: string;
+}
+
 export interface PersistentSettingsShape {
   businessName: string;
   subtitle: string;
@@ -9,6 +67,11 @@ export interface PersistentSettingsShape {
   customerPointsPer100: number;
   mechanicPointsPer100: number;
   pointValueInr: number;
+  publicHomeVisibility?: PublicHomeVisibilityConfig;
+  homeOffers?: HomeOffersConfig;
+  homeHeroImageUrl?: string;
+  ownerNotificationPrefs?: OwnerNotificationPrefs;
+  whatsappOtpLiveTest?: WhatsAppOtpLiveTestRecord;
   updatedAt?: string;
   settingsVersion?: number;
 }

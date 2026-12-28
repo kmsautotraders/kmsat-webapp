@@ -129,18 +129,15 @@ async function main() {
     assert.ok(healthRes.headers.get('permissions-policy'), 'Permissions-Policy header required');
     assert.equal(healthRes.headers.get('x-powered-by'), null, 'x-powered-by must be disabled');
 
-    // 2. Public catalog: exact 2-decimal prices, zero leaks, accurate Low Stock / In Stock / Out of Stock
+    // 2. Unauthenticated public catalog: ZERO price or private inventory leaks; Spare Parts excluded from Home Page public view
     const pubRes = await fetch(`${baseUrl}/api/public/products`);
     assert.equal(pubRes.status, 200);
     assert.match(String(pubRes.headers.get('cache-control')), /no-store/i);
     const pubJson = (await pubRes.json()) as { products: Array<Record<string, unknown>> };
-    const byId = new Map(pubJson.products.map((p) => [String(p.productId), p]));
-    assert.equal(byId.get('T-MIN0-IN')?.availabilityStatus, 'In Stock', 'Minimum_Stock=0 must NOT show Low Stock');
-    assert.equal(byId.get('T-MIN5-LOW')?.availabilityStatus, 'Low Stock', 'Stock 3 <= Min 5 must show Low Stock');
-    assert.equal(byId.get('T-ZERO-OUT')?.availabilityStatus, 'Out of Stock', 'Stock 0 must show Out of Stock');
-    assert.equal(byId.get('T-MIN0-IN')?.retailPrice, 425.5);
-    assert.equal('mechanicPrice' in (byId.get('T-MIN0-IN') || {}), false, 'Customer must NOT receive mechanicPrice');
-    assert.equal('purchasePrice' in (byId.get('T-MIN0-IN') || {}), false, 'Customer must NOT receive purchasePrice');
+    assert.equal(pubJson.products.length, 0, 'Spare Parts / General items are excluded from unauthenticated public catalog');
+
+    const unauthCust = await fetch(`${baseUrl}/api/customer/products`);
+    assert.equal(unauthCust.status, 401, '/api/customer/products must reject unauthenticated requests');
 
     // 3. Unauthenticated RBAC blocks
     for (const p of ['/api/owner/expenses', '/api/owner/security-logs', '/api/owner/backups']) {
@@ -160,6 +157,18 @@ async function main() {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${loginJson.token}`,
     };
+
+    // 4b. Authenticated Customer catalog: exact 2-decimal prices, zero leaks, accurate Low Stock / In Stock / Out of Stock
+    const custRes = await fetch(`${baseUrl}/api/customer/products`, { headers: authHeaders });
+    assert.equal(custRes.status, 200);
+    const custJson = (await custRes.json()) as { products: Array<Record<string, unknown>> };
+    const byId = new Map(custJson.products.map((p) => [String(p.productId), p]));
+    assert.equal(byId.get('T-MIN0-IN')?.availabilityStatus, 'In Stock', 'Minimum_Stock=0 must NOT show Low Stock');
+    assert.equal(byId.get('T-MIN5-LOW')?.availabilityStatus, 'Low Stock', 'Stock 3 <= Min 5 must show Low Stock');
+    assert.equal(byId.get('T-ZERO-OUT')?.availabilityStatus, 'Out of Stock', 'Stock 0 must show Out of Stock');
+    assert.equal(byId.get('T-MIN0-IN')?.retailPrice, 425.5);
+    assert.equal('mechanicPrice' in (byId.get('T-MIN0-IN') || {}), false, 'Customer must NOT receive mechanicPrice');
+    assert.equal('purchasePrice' in (byId.get('T-MIN0-IN') || {}), false, 'Customer must NOT receive purchasePrice');
 
     // 5. Mechanic view via owner token: no purchasePrice leak
     const mechRes = await fetch(`${baseUrl}/api/mechanic/products`, { headers: authHeaders });

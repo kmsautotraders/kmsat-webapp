@@ -2,6 +2,7 @@ import { ChevronDown, LogOut, Menu, RefreshCw, Search, Settings, UserCheck, X } 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UserSession } from '../../types';
 import { NotificationPanel, type NotificationItem } from './NotificationPanel';
+import { LanguageToggle } from '../LanguageToggle';
 import { PWAInstallButton } from '../PWAInstallButton';
 
 export interface GlobalSearchMatch {
@@ -184,6 +185,8 @@ export function TopHeader({
           >
             <Search className="w-4 h-4" />
           </button>
+
+          <LanguageToggle portal="management" compact />
 
           <PWAInstallButton compact />
 

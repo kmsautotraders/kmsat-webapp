@@ -32,7 +32,7 @@ import type {
 } from '../types';
 import { broadcastPriceApproval } from '../utils/pricingSync';
 
-type PricingSubTab = 'old-stock' | 'settings' | 'history' | 'rollback';
+type PricingSubTab = 'old-stock' | 'mrp-rules' | 'settings' | 'history' | 'rollback';
 
 type OldStockFilter =
   | 'all'
@@ -159,6 +159,73 @@ export function AutomaticPricingPanel({
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
   const [retryingSyncId, setRetryingSyncId] = useState<string | null>(null);
   const [confirmRollbackBatch, setConfirmRollbackBatch] = useState<PriceUpdateBatchRecord | null>(null);
+
+  // MRP-Based Automatic Pricing (8% Retail / 15% Mechanic) read-only preview state
+  type MrpPreviewRow = {
+    productId: string;
+    sku: string;
+    productName: string;
+    category: string;
+    mrp: number;
+    purchasePrice: number;
+    currentRetailPrice: number;
+    currentMechanicPrice: number;
+    retailPrice: number;
+    mechanicPrice: number;
+    retailDiscountPctFromMrp: number;
+    mechanicDiscountPctFromMrp: number;
+    retailProfit: number;
+    retailProfitPct: number;
+    mechanicProfit: number;
+    mechanicProfitPct: number;
+    retailFloorAdjusted: boolean;
+    mechanicFloorAdjusted: boolean;
+    retailAtCostFloor: boolean;
+    mechanicAtCostFloor: boolean;
+    flaggedForOwnerReview: boolean;
+    isValidForSync: boolean;
+    warnings: string[];
+    issues: Array<{ code: string; severity: string; message: string }>;
+  };
+  const [mrpRetailDisc, setMrpRetailDisc] = useState('8');
+  const [mrpMechDisc, setMrpMechDisc] = useState('15');
+  const [mrpLoading, setMrpLoading] = useState(false);
+  const [mrpFilter, setMrpFilter] = useState<'all' | 'floor' | 'review'>('all');
+  const [mrpPreviewData, setMrpPreviewData] = useState<{
+    summary: {
+      totalProducts: number;
+      validCount: number;
+      floorAdjustedCount: number;
+      flaggedForReviewCount: number;
+    };
+    rows: MrpPreviewRow[];
+  } | null>(null);
+
+  const loadMrpPreview = useCallback(async () => {
+    setMrpLoading(true);
+    try {
+      const res = await fetch('/api/owner/pricing/mrp-preview', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          retailDiscountPct: Number(mrpRetailDisc || 8),
+          mechanicDiscountPct: Number(mrpMechDisc || 15),
+        }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
+      const data = await res.json();
+      if (data.ok && Array.isArray(data.rows)) {
+        setMrpPreviewData({ summary: data.summary, rows: data.rows });
+      }
+    } catch {
+      setBanner({ type: 'err', text: 'Failed to load MRP-based pricing preview.' });
+    } finally {
+      setMrpLoading(false);
+    }
+  }, [authHeaders, mrpMechDisc, mrpRetailDisc, onLogout]);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -757,6 +824,7 @@ export function AutomaticPricingPanel({
             {(
               [
                 { id: 'old-stock', label: 'Old Stock Price Update', icon: ShieldCheck },
+                { id: 'mrp-rules', label: 'MRP Rules (8% / 15%)', icon: Lock },
                 { id: 'settings', label: 'Pricing Settings', icon: Settings },
                 { id: 'history', label: 'Price History', icon: History },
                 { id: 'rollback', label: 'Batches & Rollback', icon: RotateCcw },
@@ -768,7 +836,12 @@ export function AutomaticPricingPanel({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSubTab(item.id)}
+                  onClick={() => {
+                    setSubTab(item.id);
+                    if (item.id === 'mrp-rules' && !mrpPreviewData) {
+                      void loadMrpPreview();
+                    }
+                  }}
                   className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition cursor-pointer ${
                     active
                       ? 'bg-emerald-700 border-emerald-700 text-white shadow-sm'
@@ -800,6 +873,178 @@ export function AutomaticPricingPanel({
           </div>
         )}
       </div>
+
+      {/* ---------- SUB-TAB: MRP RULES (8% RETAIL / 15% MECHANIC, PURCHASE PROTECTED) ---------- */}
+      {subTab === 'mrp-rules' && (
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-[#12345A] dark:text-white flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-emerald-700" />
+                  MRP-Based Automatic Pricing &amp; Purchase Price Protection (Read-Only Preview)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  Mechanic = MAX(MRP × {(1 - Number(mrpMechDisc || 15) / 100).toFixed(2)}, Purchase Price) · Retail = MAX(MRP × {(1 - Number(mrpRetailDisc || 8) / 100).toFixed(2)}, Purchase Price). Purchase Price is strictly locked and never altered.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-300 flex items-center gap-1.5">
+                  Retail Disc %
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="99"
+                    value={mrpRetailDisc}
+                    onChange={(e) => setMrpRetailDisc(e.target.value)}
+                    className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-mono text-xs"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-300 flex items-center gap-1.5">
+                  Mechanic Disc %
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="99"
+                    value={mrpMechDisc}
+                    onChange={(e) => setMrpMechDisc(e.target.value)}
+                    className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-mono text-xs"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void loadMrpPreview()}
+                  disabled={mrpLoading}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#12345A] hover:bg-[#0D2847] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {mrpLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  Refresh Preview
+                </button>
+              </div>
+            </div>
+
+            {mrpPreviewData && (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setMrpFilter('all')}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${mrpFilter === 'all' ? 'border-[#12345A] bg-slate-50 dark:bg-zinc-800' : 'border-slate-200 dark:border-zinc-800'}`}
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">Total Products</div>
+                    <div className="text-lg font-extrabold text-slate-900 dark:text-white">{mrpPreviewData.summary.totalProducts}</div>
+                  </button>
+                  <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 dark:bg-emerald-950/20">
+                    <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">Valid &amp; Protected</div>
+                    <div className="text-lg font-extrabold text-emerald-800 dark:text-emerald-300">{mrpPreviewData.summary.validCount}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMrpFilter('floor')}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${mrpFilter === 'floor' ? 'border-amber-600 bg-amber-50 dark:bg-amber-950/30' : 'border-amber-200 bg-amber-50/50 dark:bg-amber-950/15'}`}
+                  >
+                    <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">At Cost Floor (No Profit)</div>
+                    <div className="text-lg font-extrabold text-amber-800 dark:text-amber-300">{mrpPreviewData.summary.floorAdjustedCount}</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMrpFilter('review')}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${mrpFilter === 'review' ? 'border-red-600 bg-red-50 dark:bg-red-950/30' : 'border-red-200 bg-red-50/50 dark:bg-red-950/15'}`}
+                  >
+                    <div className="text-[11px] font-semibold text-red-700 dark:text-red-400">Owner Review (MRP &lt; Cost)</div>
+                    <div className="text-lg font-extrabold text-red-800 dark:text-red-300">{mrpPreviewData.summary.flaggedForReviewCount}</div>
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400 uppercase text-[11px]">
+                      <tr>
+                        <th className="py-2.5 px-3">Product</th>
+                        <th className="py-2.5 px-3 text-right">MRP</th>
+                        <th className="py-2.5 px-3 text-right">Purchase (Locked)</th>
+                        <th className="py-2.5 px-3 text-right">Retail (Disc / Profit)</th>
+                        <th className="py-2.5 px-3 text-right">Mechanic (Disc / Profit)</th>
+                        <th className="py-2.5 px-3">Safeguard Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                      {mrpPreviewData.rows
+                        .filter((r) =>
+                          mrpFilter === 'floor'
+                            ? r.retailFloorAdjusted || r.mechanicFloorAdjusted
+                            : mrpFilter === 'review'
+                              ? r.flaggedForOwnerReview
+                              : true
+                        )
+                        .slice(0, 100)
+                        .map((r) => (
+                          <tr key={r.productId} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50">
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-slate-900 dark:text-white">{r.productName}</div>
+                              <div className="text-[11px] font-mono text-slate-500">{r.sku} · {r.productId}</div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono">{fmtInr(r.mrp)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-[#12345A] dark:text-blue-300">
+                              <span className="inline-flex items-center gap-1">
+                                <Lock className="w-3 h-3" />
+                                {fmtInr(r.purchasePrice)}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono">
+                              {r.flaggedForOwnerReview ? (
+                                <span className="text-red-600 font-semibold">Blocked</span>
+                              ) : (
+                                <>
+                                  <div className="font-bold">{fmtInr(r.retailPrice)}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    -{r.retailDiscountPctFromMrp}% · +{fmtInr(r.retailProfit)} ({r.retailProfitPct}%)
+                                  </div>
+                                </>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono">
+                              {r.flaggedForOwnerReview ? (
+                                <span className="text-red-600 font-semibold">Blocked</span>
+                              ) : (
+                                <>
+                                  <div className="font-bold">{fmtInr(r.mechanicPrice)}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    -{r.mechanicDiscountPctFromMrp}% · +{fmtInr(r.mechanicProfit)} ({r.mechanicProfitPct}%)
+                                  </div>
+                                </>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              {r.flaggedForOwnerReview ? (
+                                <span className="text-red-700 dark:text-red-400 font-semibold flex items-center gap-1">
+                                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                  Owner Review Required (Purchase preserved)
+                                </span>
+                              ) : r.mechanicFloorAdjusted || r.retailFloorAdjusted ? (
+                                <span className="text-amber-700 dark:text-amber-400 font-semibold flex items-center gap-1">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                  Selling price adjusted to Purchase Price. No profit available.
+                                </span>
+                              ) : (
+                                <span className="text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                  Protected Margin OK
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ---------- SUB-TAB 1: OLD STOCK PRICE UPDATE ---------- */}
       {subTab === 'old-stock' && (

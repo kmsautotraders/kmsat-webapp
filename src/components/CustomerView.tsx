@@ -1,13 +1,16 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   FileSpreadsheet,
   History,
   IdCard,
   LogOut,
+  MessageCircle,
   MessageSquare,
   Minus,
   Package,
@@ -23,13 +26,21 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { CustomerLedgerResponse, CustomerProduct, UserSession } from '../types';
+import type {
+  CustomerLedgerResponse,
+  CustomerProduct,
+  CustomerVerificationStatus,
+  UserSession,
+  WhatsAppManualVerificationPayload,
+} from '../types';
 import { trackVisitorEvent, useVisitorTracker } from '../utils/useVisitorTracker';
 import { subscribePriceApproval } from '../utils/pricingSync';
 import { formatInr } from '../utils/currency';
+import { PORTAL_TEXT, usePortalLanguage } from '../utils/i18n';
 import { CustomerEnquiryModal } from './CustomerEnquiryModal';
 import { CustomerProductDetailModal } from './CustomerProductDetailModal';
 import { EmailLeadPopup } from './EmailLeadPopup';
+import { LanguageToggle } from './LanguageToggle';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -50,6 +61,8 @@ export function CustomerView({
   onAuthenticated,
   onLogout,
 }: CustomerViewProps) {
+  const { lang } = usePortalLanguage('customer');
+  const ct = PORTAL_TEXT[lang];
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
   const [categories, setCategories] = useState<string[]>([]);
@@ -73,12 +86,31 @@ export function CustomerView({
     customerCode: string;
     fullName: string;
     phone: string;
+    email: string;
+    address: string;
     vehicleModel: string;
+    phoneVerified: boolean;
+    verificationStatus: CustomerVerificationStatus;
+    verifiedAt?: string;
+    rejectedAt?: string;
+    rejectedReason?: string;
+    whatsappVerification?: WhatsAppManualVerificationPayload;
     earnedPoints: number;
     rewardValueInr: number;
     ordersCount: number;
     totalSpend: number;
   } | null>(null);
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState('');
+  const [profileEmailInput, setProfileEmailInput] = useState('');
+  const [profileAddressInput, setProfileAddressInput] = useState('');
+  const [profileVehicleInput, setProfileVehicleInput] = useState('');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileMessage, setProfileMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [showWaVerifyBox, setShowWaVerifyBox] = useState(false);
+  const [waVerifyRefreshing, setWaVerifyRefreshing] = useState(false);
+  const [waCopied, setWaCopied] = useState(false);
+  const [waVerifyNotice, setWaVerifyNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [activeTab, setActiveTab] = useState<'catalog' | 'ledger'>(initialTab);
   const [ledgerCodeInput, setLedgerCodeInput] = useState(initialCustomerCode);
   const [ledgerQuery, setLedgerQuery] = useState('');
@@ -137,7 +169,15 @@ export function CustomerView({
       forceRefreshRef.current = false;
     }
 
-    fetch(`/api/public/products?${params.toString()}`, { cache: 'no-store' })
+    const authHeaders: Record<string, string> = {};
+    if (customerSession?.csrfToken) authHeaders['X-CSRF-Token'] = customerSession.csrfToken;
+    if (customerSession?.token) authHeaders.Authorization = `Bearer ${customerSession.token}`;
+
+    fetch(`/api/customer/products?${params.toString()}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders,
+    })
       .then(async (res) => {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('application/json')) {
@@ -223,7 +263,7 @@ export function CustomerView({
     return () => {
       active = false;
     };
-  }, [query, category, retryTick]);
+  }, [query, category, retryTick, customerSession?.csrfToken, customerSession?.token]);
 
   const checkForNewerPrices = useCallback(async () => {
     try {
@@ -315,16 +355,31 @@ export function CustomerView({
       .then((res) => (res.ok ? res.json() : null))
       .then((meData) => {
         if (!active || !meData?.ok || !meData.customer) return;
+        const vStatus: CustomerVerificationStatus =
+          meData.customer.verificationStatus ||
+          (meData.customer.phoneVerified ? 'VERIFIED' : 'UNVERIFIED');
         setCustomerProfile({
           customerCode: meData.customer.customerCode,
           fullName: meData.customer.fullName,
           phone: meData.customer.phone,
+          email: meData.customer.email || '',
+          address: meData.customer.address || '',
           vehicleModel: meData.customer.vehicleModel || '',
+          phoneVerified: vStatus === 'VERIFIED',
+          verificationStatus: vStatus,
+          verifiedAt: meData.customer.verifiedAt || '',
+          rejectedAt: meData.customer.rejectedAt || '',
+          rejectedReason: meData.customer.rejectedReason || '',
+          whatsappVerification: meData.customer.whatsappVerification,
           earnedPoints: Number(meData.myPointsSummary?.earnedPoints || 0),
           rewardValueInr: Number(meData.myPointsSummary?.rewardValueInr || 0),
           ordersCount: Number(meData.myPointsSummary?.ordersCount || 0),
           totalSpend: Number(meData.myPointsSummary?.totalSpend || 0),
         });
+        setProfileNameInput(meData.customer.fullName || '');
+        setProfileEmailInput(meData.customer.email || '');
+        setProfileAddressInput(meData.customer.address || '');
+        setProfileVehicleInput(meData.customer.vehicleModel || '');
         setCustomerName((prev) => prev || meData.customer.fullName || '');
         setContactPhone((prev) => prev || meData.customer.phone || '');
       })
@@ -378,16 +433,31 @@ export function CustomerView({
       if (onAuthenticated) {
         onAuthenticated(nextSession);
       }
+      const vStatus: CustomerVerificationStatus =
+        meData.customer.verificationStatus ||
+        (meData.customer.phoneVerified ? 'VERIFIED' : 'UNVERIFIED');
       setCustomerProfile({
         customerCode: meData.customer.customerCode,
         fullName: meData.customer.fullName,
         phone: meData.customer.phone,
+        email: meData.customer.email || '',
+        address: meData.customer.address || '',
         vehicleModel: meData.customer.vehicleModel || '',
+        phoneVerified: vStatus === 'VERIFIED',
+        verificationStatus: vStatus,
+        verifiedAt: meData.customer.verifiedAt || '',
+        rejectedAt: meData.customer.rejectedAt || '',
+        rejectedReason: meData.customer.rejectedReason || '',
+        whatsappVerification: meData.customer.whatsappVerification,
         earnedPoints: Number(meData.myPointsSummary?.earnedPoints || 0),
         rewardValueInr: Number(meData.myPointsSummary?.rewardValueInr || 0),
         ordersCount: Number(meData.myPointsSummary?.ordersCount || 0),
         totalSpend: Number(meData.myPointsSummary?.totalSpend || 0),
       });
+      setProfileNameInput(meData.customer.fullName || '');
+      setProfileEmailInput(meData.customer.email || '');
+      setProfileAddressInput(meData.customer.address || '');
+      setProfileVehicleInput(meData.customer.vehicleModel || '');
       setCustomerName(meData.customer.fullName || '');
       setContactPhone(meData.customer.phone || '');
       setLoginPassword('');
@@ -399,9 +469,127 @@ export function CustomerView({
     }
   }
 
+  async function handleSaveCustomerProfile(e: FormEvent) {
+    e.preventDefault();
+    if (!customerSession) return;
+    setProfileSaving(true);
+    setProfileMessage(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (customerSession.csrfToken) headers['X-CSRF-Token'] = customerSession.csrfToken;
+      if (customerSession.token) headers.Authorization = `Bearer ${customerSession.token}`;
+      const res = await fetch('/api/customer/profile', {
+        method: 'PATCH',
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          fullName: profileNameInput.trim(),
+          email: profileEmailInput.trim(),
+          address: profileAddressInput.trim(),
+          vehicleModel: profileVehicleInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok || !data.customer) {
+        throw new Error(data.error || 'Could not update profile.');
+      }
+      setCustomerProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              fullName: data.customer.fullName,
+              email: data.customer.email || '',
+              address: data.customer.address || '',
+              vehicleModel: data.customer.vehicleModel || '',
+            }
+          : prev
+      );
+      setCustomerName(data.customer.fullName || '');
+      setEditingProfile(false);
+      setProfileMessage({ type: 'ok', text: 'Profile updated successfully.' });
+    } catch (err) {
+      setProfileMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not update profile.',
+      });
+    } finally {
+      setProfileSaving(false);
+    }
+  }
+
+  async function handleRefreshVerificationStatus() {
+    if (!customerSession) return;
+    setWaVerifyRefreshing(true);
+    setWaVerifyNotice(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (customerSession.csrfToken) headers['X-CSRF-Token'] = customerSession.csrfToken;
+      if (customerSession.token) headers.Authorization = `Bearer ${customerSession.token}`;
+      const res = await fetch('/api/customer/me', {
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const meData = await res.json();
+      if (!res.ok || !meData?.ok || !meData.customer) {
+        throw new Error(meData?.error || 'Could not refresh verification status.');
+      }
+      const vStatus: CustomerVerificationStatus =
+        meData.customer.verificationStatus ||
+        (meData.customer.phoneVerified ? 'VERIFIED' : 'UNVERIFIED');
+      setCustomerProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              phoneVerified: vStatus === 'VERIFIED',
+              verificationStatus: vStatus,
+              verifiedAt: meData.customer.verifiedAt || '',
+              rejectedAt: meData.customer.rejectedAt || '',
+              rejectedReason: meData.customer.rejectedReason || '',
+              whatsappVerification: meData.customer.whatsappVerification,
+            }
+          : prev
+      );
+      if (vStatus === 'VERIFIED') {
+        setShowWaVerifyBox(false);
+        setProfileMessage({ type: 'ok', text: 'Your account has been verified by KMS Auto Traders!' });
+      } else if (vStatus === 'REJECTED') {
+        setWaVerifyNotice({
+          type: 'err',
+          text: meData.customer.rejectedReason
+            ? `Verification rejected: ${meData.customer.rejectedReason}`
+            : 'Verification was rejected. Please send VERIFY message from your registered WhatsApp number.',
+        });
+      } else {
+        setWaVerifyNotice({
+          type: 'ok',
+          text: 'Still pending manual review by Owner/Admin. Make sure you sent the exact message from your registered WhatsApp number.',
+        });
+      }
+    } catch (err) {
+      setWaVerifyNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to refresh verification status.',
+      });
+    } finally {
+      setWaVerifyRefreshing(false);
+    }
+  }
+
+  async function handleCopyManualWaMsg(msg: string) {
+    try {
+      await navigator.clipboard.writeText(msg);
+      setWaCopied(true);
+      window.setTimeout(() => setWaCopied(false), 2000);
+    } catch {
+      // Ignore clipboard access error
+    }
+  }
+
   function handleCustomerLogout() {
     setLocalSession(null);
     setCustomerProfile(null);
+    setEditingProfile(false);
     setLoginIdInput('');
     setLoginPassword('');
     setLedgerData(null);
@@ -612,13 +800,14 @@ export function CustomerView({
             className="min-h-[44px] px-3 -ml-3 rounded-lg flex items-center gap-2 text-sm font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            Home
+            {ct.home}
           </button>
-          <h1 className="text-base font-bold truncate">Customer Portal · KMS Auto Traders</h1>
+          <h1 className="text-base font-bold truncate">{ct.customerHeaderTitle}</h1>
           <div className="flex items-center gap-2 shrink-0">
+            <LanguageToggle portal="customer" compact />
             <PWAInstallButton compact />
             <div className="hidden sm:block text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-              Retail &amp; Ledger
+              {ct.customerHeaderSubtitle}
             </div>
           </div>
         </div>
@@ -633,7 +822,7 @@ export function CustomerView({
             }`}
           >
             <Package className="w-4 h-4" />
-            Spare Parts Catalog
+            {ct.catalogTab}
           </button>
           <button
             type="button"
@@ -645,7 +834,7 @@ export function CustomerView({
             }`}
           >
             <History className="w-4 h-4" />
-            Ledger
+            {ct.ledgerTab}
           </button>
           <button
             type="button"
@@ -653,8 +842,8 @@ export function CustomerView({
             className="ml-auto min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <MessageSquare className="w-4 h-4" />
-            <span className="hidden sm:inline">Enquiry Form</span>
-            <span className="sm:hidden">Enquiry</span>
+            <span className="hidden sm:inline">{ct.enquiryBtn}</span>
+            <span className="sm:hidden">{ct.enquiryBtn}</span>
           </button>
         </div>
       </header>
@@ -662,7 +851,7 @@ export function CustomerView({
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
         {/* Regular Customer ID Banner / Sign-In */}
         {customerProfile ? (
-          <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5">
+          <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 flex items-center justify-center shrink-0">
@@ -675,15 +864,59 @@ export function CustomerView({
                     <span className="font-mono text-emerald-700 dark:text-emerald-400">
                       {customerProfile.customerCode}
                     </span>
+                    {customerProfile.verificationStatus === 'VERIFIED' || customerProfile.phoneVerified ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {ct.customerVerifiedMobile}
+                      </span>
+                    ) : customerProfile.verificationStatus === 'REJECTED' ? (
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700 dark:text-red-400">
+                          <XCircle className="w-3.5 h-3.5" />
+                          {ct.customerRejectedVerification}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowWaVerifyBox((v) => !v);
+                            setWaVerifyNotice(null);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <MessageCircle className="w-3 h-3" />
+                          {ct.customerVerifyViaWhatsApp}
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          {ct.customerPendingVerification}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowWaVerifyBox((v) => !v);
+                            setWaVerifyNotice(null);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <MessageCircle className="w-3 h-3" />
+                          {ct.customerVerifyViaWhatsApp}
+                        </button>
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                    Regular Customer ID active
-                    {customerProfile.vehicleModel ? ` · Bike: ${customerProfile.vehicleModel}` : ''} · Auto-linked on orders &amp; billing.
+                    {customerProfile.phone}
+                    {customerProfile.email ? ` · ${customerProfile.email}` : ''}
+                    {customerProfile.address ? ` · ${customerProfile.address}` : ''}
+                    {customerProfile.vehicleModel ? ` · ${customerProfile.vehicleModel}` : ''}
                   </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-5 shrink-0">
+              <div className="flex flex-wrap items-center gap-4 shrink-0">
                 <div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400">Earned Points</div>
                   <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
@@ -704,14 +937,179 @@ export function CustomerView({
                 </div>
                 <button
                   type="button"
+                  onClick={() => {
+                    setEditingProfile((v) => !v);
+                    setProfileMessage(null);
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-semibold cursor-pointer"
+                >
+                  {editingProfile ? ct.customerCancelEdit : ct.customerEditProfile}
+                </button>
+                <button
+                  type="button"
                   onClick={handleCustomerLogout}
                   className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
-                  Sign Out
+                  {ct.signOut}
                 </button>
               </div>
             </div>
+
+            {profileMessage && (
+              <div
+                className={`p-2.5 rounded-xl border text-xs font-semibold ${
+                  profileMessage.type === 'ok'
+                    ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                }`}
+              >
+                {profileMessage.text}
+              </div>
+            )}
+
+            {showWaVerifyBox && customerProfile.verificationStatus !== 'VERIFIED' && (() => {
+              const verifyMsg =
+                customerProfile.whatsappVerification?.message || `VERIFY ${customerProfile.customerCode}`;
+              const verifyUrl =
+                customerProfile.whatsappVerification?.whatsappUrl ||
+                `https://wa.me/916374381183?text=${encodeURIComponent(verifyMsg)}`;
+              return (
+                <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-extrabold text-slate-800 dark:text-zinc-200 flex items-center gap-1.5">
+                      <MessageCircle className="w-4 h-4 text-emerald-600" />
+                      {ct.customerManualWaTitle} (+91 <span className="font-mono">{customerProfile.phone}</span>)
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={waVerifyRefreshing}
+                        onClick={() => void handleRefreshVerificationStatus()}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${waVerifyRefreshing ? 'animate-spin' : ''}`} />
+                        {ct.customerManualWaRefreshStatus}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowWaVerifyBox(false)}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-semibold cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+
+                  {customerProfile.verificationStatus === 'REJECTED' && customerProfile.rejectedReason && (
+                    <div className="p-2.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300 font-semibold">
+                      Rejection reason: {customerProfile.rejectedReason}
+                    </div>
+                  )}
+
+                  <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
+                    {ct.customerManualWaDesc}
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex-1 min-w-[200px] flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700">
+                      <code className="text-sm font-mono font-extrabold text-emerald-700 dark:text-emerald-400 tracking-wide">
+                        {verifyMsg}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyManualWaMsg(verifyMsg)}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold flex items-center gap-1 hover:bg-white dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+                      >
+                        {waCopied ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            {ct.customerCopied}
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            {ct.customerCopyMessage}
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <a
+                      href={verifyUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      {ct.customerVerifyViaWhatsApp}
+                    </a>
+                  </div>
+
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-lg p-2 leading-relaxed">
+                    {ct.customerManualWaNoAutoNotice}
+                  </p>
+
+                  {waVerifyNotice && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-xs font-semibold ${
+                        waVerifyNotice.type === 'ok'
+                          ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                          : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                      }`}
+                    >
+                      {waVerifyNotice.text}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {editingProfile && (
+              <form
+                onSubmit={handleSaveCustomerProfile}
+                className="pt-3 border-t border-slate-100 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
+              >
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  value={profileNameInput}
+                  onChange={(e) => setProfileNameInput(e.target.value)}
+                  placeholder={ct.customerFullNameLabel}
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <input
+                  type="email"
+                  value={profileEmailInput}
+                  onChange={(e) => setProfileEmailInput(e.target.value)}
+                  placeholder={ct.customerEmailOptional}
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <input
+                  type="text"
+                  value={profileAddressInput}
+                  onChange={(e) => setProfileAddressInput(e.target.value)}
+                  placeholder={ct.customerAddressOptional}
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={profileVehicleInput}
+                    onChange={(e) => setProfileVehicleInput(e.target.value)}
+                    placeholder="Bike Model (Optional)"
+                    className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={profileSaving}
+                    className="min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    {profileSaving ? '...' : ct.customerSaveProfile}
+                  </button>
+                </div>
+              </form>
+            )}
           </section>
         ) : (
           <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-3">

@@ -33,6 +33,8 @@ import type {
 } from '../types';
 import { subscribePriceApproval } from '../utils/pricingSync';
 import { formatInr } from '../utils/currency';
+import { PORTAL_TEXT, usePortalLanguage } from '../utils/i18n';
+import { LanguageToggle } from './LanguageToggle';
 import { MechanicProductDetailModal } from './MechanicProductDetailModal';
 import { ProductThumb } from './ProductThumb';
 import { PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
@@ -43,6 +45,8 @@ interface MechanicViewProps {
 }
 
 export function MechanicView({ session, onLogout }: MechanicViewProps) {
+  const { lang } = usePortalLanguage('mechanic');
+  const mt = PORTAL_TEXT[lang];
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('all');
   const [categories, setCategories] = useState<string[]>([]);
@@ -627,12 +631,13 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
       <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h1 className="text-base font-extrabold truncate">Mechanic Trade Rate Portal</h1>
+            <h1 className="text-base font-extrabold truncate">{mt.mechanicHeaderTitle}</h1>
             <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
-              Signed in as {session.fullName} (@{session.username})
+              {mt.signedInAs} {session.fullName} (@{session.username})
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <LanguageToggle portal="mechanic" compact />
             <PWAInstallButton compact />
             <button
               type="button"
@@ -640,7 +645,7 @@ export function MechanicView({ session, onLogout }: MechanicViewProps) {
               className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
-              Logout
+              {mt.logout}
             </button>
           </div>
         </div>

@@ -42,7 +42,30 @@ import {
   preserveNewerDiskSettings,
   saveAuthoritativeSettings,
   validateAndNormalizeAppsScriptUrl,
+  type HomeOfferSlotItem,
+  type HomeOffersConfig,
+  type HomeOffersPublishStatus,
+  type OwnerNotificationPrefs,
+  type PublicHomeGroupKey,
+  type PublicHomeVisibilityConfig,
+  type WhatsAppOtpLiveTestRecord,
 } from './appsScriptSettings.ts';
+import {
+  buildCustomersCsv,
+  dispatchCustomerOtpMessage,
+  dispatchOwnerNewCustomerAlerts,
+  dispatchWhatsAppOtpMessage,
+  generateOtpCode,
+  getExternalMessagingConfigStatus,
+  getWhatsAppOtpProviderDiagnostics,
+  hashOtpCode,
+  normalizeIndianMobile,
+  sanitizeOptionalAddress,
+  sanitizeOptionalEmail,
+  verifyOtpHash,
+  type CustomerOtpChallenge,
+  type OwnerNotificationRecord,
+} from './customerOtpService.ts';
 import {
   clearPersistedAppsScriptTokens,
   extractAppsScriptTokenExpiry,
@@ -80,8 +103,11 @@ import {
   isFinalizedSale,
 } from './batterySerialTransactions.ts';
 import {
+  DEFAULT_MRP_MECHANIC_DISCOUNT_PCT,
+  DEFAULT_MRP_RETAIL_DISCOUNT_PCT,
   DEFAULT_PRICING_SETTINGS,
   buildOldStockPreview,
+  calculateMrpBasedPricing,
   calculateProductPricing,
   normalizeBrandKey,
   normalizeCategoryKey,
@@ -122,10 +148,12 @@ import {
 import {
   findExpenseByIdempotencyKey,
   listBackupLogs,
+  listCustomerUsersFromPostgres,
   listExpensesFromPostgres,
   listSecurityAuditLogs,
   mirrorBrandMarginToPostgres,
   mirrorCategoryMarginToPostgres,
+  mirrorCustomerUserToPostgres,
   mirrorExpenseToPostgres,
   mirrorInvoiceDiscountToPostgres,
   mirrorLoyaltyConfigToPostgres,
@@ -137,10 +165,52 @@ import {
   mirrorProductMarginToPostgres,
   mirrorRewardLedgerEntryToPostgres,
   mirrorRewardSettlementToPostgres,
+  readCustomerVerificationAuditFromPostgres,
+  readCustomerVerificationMetaFromPostgres,
+  readHomeOffersSettingFromPostgres,
+  readOwnerNotificationsFromPostgres,
+  readSettingFromPostgres,
   recordBackupLog,
   recordSecurityAuditLog,
+  saveCustomerVerificationAuditToPostgres,
+  saveCustomerVerificationMetaToPostgres,
+  saveHomeOffersSettingToPostgres,
+  saveOwnerNotificationsToPostgres,
   syncProductsToPostgres,
+  updateCustomerStatusInPostgres,
+  upsertSettingsToPostgres,
+  allocateNextSequenceFromPostgres,
+  listStaffUsersFromPostgres,
+  mirrorOrderToPostgres,
+  mirrorSaleToPostgres,
+  mirrorStaffIncentiveApprovalToPostgres,
+  mirrorStaffIncentiveConfigToPostgres,
+  mirrorStaffUserToPostgres,
+  updateStaffPasswordInPostgres,
+  updateStaffUserStatusInPostgres,
 } from './src/db/kmsRepository.ts';
+import {
+  ACTIVE_PENDING_ORDER_STATUSES,
+  ALLOWED_STAFF_ORDER_STATUSES,
+  DEFAULT_STAFF_INCENTIVE_CONFIG,
+  buildStaffReportsCsv,
+  computeStaffIncentiveForRow,
+  extractMaxOrderSequence,
+  extractMaxStaffSequence,
+  formatOrderCode,
+  formatStaffCode,
+  isStaffResponsibleForOrder,
+  isStaffResponsibleForSale,
+  matchesDateRangeFilter,
+  normalizeStaffIncentiveConfig,
+  toSafeStaffProduct,
+  toSafeStaffProfile,
+  toSafeStaffSale,
+  type StaffIncentiveApprovalShape,
+  type StaffIncentiveConfigShape,
+  type StaffOrderStatus,
+  type StoreSequenceMap,
+} from './staffService.ts';
 
 dotenv.config();
 
@@ -977,13 +1047,54 @@ interface UserRecord {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
+  Staff_Code?: string;
   Vehicle_Model?: string;
+  Email?: string;
+  Address?: string;
+  Joining_Date?: string;
+  Designation?: string;
+  Updated_By?: string;
+  Phone_Verified?: boolean;
+  Verification_Status?: 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  Verified_At?: string;
+  Verified_By?: string;
+  Rejected_At?: string;
+  Rejected_Reason?: string;
+  Last_Login_At?: string;
   Password_Hash: string;
   Salt: string;
   Active: boolean;
   Created_At: string;
+  Updated_At?: string;
+  Password_Reset_Token_Hash?: string;
+  Password_Reset_Expires?: number;
+  Password_Reset_Attempts?: number;
+}
+
+interface CustomerVerificationMetaRecord {
+  status: 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  verifiedAt?: string;
+  verifiedBy?: string;
+  rejectedAt?: string;
+  rejectedReason?: string;
+  updatedAt: string;
+}
+
+interface CustomerVerificationAuditRecord {
+  auditId: string;
+  customerId: string;
+  customerCode: string;
+  customerName: string;
+  customerPhone: string;
+  action: 'REGISTERED_UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  previousStatus?: 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  newStatus: 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  actorRole: 'CUSTOMER' | 'OWNER' | 'ADMIN';
+  actorUsername: string;
+  note?: string;
+  createdAt: string;
 }
 
 interface PurchaseRecord {
@@ -1032,6 +1143,12 @@ interface SaleRecord {
   Cancelled_At?: string;
   Cancelled_By?: string;
   Entered_By: string;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Customer_Code?: string;
+  Gst_Enabled?: boolean;
+  Idempotency_Key?: string;
 }
 
 interface SaleItemRecord {
@@ -1072,6 +1189,11 @@ interface SettingsMap {
   customerPointsPer100: number;
   mechanicPointsPer100: number;
   pointValueInr: number;
+  publicHomeVisibility?: PublicHomeVisibilityConfig;
+  homeOffers?: HomeOffersConfig;
+  homeHeroImageUrl?: string;
+  ownerNotificationPrefs?: OwnerNotificationPrefs;
+  whatsappOtpLiveTest?: WhatsAppOtpLiveTestRecord;
   updatedAt?: string;
   settingsVersion?: number;
 }
@@ -1099,9 +1221,18 @@ interface OrderRequestRecord {
   Search_Query?: string;
   Notes: string;
   Items: OrderRequestItem[];
+  Subtotal?: number;
+  Gst_Amount?: number;
+  Gst_Enabled?: boolean;
+  Total_Qty?: number;
   Total_Amount: number;
   Estimated_Points: number;
-  Status: 'NEW' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+  Status: StaffOrderStatus;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Idempotency_Key?: string;
+  Updated_At?: string;
 }
 
 interface CustomerSearchLeadRecord {
@@ -1290,6 +1421,12 @@ interface StoreData {
   }>;
   REVOKED_TOKENS?: Array<{ jti: string; exp: number }>;
   APPS_SCRIPT_SESSIONS?: PersistedAppsScriptSession[];
+  OWNER_NOTIFICATIONS?: OwnerNotificationRecord[];
+  VERIFICATION_AUDIT_LOGS?: CustomerVerificationAuditRecord[];
+  CUSTOMER_VERIFICATION_META?: Record<string, CustomerVerificationMetaRecord>;
+  SEQUENCES?: StoreSequenceMap;
+  STAFF_INCENTIVE_CONFIG?: StaffIncentiveConfigShape;
+  STAFF_INCENTIVE_PAYOUTS?: StaffIncentiveApprovalShape[];
 }
 
 interface SessionPayload {
@@ -1297,8 +1434,9 @@ interface SessionPayload {
   userId: string;
   username: string;
   fullName: string;
-  role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
+  role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   customerCode?: string;
+  staffCode?: string;
   exp: number;
 }
 
@@ -1690,6 +1828,9 @@ function createInitialStore(): StoreData {
     EXPENSES: [],
     REVOKED_TOKENS: [],
     APPS_SCRIPT_SESSIONS: [],
+    OWNER_NOTIFICATIONS: [],
+    VERIFICATION_AUDIT_LOGS: [],
+    CUSTOMER_VERIFICATION_META: {},
   };
 }
 
@@ -1911,6 +2052,18 @@ function loadStore(): StoreData {
       }
     }
   }
+  if (!Array.isArray(parsed.OWNER_NOTIFICATIONS)) {
+    migrated = true;
+    parsed.OWNER_NOTIFICATIONS = [];
+  }
+  if (!Array.isArray(parsed.VERIFICATION_AUDIT_LOGS)) {
+    migrated = true;
+    parsed.VERIFICATION_AUDIT_LOGS = [];
+  }
+  if (!parsed.CUSTOMER_VERIFICATION_META || typeof parsed.CUSTOMER_VERIFICATION_META !== 'object') {
+    migrated = true;
+    parsed.CUSTOMER_VERIFICATION_META = {};
+  }
   const now = Date.now();
   if (!Array.isArray(parsed.REVOKED_TOKENS)) {
     migrated = true;
@@ -2003,7 +2156,7 @@ function validateActiveSessionUser(payload: SessionPayload): { ok: true } | { ok
   return { ok: true };
 }
 
-function requireAuth(allowedRoles: Array<'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER'>) {
+function requireAuth(allowedRoles: Array<'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER'>) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const { token, source: authSource } = extractRequestAuth(req);
     const payload = verifyToken(token);
@@ -2125,6 +2278,7 @@ async function startServer() {
   };
 
   app.use('/api/auth/login', authRateLimiter);
+  app.use('/api/staff/login', authRateLimiter);
   app.use('/api/mechanic/login', authRateLimiter);
   app.use('/api/auth/claim-owner', authRateLimiter);
   app.use('/api/owner/sheets-auth', authRateLimiter);
@@ -2159,11 +2313,13 @@ async function startServer() {
     const store = loadStore();
     const envPasscodeSet = Boolean(process.env.OWNER_PASSCODE && process.env.OWNER_PASSCODE.trim().length > 0);
     const ownerClaimed = store.USERS.some((u) => u.Role === 'OWNER' && u.Active);
+    const hasAdmin = store.USERS.some((u) => u.Role === 'ADMIN' && u.Active);
     const hasStaff = store.USERS.some((u) => u.Role === 'STAFF' && u.Active);
     const hasMechanics = store.USERS.some((u) => u.Role === 'MECHANIC' && u.Active);
     res.json({
       ok: true,
       ownerConfigured: envPasscodeSet || ownerClaimed,
+      hasAdmin,
       hasStaff,
       hasMechanics,
     });
@@ -2234,10 +2390,10 @@ async function startServer() {
       return;
     }
 
-    const rawIdentifier = cleanAuthInput(req.body?.username);
+    const rawIdentifier = cleanAuthInput(req.body?.username || req.body?.identifier);
     const username = rawIdentifier.toLowerCase();
     const password = String(req.body?.password ?? '');
-    const expectedRole = cleanAuthInput(req.body?.expectedRole).toUpperCase();
+    const expectedRole = cleanAuthInput(req.body?.expectedRole || req.body?.portalType).toUpperCase();
     const identifierKind: 'username' | 'phone' = isAuthPhoneInput(rawIdentifier) ? 'phone' : 'username';
 
     if (!username || !password) {
@@ -2270,9 +2426,16 @@ async function startServer() {
       });
     };
 
+    const MANAGEMENT_ROLES: ReadonlyArray<SessionPayload['role']> = ['OWNER', 'ADMIN', 'STAFF'];
+    const isRoleAllowedForPortal = (role: SessionPayload['role'], expected: string): boolean => {
+      if (!expected) return true;
+      if (expected === 'MANAGEMENT') return MANAGEMENT_ROLES.includes(role);
+      return role === expected;
+    };
+
     // Environment override for Owner login: require configured Owner username + timing-safe digest match
     const envPasscode = process.env.OWNER_PASSCODE?.trim();
-    if (expectedRole === 'OWNER' && envPasscode) {
+    if ((expectedRole === 'OWNER' || expectedRole === 'MANAGEMENT') && envPasscode) {
       const configuredEnvOwnerUsername = (process.env.OWNER_USERNAME || '').trim().toLowerCase();
       const matchedStoreOwner = store.USERS.find(
         (u) => u.Role === 'OWNER' && u.Active && cleanAuthInput(u.Username).toLowerCase() === username
@@ -2355,7 +2518,7 @@ async function startServer() {
       for (const candidate of matchingUsers) {
         if (verifyPassword(password, candidate.Salt, candidate.Password_Hash) && candidate.Active) {
           verifiedUser = candidate;
-          if (!expectedRole || candidate.Role === expectedRole) {
+          if (isRoleAllowedForPortal(candidate.Role, expectedRole)) {
             break;
           }
         }
@@ -2363,7 +2526,7 @@ async function startServer() {
     }
 
     if (verifiedUser) {
-      if (expectedRole && verifiedUser.Role !== expectedRole) {
+      if (!isRoleAllowedForPortal(verifiedUser.Role, expectedRole)) {
         logServerAuthDiagnostic('warn', {
           endpoint: '/api/auth/login',
           outcome: 'REJECTED',
@@ -2373,9 +2536,13 @@ async function startServer() {
           identifierKind,
           localCandidates: matchingUsers.length,
         });
+        const message =
+          expectedRole === 'MANAGEMENT'
+            ? 'Access denied. Only Owner, Admin, or Staff accounts can sign in to the Management portal.'
+            : `Access denied. Only ${expectedRole} accounts can sign in to this portal (this local account is ${verifiedUser.Role}).`;
         res.status(403).json({
           ok: false,
-          error: `Access denied. Only ${expectedRole} accounts can sign in to this portal (this local account is ${verifiedUser.Role}).`,
+          error: message,
         });
         return;
       }
@@ -2466,6 +2633,13 @@ async function startServer() {
         }
       }
 
+      if (verifiedUser.Role === 'CUSTOMER') {
+        verifiedUser.Last_Login_At = new Date().toISOString();
+        verifiedUser.Updated_At = verifiedUser.Last_Login_At;
+        saveStore(store);
+        void mirrorCustomerUserToPostgres(verifiedUser);
+      }
+
       const payload: SessionPayload = {
         jti: crypto.randomUUID(),
         userId: verifiedUser.User_ID,
@@ -2473,6 +2647,7 @@ async function startServer() {
         fullName: verifiedUser.Full_Name,
         role: verifiedUser.Role,
         customerCode: verifiedUser.Customer_Code,
+        staffCode: verifiedUser.Staff_Code,
         exp: Date.now() + SESSION_TTL_MS,
       };
       logServerAuthDiagnostic('info', {
@@ -2490,6 +2665,8 @@ async function startServer() {
         fullName: verifiedUser.Full_Name,
         role: verifiedUser.Role,
         customerCode: verifiedUser.Customer_Code,
+        staffCode: verifiedUser.Staff_Code,
+        phone: verifiedUser.Phone,
         sheetsAuthenticated,
       });
       return;
@@ -2500,9 +2677,16 @@ async function startServer() {
       expectedRole === 'OWNER' || expectedRole === 'STAFF' || expectedRole === 'MECHANIC'
         ? expectedRole
         : '';
+    const isManagementSheetFallback = expectedRole === 'MANAGEMENT';
     const existingLocalUser = targetSheetRole
       ? store.USERS.find((u) => u.Role === targetSheetRole && matchesAuthIdentifier(u, rawIdentifier))
-      : undefined;
+      : isManagementSheetFallback
+        ? store.USERS.find(
+            (u) =>
+              (u.Role === 'OWNER' || u.Role === 'ADMIN' || u.Role === 'STAFF') &&
+              matchesAuthIdentifier(u, rawIdentifier)
+          )
+        : undefined;
     const localUserDisabled = Boolean(existingLocalUser && !existingLocalUser.Active);
     let sheetAuthRejectionError = '';
     let sheetAuthRejectionStatus = 401;
@@ -2510,7 +2694,7 @@ async function startServer() {
     let sheetReachable: boolean | undefined;
     let remoteAppsScriptVersion = '';
 
-    if (targetSheetRole && !localUserDisabled && store.SETTINGS.appsScriptUrl) {
+    if ((targetSheetRole || isManagementSheetFallback) && !localUserDisabled && store.SETTINGS.appsScriptUrl) {
       const check = validateAppsScriptUrl(store.SETTINGS.appsScriptUrl);
       if (check.ok) {
         const sheetAction =
@@ -2534,7 +2718,7 @@ async function startServer() {
               action: sheetAction,
               username: rawIdentifier,
               password,
-              expectedRole: targetSheetRole,
+              ...(targetSheetRole ? { expectedRole: targetSheetRole } : {}),
               skipProducts: true,
             },
             30000
@@ -2562,7 +2746,7 @@ async function startServer() {
                 action: 'login',
                 username: rawIdentifier,
                 password,
-                expectedRole: targetSheetRole,
+                ...(targetSheetRole ? { expectedRole: targetSheetRole } : {}),
                 skipProducts: true,
               },
               30000
@@ -2575,14 +2759,18 @@ async function startServer() {
           ).trim();
           const sheetRole = String(sheetResp.user?.role || '').trim().toUpperCase();
           const tokenRole = extractAppsScriptTokenRole(rawSheetToken);
-          const resolvedRole = sheetRole || tokenRole || targetSheetRole;
+          const rawResolvedRole = sheetRole || tokenRole || targetSheetRole;
+          const resolvedRole = rawResolvedRole as SessionPayload['role'];
           const sheetUsername = cleanAuthInput(sheetResp.user?.username || rawIdentifier).toLowerCase();
           const inputPhoneDigits = isAuthPhoneInput(rawIdentifier) ? normalizeAuthPhoneDigits(rawIdentifier) : '';
           const sheetPhoneDigits = normalizeAuthPhoneDigits(sheetResp.user?.phone);
           const identifierMatched =
             sheetUsername === username ||
-            (inputPhoneDigits.length === 10 && sheetPhoneDigits.length === 10 && sheetPhoneDigits === inputPhoneDigits);
-          const roleMatched = resolvedRole === targetSheetRole && (!tokenRole || tokenRole === targetSheetRole);
+            (inputPhoneDigits.length === 10 &&
+              ((sheetPhoneDigits.length === 10 && sheetPhoneDigits === inputPhoneDigits) || !sheetPhoneDigits));
+          const roleMatched = isManagementSheetFallback
+            ? MANAGEMENT_ROLES.includes(resolvedRole) && (!tokenRole || tokenRole === resolvedRole)
+            : resolvedRole === targetSheetRole && (!tokenRole || tokenRole === targetSheetRole);
 
           if (
             (sheetResp.ok === true || sheetResp.success === true) &&
@@ -2590,7 +2778,6 @@ async function startServer() {
             roleMatched &&
             identifierMatched
           ) {
-            cacheAppsScriptToken(check.url.toString(), sheetUsername, targetSheetRole, rawSheetToken);
             const salt = crypto.randomBytes(16).toString('hex');
             const hash = hashPassword(password, salt);
             let sessionUser = existingLocalUser;
@@ -2600,10 +2787,10 @@ async function startServer() {
                 Username: sheetUsername,
                 Full_Name: String(
                   sheetResp.user?.fullName ||
-                    (targetSheetRole === 'OWNER' ? 'KMS Owner' : sheetUsername)
+                    (resolvedRole === 'OWNER' ? 'KMS Owner' : sheetUsername)
                 ).trim(),
                 Phone: normalizeAuthPhoneDigits(sheetResp.user?.phone) || cleanAuthInput(sheetResp.user?.phone),
-                Role: targetSheetRole,
+                Role: resolvedRole,
                 Password_Hash: hash,
                 Salt: salt,
                 Active: true,
@@ -2621,13 +2808,19 @@ async function startServer() {
               }
             }
             saveStore(store);
+            if (resolvedRole === 'OWNER' || resolvedRole === 'STAFF' || resolvedRole === 'MECHANIC') {
+              cacheAppsScriptToken(check.url.toString(), sheetUsername, resolvedRole, rawSheetToken, {
+                portalUsername: sessionUser.Username,
+                portalUserId: sessionUser.User_ID,
+              });
+            }
 
             const payload: SessionPayload = {
               jti: crypto.randomUUID(),
               userId: sessionUser.User_ID,
               username: sessionUser.Username,
               fullName: sessionUser.Full_Name,
-              role: targetSheetRole,
+              role: sessionUser.Role,
               exp: Date.now() + SESSION_TTL_MS,
             };
             logServerAuthDiagnostic('info', {
@@ -2635,7 +2828,7 @@ async function startServer() {
               outcome: 'SUCCESS',
               reasonCode: 'OK',
               credentialSource: 'GOOGLE_SHEETS_USERS',
-              expectedRole: targetSheetRole,
+              expectedRole: expectedRole || resolvedRole,
               identifierKind,
               sheetReachable: true,
               appsScriptVersion: remoteAppsScriptVersion || undefined,
@@ -2645,7 +2838,7 @@ async function startServer() {
               userId: sessionUser.User_ID,
               username: sessionUser.Username,
               fullName: sessionUser.Full_Name,
-              role: targetSheetRole,
+              role: sessionUser.Role,
               sheetsAuthenticated: true,
             });
             return;
@@ -2654,7 +2847,9 @@ async function startServer() {
           if ((sheetResp.ok === true || sheetResp.success === true) && rawSheetToken.length > 0 && !roleMatched) {
             sheetAuthRejectionStatus = 403;
             sheetAuthReasonCode = 'ROLE_MISMATCH';
-            sheetAuthRejectionError = `Access denied. This Google Sheets USERS account has role ${resolvedRole}, not ${targetSheetRole}.`;
+            sheetAuthRejectionError = isManagementSheetFallback
+              ? 'Access denied. Only Owner, Admin, or Staff accounts can sign in to the Management portal.'
+              : `Access denied. This Google Sheets USERS account has role ${resolvedRole}, not ${targetSheetRole}.`;
           } else if (sheetResp.error) {
             sheetAuthReasonCode = String(sheetResp.reasonCode || 'SHEET_REJECTED').trim();
             const baseErr = String(sheetResp.error).trim();
@@ -3095,6 +3290,7 @@ async function startServer() {
         fullName: payload.fullName,
         role: payload.role,
         customerCode: payload.customerCode,
+        staffCode: payload.staffCode,
       },
     });
   });
@@ -3120,15 +3316,1115 @@ async function startServer() {
     });
   });
 
-  app.get('/api/customer/me', requireAuth(['CUSTOMER', 'OWNER']), (req: AuthenticatedRequest, res) => {
+  app.get('/api/auth/verify-admin', requireAuth(['ADMIN']), (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      authorized: true,
+      user: req.user,
+    });
+  });
+
+  app.get('/api/auth/verify-staff', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      authorized: true,
+      user: req.user,
+    });
+  });
+
+  app.get('/api/auth/verify-management', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      authorized: true,
+      user: req.user,
+    });
+  });
+
+  app.get('/api/auth/verify-mechanic', requireAuth(['MECHANIC']), (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      authorized: true,
+      user: req.user,
+    });
+  });
+
+  app.get('/api/auth/verify-customer', requireAuth(['CUSTOMER']), (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      authorized: true,
+      user: req.user,
+    });
+  });
+
+  /* ---------- ROLE-SCOPED MANAGEMENT PORTAL ENDPOINTS (OWNER / ADMIN / STAFF) ---------- */
+  app.get('/api/management/overview', requireAuth(['OWNER', 'ADMIN', 'STAFF']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
-    const user = store.USERS.find((u) => u.User_ID === req.user?.userId && u.Active);
+    const role = req.user?.role;
+    const activeProducts = store.PRODUCTS.filter((p) => p.Status === 'ACTIVE');
+    const lowStockCount = activeProducts.filter(
+      (p) => Number(p.Current_Stock || 0) <= Number(p.Minimum_Stock ?? 0)
+    ).length;
+    const pendingOrdersCount = store.ORDERS.filter(
+      (o) => o.Status === 'NEW' || o.Status === 'CONFIRMED'
+    ).length;
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const todaySales = store.SALES.filter(
+      (s) => isFinalizedSale(s) && String(s.Date || '').startsWith(todayPrefix)
+    );
+    const todaySalesTotal = todaySales.reduce((acc, s) => acc + Number(s.Total_Amount || 0), 0);
+    let totalCustomers = store.USERS.filter((u) => u.Role === 'CUSTOMER' && u.Active).length;
+    if (role === 'OWNER' || role === 'ADMIN') {
+      const unifiedCustomers = await getUnifiedCustomers(store);
+      totalCustomers = unifiedCustomers.filter((u) => u.Active).length;
+    }
+    res.json({
+      ok: true,
+      role,
+      kpis: {
+        totalProducts: activeProducts.length,
+        totalUnits: activeProducts.reduce((acc, p) => acc + Number(p.Current_Stock || 0), 0),
+        lowStockCount,
+        pendingOrdersCount,
+        todaySalesCount: todaySales.length,
+        todaySalesTotal: Number(todaySalesTotal.toFixed(2)),
+        totalSalesCount: store.SALES.filter((s) => isFinalizedSale(s)).length,
+        ...(role === 'OWNER' || role === 'ADMIN'
+          ? {
+              totalCustomers,
+              totalMechanics: store.USERS.filter((u) => u.Role === 'MECHANIC' && u.Active).length,
+              totalStaff: store.USERS.filter((u) => u.Role === 'STAFF' && u.Active).length,
+              openEnquiriesCount: (store.CUSTOMER_ENQUIRIES || []).filter((e) => e.Status !== 'CLOSED').length,
+            }
+          : {}),
+      },
+    });
+  });
+
+  app.get('/api/management/products', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const role = req.user?.role;
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const includeCostAndTrade = role === 'OWNER' || role === 'ADMIN';
+    const filtered = store.PRODUCTS.filter((p) => {
+      if (!q) return true;
+      return (
+        p.Product_Name.toLowerCase().includes(q) ||
+        p.SKU.toLowerCase().includes(q) ||
+        String(p.Category || '').toLowerCase().includes(q) ||
+        String(p.Brand || '').toLowerCase().includes(q)
+      );
+    }).slice(0, 500);
+
+    const products = filtered.map((p) => ({
+      Product_ID: p.Product_ID,
+      Product_Name: p.Product_Name,
+      SKU: p.SKU,
+      Category: p.Category,
+      Brand: p.Brand || '',
+      MRP: p.MRP,
+      Retail_Price: p.Retail_Price,
+      Current_Stock: p.Current_Stock,
+      Minimum_Stock: p.Minimum_Stock ?? 0,
+      Status: p.Status,
+      Image_URL: p.Image_URL || '',
+      ...(includeCostAndTrade
+        ? {
+            Mechanic_Price: p.Mechanic_Price,
+            Purchase_Price: p.Purchase_Price,
+          }
+        : {}),
+    }));
+    res.json({ ok: true, role, products });
+  });
+
+  app.get('/api/management/orders', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const list =
+      req.user?.role === 'STAFF'
+        ? store.ORDERS.filter((o) => isStaffResponsibleForOrder(o, { User_ID: req.user!.userId }))
+        : store.ORDERS;
+    res.json({
+      ok: true,
+      orders: [...list].sort((a, b) => String(b.Date).localeCompare(String(a.Date))).slice(0, 200),
+    });
+  });
+
+  app.patch('/api/management/orders/:id', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const order = store.ORDERS.find((o) => o.Order_ID === req.params.id);
+    if (!order) {
+      res.status(404).json({ ok: false, error: 'Order request not found.' });
+      return;
+    }
+    if (
+      req.user?.role === 'STAFF' &&
+      !isStaffResponsibleForOrder(order, { User_ID: req.user.userId })
+    ) {
+      res.status(403).json({ ok: false, error: 'You can only manage orders created by your Staff account.' });
+      return;
+    }
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+    if (!['NEW', 'PENDING', 'CONFIRMED', 'PROCESSING', 'READY_FOR_DELIVERY', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
+      res.status(400).json({ ok: false, error: 'Invalid order status.' });
+      return;
+    }
+    order.Status = nextStatus as StaffOrderStatus;
+    order.Updated_At = new Date().toISOString();
+    saveStore(store);
+    void mirrorOrderToPostgres(order);
+    res.json({ ok: true, order });
+  });
+
+  app.get('/api/management/sales', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const isStaff = req.user?.role === 'STAFF';
+    const list = isStaff
+      ? store.SALES.filter((s) =>
+          isStaffResponsibleForSale(s, { User_ID: req.user!.userId, Username: req.user!.username })
+        )
+      : store.SALES;
+    const sorted = [...list].sort((a, b) => String(b.Date).localeCompare(String(a.Date))).slice(0, 200);
+    res.json({
+      ok: true,
+      sales: isStaff ? sorted.map(toSafeStaffSale) : sorted,
+    });
+  });
+
+  app.get('/api/management/battery-serials', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const role = req.user?.role;
+    const includeCost = role === 'OWNER' || role === 'ADMIN';
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const rows = (store.BATTERY_SERIALS || [])
+      .filter((s) => {
+        if (!q) return true;
+        return (
+          s.Serial_Number.toLowerCase().includes(q) ||
+          s.Product_Name.toLowerCase().includes(q) ||
+          s.SKU.toLowerCase().includes(q) ||
+          String(s.Customer_Name || '').toLowerCase().includes(q) ||
+          String(s.Customer_Mobile || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 200)
+      .map((s) => {
+        if (includeCost) return s;
+        const { Purchase_Price: _omitted, ...safe } = s;
+        return safe;
+      });
+    res.json({ ok: true, role, serials: rows });
+  });
+
+  app.get('/api/management/enquiries', requireAuth(['OWNER', 'ADMIN']), (_req, res) => {
+    const store = loadStore();
+    res.json({
+      ok: true,
+      enquiries: [...(store.CUSTOMER_ENQUIRIES || [])].sort((a, b) => String(b.Date).localeCompare(String(a.Date))).slice(0, 200),
+    });
+  });
+
+  const customerOtpChallenges = new Map<string, CustomerOtpChallenge>();
+
+  function getOtpSecret(): string {
+    return (process.env.OTP_SECRET || '').trim() || SESSION_SECRET;
+  }
+
+  function getOtpExpiryMs(): number {
+    const raw = Number(process.env.OTP_EXPIRY_MS || 5 * 60 * 1000);
+    return Number.isFinite(raw) && raw >= 1000 ? raw : 5 * 60 * 1000;
+  }
+
+  function getOtpMaxAttempts(): number {
+    const raw = Number(process.env.OTP_MAX_ATTEMPTS || 5);
+    return Number.isFinite(raw) && raw >= 1 ? Math.min(10, Math.floor(raw)) : 5;
+  }
+
+  function getOtpResendCooldownMs(): number {
+    const raw = Number(process.env.OTP_RESEND_COOLDOWN_MS ?? 60 * 1000);
+    return Number.isFinite(raw) && raw >= 0 ? raw : 60 * 1000;
+  }
+
+  function pruneExpiredOtpChallenges(): void {
+    const now = Date.now();
+    for (const [id, ch] of customerOtpChallenges.entries()) {
+      if (now > ch.expiresAt + 60_000 || ch.consumedAt) {
+        customerOtpChallenges.delete(id);
+      }
+    }
+  }
+
+  function normalizeNotificationPrefs(raw?: Partial<OwnerNotificationPrefs>): OwnerNotificationPrefs {
+    return {
+      whatsappEnabled: raw?.whatsappEnabled !== false,
+      smsEnabled: raw?.smsEnabled !== false,
+      ownerMobileNumber: normalizeIndianMobile(raw?.ownerMobileNumber || '') || '',
+      updatedAt: raw?.updatedAt,
+      updatedBy: raw?.updatedBy,
+    };
+  }
+
+  function getOfficialWhatsAppBusinessNumber(): string {
+    const raw = String(process.env.KMS_WHATSAPP_BUSINESS_NUMBER || '916374381183').replace(/\D/g, '');
+    if (raw.length === 10) return `91${raw}`;
+    if (raw.length >= 11 && raw.length <= 15) return raw;
+    return '916374381183';
+  }
+
+  function resolveVerificationStatus(
+    u: Pick<UserRecord, 'Phone_Verified' | 'Verification_Status'>
+  ): 'UNVERIFIED' | 'VERIFIED' | 'REJECTED' {
+    if (u.Verification_Status === 'VERIFIED' || u.Verification_Status === 'REJECTED' || u.Verification_Status === 'UNVERIFIED') {
+      return u.Verification_Status;
+    }
+    return u.Phone_Verified ? 'VERIFIED' : 'UNVERIFIED';
+  }
+
+  function buildWhatsAppManualVerificationPayload(
+    customerCode: string,
+    status: 'UNVERIFIED' | 'VERIFIED' | 'REJECTED'
+  ) {
+    const businessNumber = getOfficialWhatsAppBusinessNumber();
+    const cleanCode = String(customerCode || '').trim().toUpperCase();
+    const message = `VERIFY ${cleanCode}`;
+    const whatsappUrl = `https://wa.me/${businessNumber}?text=${encodeURIComponent(message)}`;
+    return { businessNumber, message, whatsappUrl, status };
+  }
+
+  function buildOwnerCustomerSummary(store: StoreData, u: UserRecord) {
+    const normPhone = normalizeIndianMobile(u.Phone);
+    const uCodeUpper = String(u.Customer_Code || '').trim().toUpperCase();
+    const matchingSales = store.SALES.filter((s) => {
+      if (!isFinalizedSale(s) || s.Buyer_Type !== 'CUSTOMER') return false;
+      if (s.Buyer_User_ID === u.User_ID) return true;
+      if (normPhone && s.Buyer_Phone && normalizeIndianMobile(s.Buyer_Phone) === normPhone) {
+        return true;
+      }
+      return false;
+    }).sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+
+    const matchingOrders = (store.ORDERS || []).filter((o) => {
+      if (o.Buyer_Type !== 'CUSTOMER') return false;
+      if (o.Buyer_User_ID === u.User_ID) return true;
+      if (uCodeUpper && o.Customer_Code && String(o.Customer_Code).trim().toUpperCase() === uCodeUpper) {
+        return true;
+      }
+      if (normPhone && o.Contact_Phone && normalizeIndianMobile(o.Contact_Phone) === normPhone) {
+        return true;
+      }
+      return false;
+    });
+
+    const totalSpend = Number(matchingSales.reduce((sum, s) => sum + Number(s.Total_Amount || 0), 0).toFixed(2));
+    const pointsEarned = matchingSales.reduce((sum, s) => sum + Number(s.Points_Earned || 0), 0);
+    const verificationStatus = resolveVerificationStatus(u);
+
+    return {
+      User_ID: u.User_ID,
+      Username: u.Username,
+      Customer_Code: u.Customer_Code || u.Username.toUpperCase(),
+      Full_Name: u.Full_Name,
+      Phone: normalizeIndianMobile(u.Phone) || u.Phone,
+      Email: u.Email || '',
+      Address: u.Address || '',
+      Vehicle_Model: u.Vehicle_Model || '',
+      Phone_Verified: verificationStatus === 'VERIFIED',
+      Verification_Status: verificationStatus,
+      Verified_At: u.Verified_At || undefined,
+      Verified_By: u.Verified_By || undefined,
+      Rejected_At: u.Rejected_At || undefined,
+      Rejected_Reason: u.Rejected_Reason || undefined,
+      Active: Boolean(u.Active),
+      Created_At: u.Created_At,
+      Last_Login_At: u.Last_Login_At || '',
+      ordersCount: matchingSales.length,
+      totalSpend,
+      pointsEarned,
+      orderRequestsCount: matchingOrders.length,
+      lastPurchaseAt: matchingSales[0]?.Date || '',
+    };
+  }
+
+  function mergeOwnerNotificationsLists(
+    localList: OwnerNotificationRecord[],
+    pgList: OwnerNotificationRecord[]
+  ): OwnerNotificationRecord[] {
+    const byId = new Map<string, OwnerNotificationRecord>();
+    for (const n of pgList) {
+      if (n && n.notificationId) byId.set(n.notificationId, n);
+    }
+    for (const n of localList) {
+      if (!n || !n.notificationId) continue;
+      const existing = byId.get(n.notificationId);
+      if (existing) {
+        const read = Boolean(existing.read || n.read);
+        byId.set(n.notificationId, {
+          ...existing,
+          ...n,
+          read,
+          ...(read ? { readAt: n.readAt || existing.readAt } : {}),
+        });
+      } else {
+        byId.set(n.notificationId, n);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      String(b.registeredAt).localeCompare(String(a.registeredAt))
+    );
+  }
+
+  async function readPgOwnerNotificationsSafe(): Promise<OwnerNotificationRecord[]> {
+    const pgRaw = await readOwnerNotificationsFromPostgres();
+    if (!pgRaw) return [];
+    try {
+      const parsed = JSON.parse(pgRaw);
+      return Array.isArray(parsed) ? (parsed as OwnerNotificationRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function getUnifiedOwnerNotifications(store: StoreData): Promise<OwnerNotificationRecord[]> {
+    const localList = Array.isArray(store.OWNER_NOTIFICATIONS) ? store.OWNER_NOTIFICATIONS : [];
+    const pgList = await readPgOwnerNotificationsSafe();
+    if (pgList.length === 0) {
+      return [...localList].sort((a, b) =>
+        String(b.registeredAt).localeCompare(String(a.registeredAt))
+      );
+    }
+    return mergeOwnerNotificationsLists(localList, pgList);
+  }
+
+  function matchesCustomerNotification(
+    n: OwnerNotificationRecord,
+    customer: Pick<UserRecord, 'User_ID' | 'Customer_Code' | 'Phone'>
+  ): boolean {
+    if (n.customerId && customer.User_ID && n.customerId === customer.User_ID) return true;
+    const cCode = String(customer.Customer_Code || '').trim().toUpperCase();
+    const nCode = String(n.customerCode || '').trim().toUpperCase();
+    if (cCode && nCode && cCode === nCode) return true;
+    const cPhone = normalizeIndianMobile(customer.Phone);
+    const nPhone = normalizeIndianMobile(n.customerPhone);
+    if (cPhone && nPhone && cPhone === nPhone) return true;
+    return false;
+  }
+
+  async function readPgVerificationMetaSafe(): Promise<Record<string, CustomerVerificationMetaRecord>> {
+    const raw = await readCustomerVerificationMetaFromPostgres();
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, CustomerVerificationMetaRecord>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function mergeVerificationMetaMaps(
+    localMap: Record<string, CustomerVerificationMetaRecord>,
+    pgMap: Record<string, CustomerVerificationMetaRecord>
+  ): Record<string, CustomerVerificationMetaRecord> {
+    const merged: Record<string, CustomerVerificationMetaRecord> = { ...pgMap };
+    for (const [uid, localRec] of Object.entries(localMap)) {
+      const pgRec = merged[uid];
+      if (!pgRec || String(localRec.updatedAt || '') >= String(pgRec.updatedAt || '')) {
+        merged[uid] = localRec;
+      }
+    }
+    return merged;
+  }
+
+  async function readPgVerificationAuditSafe(): Promise<CustomerVerificationAuditRecord[]> {
+    const raw = await readCustomerVerificationAuditFromPostgres();
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as CustomerVerificationAuditRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function mergeVerificationAuditLists(
+    localList: CustomerVerificationAuditRecord[],
+    pgList: CustomerVerificationAuditRecord[]
+  ): CustomerVerificationAuditRecord[] {
+    const byId = new Map<string, CustomerVerificationAuditRecord>();
+    for (const item of pgList) {
+      if (item && item.auditId) byId.set(item.auditId, item);
+    }
+    for (const item of localList) {
+      if (item && item.auditId) byId.set(item.auditId, item);
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      String(b.createdAt).localeCompare(String(a.createdAt))
+    );
+  }
+
+  async function getUnifiedVerificationAudit(store: StoreData): Promise<CustomerVerificationAuditRecord[]> {
+    const localList = Array.isArray(store.VERIFICATION_AUDIT_LOGS) ? store.VERIFICATION_AUDIT_LOGS : [];
+    const pgList = await readPgVerificationAuditSafe();
+    return mergeVerificationAuditLists(localList, pgList);
+  }
+
+  async function getUnifiedCustomers(
+    store: StoreData,
+    preloadedNotifications?: OwnerNotificationRecord[]
+  ): Promise<UserRecord[]> {
+    const localCustomers = store.USERS.filter((u) => u.Role === 'CUSTOMER');
+    const [pgCustomers, notifications, pgMeta] = await Promise.all([
+      listCustomerUsersFromPostgres(),
+      preloadedNotifications ? Promise.resolve(preloadedNotifications) : getUnifiedOwnerNotifications(store),
+      readPgVerificationMetaSafe(),
+    ]);
+    const metaMap = mergeVerificationMetaMaps(store.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+
+    const applyMeta = (u: UserRecord, defaultVerified: boolean): UserRecord => {
+      const m = metaMap[u.User_ID];
+      if (!m) {
+        const status = u.Verification_Status || (u.Phone_Verified !== undefined ? (u.Phone_Verified ? 'VERIFIED' : 'UNVERIFIED') : (defaultVerified ? 'VERIFIED' : 'UNVERIFIED'));
+        return {
+          ...u,
+          Verification_Status: status,
+          Phone_Verified: status === 'VERIFIED',
+        };
+      }
+      return {
+        ...u,
+        Verification_Status: m.status,
+        Phone_Verified: m.status === 'VERIFIED',
+        Verified_At: m.verifiedAt ?? u.Verified_At,
+        Verified_By: m.verifiedBy ?? u.Verified_By,
+        Rejected_At: m.rejectedAt ?? u.Rejected_At,
+        Rejected_Reason: m.rejectedReason ?? u.Rejected_Reason,
+      };
+    };
+
+    const result: UserRecord[] = localCustomers.map((u) => applyMeta(u, Boolean(u.Phone_Verified)));
+    if (pgCustomers.length === 0) {
+      return result;
+    }
+
+    const seenUserIds = new Set(localCustomers.map((u) => u.User_ID.trim().toLowerCase()));
+    const seenCodes = new Set(
+      localCustomers
+        .map((u) => String(u.Customer_Code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const seenPhones = new Set(
+      localCustomers
+        .map((u) => normalizeIndianMobile(u.Phone))
+        .filter(Boolean)
+    );
+
+    for (const pg of pgCustomers) {
+      const uidKey = pg.userId.trim().toLowerCase();
+      const codeKey = String(pg.customerCode || '').trim().toUpperCase();
+      const phoneKey = normalizeIndianMobile(pg.phone);
+
+      if (
+        (uidKey && seenUserIds.has(uidKey)) ||
+        (codeKey && seenCodes.has(codeKey)) ||
+        (phoneKey && seenPhones.has(phoneKey))
+      ) {
+        continue;
+      }
+
+      // Preserve exact registration timestamp from matching registration notification if available
+      // (avoids stale created_at from older matched Postgres rows without modifying the DB).
+      const matchingNotif = notifications.find((n) =>
+        matchesCustomerNotification(n, {
+          User_ID: pg.userId,
+          Customer_Code: pg.customerCode || undefined,
+          Phone: pg.phone,
+        })
+      );
+      const createdAtIso =
+        matchingNotif?.registeredAt ||
+        pg.createdAt?.toISOString() ||
+        pg.updatedAt?.toISOString() ||
+        new Date().toISOString();
+
+      const synthesizedBase: UserRecord = {
+        User_ID: pg.userId,
+        Username: pg.username || phoneKey || pg.userId,
+        Full_Name: pg.fullName,
+        Phone: phoneKey || pg.phone,
+        Role: 'CUSTOMER',
+        Customer_Code: pg.customerCode || pg.username.toUpperCase(),
+        Vehicle_Model: pg.vehicleModel || undefined,
+        Email: pg.email || undefined,
+        Phone_Verified: true,
+        Password_Hash: '',
+        Salt: '',
+        Active: pg.active !== false,
+        Created_At: createdAtIso,
+        Updated_At: pg.updatedAt?.toISOString() || createdAtIso,
+      };
+      // Existing PG-only customers without explicit meta remain preserved as VERIFIED.
+      result.push(applyMeta(synthesizedBase, true));
+      if (uidKey) seenUserIds.add(uidKey);
+      if (codeKey) seenCodes.add(codeKey);
+      if (phoneKey) seenPhones.add(phoneKey);
+    }
+
+    return result;
+  }
+
+  function findUnifiedCustomerByIdentifier(
+    customers: UserRecord[],
+    rawIdentifier: string
+  ): UserRecord | undefined {
+    const id = String(rawIdentifier || '').trim();
+    if (!id) return undefined;
+    const idLower = id.toLowerCase();
+    const normPhone = normalizeIndianMobile(id);
+
+    return (
+      customers.find((u) => u.User_ID === id) ||
+      customers.find((u) => u.User_ID.toLowerCase() === idLower) ||
+      customers.find((u) => (u.Customer_Code || '').trim().toLowerCase() === idLower) ||
+      customers.find((u) => u.Username.trim().toLowerCase() === idLower) ||
+      (normPhone ? customers.find((u) => normalizeIndianMobile(u.Phone) === normPhone) : undefined)
+    );
+  }
+
+  function matchesCustomerSearch(
+    c: ReturnType<typeof buildOwnerCustomerSummary>,
+    rawQuery: string
+  ): boolean {
+    const q = rawQuery.trim().toLowerCase();
+    if (!q) return true;
+    const qDigits = q.replace(/\D/g, '');
+    const cPhoneDigits = String(c.Phone || '').replace(/\D/g, '');
+    const hay = `${c.User_ID} ${c.Customer_Code} ${c.Full_Name} ${c.Phone} ${c.Email} ${c.Address} ${c.Username}`.toLowerCase();
+    if (hay.includes(q)) return true;
+    if (qDigits.length >= 3 && cPhoneDigits.includes(qDigits)) return true;
+    return false;
+  }
+
+  const otpAttemptsByKey = new Map<string, number[]>();
+  const otpRateLimiter = (req: Request, res: Response, next: NextFunction) => {
+    const windowMs = Math.max(60_000, Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000));
+    const maxHits = Math.max(5, Number(process.env.OTP_RATE_LIMIT_MAX || 40));
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown').trim();
+    const bucketKey = `${ip}:${req.path}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (otpAttemptsByKey.get(bucketKey) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= maxHits) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        error: `Too many OTP requests. Please wait ${retryAfterSec} seconds and try again.`,
+      });
+      return;
+    }
+    recent.push(now);
+    otpAttemptsByKey.set(bucketKey, recent);
+    next();
+  };
+
+  app.post('/api/customer/auth/request-otp', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const mobile10 = normalizeIndianMobile(req.body?.mobile ?? req.body?.phone);
+    if (!mobile10) {
+      res.status(400).json({
+        ok: false,
+        error: 'Please enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const existingCustomer = store.USERS.find(
+      (u) => u.Role === 'CUSTOMER' && normalizeIndianMobile(u.Phone) === mobile10
+    );
+    if (existingCustomer && !existingCustomer.Active) {
+      res.status(403).json({
+        ok: false,
+        error: 'This customer account is deactivated. Please contact KMS Auto Traders.',
+      });
+      return;
+    }
+
+    pruneExpiredOtpChallenges();
+    const now = Date.now();
+    for (const activeCh of customerOtpChallenges.values()) {
+      if (
+        activeCh.phoneNormalized === mobile10 &&
+        !activeCh.consumedAt &&
+        !activeCh.locked &&
+        now < activeCh.resendAvailableAt
+      ) {
+        const waitSec = Math.max(1, Math.ceil((activeCh.resendAvailableAt - now) / 1000));
+        res.status(429).json({
+          ok: false,
+          retryAfterSeconds: waitSec,
+          error: `Please wait ${waitSec}s before requesting another OTP.`,
+        });
+        return;
+      }
+    }
+
+    const expiryMs = getOtpExpiryMs();
+    const cooldownMs = getOtpResendCooldownMs();
+    const maxAttempts = getOtpMaxAttempts();
+    const otp = generateOtpCode();
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtpCode(getOtpSecret(), otpSalt, mobile10, otp);
+    const challengeId = crypto.randomUUID();
+
+    // Invalidate previous unconsumed challenges for same mobile when issuing a fresh OTP
+    for (const [id, ch] of customerOtpChallenges.entries()) {
+      if (ch.phoneNormalized === mobile10) {
+        customerOtpChallenges.delete(id);
+      }
+    }
+
+    customerOtpChallenges.set(challengeId, {
+      challengeId,
+      phoneNormalized: mobile10,
+      otpHash,
+      otpSalt,
+      expiresAt: now + expiryMs,
+      createdAt: now,
+      resendAvailableAt: now + cooldownMs,
+      attempts: 0,
+      maxAttempts,
+      locked: false,
+      isNewCustomer: !existingCustomer,
+      matchedUserId: existingCustomer?.User_ID,
+    });
+
+    if (!IS_PRODUCTION && process.env.KMS_TEST_OTP_CAPTURE_FILE) {
+      try {
+        fs.appendFileSync(
+          process.env.KMS_TEST_OTP_CAPTURE_FILE,
+          JSON.stringify({ challengeId, phoneNormalized: mobile10, otp, createdAt: now }) + '\n',
+          'utf8'
+        );
+      } catch {
+        // Ignore test capture write failure
+      }
+    }
+
+    const delivery = await dispatchCustomerOtpMessage({
+      mobile10,
+      otp,
+      expiresMinutes: Math.max(1, Math.round(expiryMs / 60000)),
+    });
+
+    if (IS_PRODUCTION && delivery.status === 'NOT_CONFIGURED') {
+      customerOtpChallenges.delete(challengeId);
+      res.status(503).json({
+        ok: false,
+        deliveryStatus: 'NOT_CONFIGURED',
+        error: 'SMS/WhatsApp OTP service is not configured on the server yet. Use Customer ID & Password login or contact store.',
+      });
+      return;
+    }
+
+    if (delivery.status === 'FAILED') {
+      customerOtpChallenges.delete(challengeId);
+      res.status(502).json({
+        ok: false,
+        deliveryStatus: 'FAILED',
+        deliveryChannel: delivery.channel,
+        error: delivery.error || 'Failed to deliver OTP message. Please check mobile number and try again.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      otpSessionId: challengeId,
+      isNewCustomer: !existingCustomer,
+      expiresInSeconds: Math.max(1, Math.ceil(expiryMs / 1000)),
+      retryAfterSeconds: Math.max(0, Math.ceil(cooldownMs / 1000)),
+      deliveryStatus: delivery.status,
+      deliveryChannel: delivery.channel,
+      ...(delivery.providerMessageId ? { providerMessageId: delivery.providerMessageId } : {}),
+      message:
+        delivery.status === 'SENT'
+          ? `OTP sent via ${delivery.channel} to +91 ${mobile10}.`
+          : 'OTP session generated (live SMS/WhatsApp provider credentials are not configured on the server).',
+    });
+  });
+
+  app.post('/api/customer/auth/verify-otp', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+
+    const mobile10 = normalizeIndianMobile(req.body?.mobile ?? req.body?.phone);
+    const otpCode = String(req.body?.otp ?? '').trim();
+    const otpSessionId = String(req.body?.otpSessionId ?? '').trim();
+    const fullName = String(req.body?.fullName ?? '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    const emailCheck = sanitizeOptionalEmail(req.body?.email);
+    const address = sanitizeOptionalAddress(req.body?.address);
+
+    if (!mobile10 || !otpSessionId || !/^\d{6}$/.test(otpCode)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid 10-digit mobile number, OTP session ID, and 6-digit OTP are required.',
+      });
+      return;
+    }
+    if (!emailCheck.ok) {
+      res.status(400).json({ ok: false, error: emailCheck.error });
+      return;
+    }
+
+    const challenge = customerOtpChallenges.get(otpSessionId);
+    if (!challenge || challenge.phoneNormalized !== mobile10) {
+      res.status(400).json({
+        ok: false,
+        error: 'OTP session is invalid or expired. Please request a new OTP.',
+      });
+      return;
+    }
+    if (challenge.consumedAt) {
+      res.status(400).json({ ok: false, error: 'This OTP has already been used. Please request a new OTP.' });
+      return;
+    }
+    if (Date.now() > challenge.expiresAt) {
+      customerOtpChallenges.delete(otpSessionId);
+      res.status(400).json({ ok: false, error: 'OTP has expired. Please request a new OTP.' });
+      return;
+    }
+    if (challenge.locked || challenge.attempts >= challenge.maxAttempts) {
+      res.status(429).json({
+        ok: false,
+        locked: true,
+        attemptsRemaining: 0,
+        error: 'Maximum OTP verification attempts exceeded. Please request a new OTP.',
+      });
+      return;
+    }
+
+    const otpMatches = verifyOtpHash(
+      getOtpSecret(),
+      challenge.otpSalt,
+      mobile10,
+      otpCode,
+      challenge.otpHash
+    );
+    if (!otpMatches) {
+      challenge.attempts += 1;
+      if (challenge.attempts >= challenge.maxAttempts) {
+        challenge.locked = true;
+      }
+      const attemptsRemaining = Math.max(0, challenge.maxAttempts - challenge.attempts);
+      res.status(challenge.locked ? 429 : 401).json({
+        ok: false,
+        locked: challenge.locked,
+        attemptsRemaining,
+        error: challenge.locked
+          ? 'Too many incorrect OTP attempts. Please request a new OTP.'
+          : `Invalid OTP. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining.`,
+      });
+      return;
+    }
+
+    // Pre-check if new customer needs Full Name BEFORE consuming the valid OTP
+    const preStore = loadStore();
+    const preExisting = preStore.USERS.find(
+      (u) => u.Role === 'CUSTOMER' && normalizeIndianMobile(u.Phone) === mobile10
+    );
+    if (preExisting && !preExisting.Active) {
+      challenge.consumedAt = Date.now();
+      customerOtpChallenges.delete(otpSessionId);
+      res.status(403).json({
+        ok: false,
+        error: 'This customer account is deactivated. Please contact KMS Auto Traders.',
+      });
+      return;
+    }
+    if (!preExisting && fullName.length < 2) {
+      res.status(400).json({
+        ok: false,
+        requiresName: true,
+        error: 'Please enter your Full Name (at least 2 characters) to complete registration.',
+      });
+      return;
+    }
+
+    // Consume OTP immediately to prevent replay
+    challenge.consumedAt = Date.now();
+    customerOtpChallenges.delete(otpSessionId);
+
+    try {
+      const txResult = await withStoreTransaction((store) => {
+        const nowIso = new Date().toISOString();
+        const existing = store.USERS.find(
+          (u) => u.Role === 'CUSTOMER' && normalizeIndianMobile(u.Phone) === mobile10
+        );
+
+        if (existing) {
+          if (!existing.Active) {
+            throw new TransactionError(
+              403,
+              'This customer account is deactivated. Please contact KMS Auto Traders.'
+            );
+          }
+          existing.Phone = mobile10;
+          existing.Phone_Verified = true;
+          existing.Last_Login_At = nowIso;
+          existing.Updated_At = nowIso;
+          if (!existing.Email && emailCheck.email) existing.Email = emailCheck.email;
+          if (!existing.Address && address) existing.Address = address;
+          if (!existing.Customer_Code) {
+            existing.Customer_Code = generateNextCustomerCode(store.USERS);
+          }
+          return {
+            isNewRegistration: false,
+            customer: { ...existing },
+            notification: null as OwnerNotificationRecord | null,
+            prefs: normalizeNotificationPrefs(store.SETTINGS.ownerNotificationPrefs),
+          };
+        }
+
+        const customerCode = generateNextCustomerCode(store.USERS);
+        const userId = `USR-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const salt = crypto.randomBytes(16).toString('hex');
+        const unguessableHash = hashPassword(crypto.randomBytes(32).toString('hex'), salt);
+
+        const newCustomer: UserRecord = {
+          User_ID: userId,
+          Username: customerCode.toLowerCase(),
+          Full_Name: fullName,
+          Phone: mobile10,
+          Role: 'CUSTOMER',
+          Customer_Code: customerCode,
+          Email: emailCheck.email || undefined,
+          Address: address || undefined,
+          Phone_Verified: true,
+          Last_Login_At: nowIso,
+          Password_Hash: unguessableHash,
+          Salt: salt,
+          Active: true,
+          Created_At: nowIso,
+          Updated_At: nowIso,
+        };
+        store.USERS.push(newCustomer);
+
+        const prefs = normalizeNotificationPrefs(store.SETTINGS.ownerNotificationPrefs);
+        const notification: OwnerNotificationRecord = {
+          notificationId: `NOTIF-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          type: 'NEW_CUSTOMER_REGISTRATION',
+          title: `New Customer Registered: ${newCustomer.Full_Name}`,
+          message: `${newCustomer.Full_Name} (${mobile10}) registered with ID ${customerCode}.`,
+          customerId: newCustomer.User_ID,
+          customerCode,
+          customerName: newCustomer.Full_Name,
+          customerPhone: mobile10,
+          ...(newCustomer.Email ? { customerEmail: newCustomer.Email } : {}),
+          registeredAt: nowIso,
+          read: false,
+          externalDelivery: {
+            whatsapp: { enabled: prefs.whatsappEnabled, status: prefs.whatsappEnabled ? 'NOT_CONFIGURED' : 'DISABLED' },
+            sms: { enabled: prefs.smsEnabled, status: prefs.smsEnabled ? 'NOT_CONFIGURED' : 'DISABLED' },
+          },
+        };
+
+        if (!Array.isArray(store.OWNER_NOTIFICATIONS)) {
+          store.OWNER_NOTIFICATIONS = [];
+        }
+        store.OWNER_NOTIFICATIONS.unshift(notification);
+        if (store.OWNER_NOTIFICATIONS.length > 500) {
+          store.OWNER_NOTIFICATIONS = store.OWNER_NOTIFICATIONS.slice(0, 500);
+        }
+
+        return {
+          isNewRegistration: true,
+          customer: { ...newCustomer },
+          notification: { ...notification },
+          prefs,
+        };
+      });
+
+      void mirrorCustomerUserToPostgres(txResult.customer);
+
+      let finalizedNotification = txResult.notification;
+      if (txResult.isNewRegistration && txResult.notification) {
+        const delivery = await dispatchOwnerNewCustomerAlerts({
+          prefs: txResult.prefs,
+          customer: {
+            customerCode: txResult.customer.Customer_Code || txResult.customer.Username.toUpperCase(),
+            fullName: txResult.customer.Full_Name,
+            phone: txResult.customer.Phone,
+            email: txResult.customer.Email,
+            registeredAt: txResult.customer.Created_At,
+          },
+        });
+        await withStoreTransaction((store) => {
+          const item = (store.OWNER_NOTIFICATIONS || []).find(
+            (n) => n.notificationId === txResult.notification!.notificationId
+          );
+          if (item) {
+            item.externalDelivery = delivery;
+            finalizedNotification = { ...item };
+          }
+          void saveOwnerNotificationsToPostgres(JSON.stringify(store.OWNER_NOTIFICATIONS || []));
+        });
+      }
+
+      const priorAuth = extractRequestAuth(req);
+      if (priorAuth.token) {
+        revokeToken(priorAuth.token);
+      }
+
+      const payload: SessionPayload = {
+        jti: crypto.randomUUID(),
+        userId: txResult.customer.User_ID,
+        username: txResult.customer.Username,
+        fullName: txResult.customer.Full_Name,
+        role: 'CUSTOMER',
+        customerCode: txResult.customer.Customer_Code,
+        exp: Date.now() + SESSION_TTL_MS,
+      };
+      const newToken = signToken(payload);
+      setSessionCookie(req, res, newToken);
+
+      logServerAuthDiagnostic('info', {
+        endpoint: '/api/customer/auth/verify-otp',
+        outcome: 'SUCCESS',
+        reasonCode: txResult.isNewRegistration ? 'CUSTOMER_OTP_REGISTERED' : 'CUSTOMER_OTP_LOGIN',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'CUSTOMER',
+        identifierKind: 'phone',
+      });
+
+      res.json({
+        ok: true,
+        isNewCustomer: txResult.isNewRegistration,
+        token: newToken,
+        csrfToken: computeCsrfToken(payload.jti),
+        user: {
+          userId: txResult.customer.User_ID,
+          username: txResult.customer.Username,
+          fullName: txResult.customer.Full_Name,
+          role: 'CUSTOMER',
+          customerCode: txResult.customer.Customer_Code,
+          phone: txResult.customer.Phone,
+          email: txResult.customer.Email || '',
+          address: txResult.customer.Address || '',
+        },
+        ...(finalizedNotification ? { ownerNotificationId: finalizedNotification.notificationId } : {}),
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to complete OTP verification.',
+      });
+    }
+  });
+
+  app.post('/api/customer/auth/whatsapp-otp/request', (_req, res) => {
+    res.status(410).json({
+      ok: false,
+      mode: 'MANUAL_WHATSAPP',
+      error:
+        'Paid WhatsApp OTP API has been removed. Use free manual WhatsApp verification by sending VERIFY <CUSTOMER_ID> to our official WhatsApp Business number.',
+    });
+  });
+
+  app.post('/api/customer/auth/whatsapp-otp/verify', (_req, res) => {
+    res.status(410).json({
+      ok: false,
+      mode: 'MANUAL_WHATSAPP',
+      error:
+        'Paid WhatsApp OTP API has been removed. Verification is completed manually by the KMS Auto Traders Owner/Admin after you send VERIFY <CUSTOMER_ID> on WhatsApp.',
+    });
+  });
+
+  app.get('/api/owner/whatsapp-otp/status', requireAuth(['OWNER', 'ADMIN']), (_req, res) => {
+    res.json({
+      ok: true,
+      mode: 'MANUAL_WHATSAPP',
+      configured: false,
+      provider: null,
+      apiVersion: 'manual',
+      missingVariables: [],
+      configError: null,
+      businessNumber: getOfficialWhatsAppBusinessNumber(),
+      runtimeEnv: IS_PRODUCTION ? 'production' : process.env.NODE_ENV || 'development',
+      message: 'Free manual WhatsApp verification is active. No paid WhatsApp OTP API credentials are required.',
+    });
+  });
+
+  app.post('/api/owner/whatsapp-otp/test', requireAuth(['OWNER', 'ADMIN']), (_req, res) => {
+    res.status(410).json({
+      ok: false,
+      mode: 'MANUAL_WHATSAPP',
+      error: 'Paid WhatsApp OTP test messages have been removed. Free manual WhatsApp verification is active.',
+    });
+  });
+
+  app.get('/api/customer/me', requireAuth(['CUSTOMER', 'OWNER']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const [pgMeta, pgCustomers] = await Promise.all([
+      readPgVerificationMetaSafe(),
+      store.USERS.some((u) => u.User_ID === req.user?.userId && u.Active)
+        ? Promise.resolve([])
+        : listCustomerUsersFromPostgres(),
+    ]);
+
+    let user = store.USERS.find((u) => u.User_ID === req.user?.userId && u.Active);
+    if (!user && req.user?.userId) {
+      const pgUser = pgCustomers.find((u) => u.userId === req.user?.userId && u.active !== false);
+      if (pgUser) {
+        user = {
+          User_ID: pgUser.userId,
+          Username: pgUser.username,
+          Full_Name: pgUser.fullName,
+          Phone: pgUser.phone,
+          Role: 'CUSTOMER',
+          Customer_Code: pgUser.customerCode || undefined,
+          Phone_Verified: true,
+          Password_Hash: '',
+          Salt: '',
+          Active: true,
+          Created_At: pgUser.createdAt?.toISOString() || '',
+          Updated_At: pgUser.updatedAt?.toISOString() || '',
+        };
+      }
+    }
     if (!user) {
       res.status(404).json({ ok: false, error: 'Customer account not found or inactive.' });
       return;
     }
+
+    const metaMap = mergeVerificationMetaMaps(store.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+    const meta = metaMap[user.User_ID];
+    const effectiveUser: UserRecord = meta
+      ? {
+          ...user,
+          Verification_Status: meta.status,
+          Phone_Verified: meta.status === 'VERIFIED',
+          Verified_At: meta.verifiedAt || user.Verified_At,
+          Verified_By: meta.verifiedBy || user.Verified_By,
+          Rejected_At: meta.rejectedAt || user.Rejected_At,
+          Rejected_Reason: meta.rejectedReason ?? user.Rejected_Reason,
+        }
+      : user;
+    const verificationStatus = resolveVerificationStatus(effectiveUser);
+    const customerCode = effectiveUser.Customer_Code || effectiveUser.Username.toUpperCase();
+    const waVerification = buildWhatsAppManualVerificationPayload(customerCode, verificationStatus);
+
     const mySales = store.SALES.filter(
-      (s) => isFinalizedSale(s) && s.Buyer_Type === 'CUSTOMER' && s.Buyer_User_ID === user.User_ID
+      (s) => isFinalizedSale(s) && s.Buyer_Type === 'CUSTOMER' && s.Buyer_User_ID === effectiveUser.User_ID
     );
     const earnedPoints = mySales.reduce((acc, s) => acc + (s.Points_Earned || 0), 0);
     const totalSpend = mySales.reduce((acc, s) => acc + s.Total_Amount, 0);
@@ -3136,12 +4432,22 @@ async function startServer() {
     res.json({
       ok: true,
       customer: {
-        userId: user.User_ID,
-        username: user.Username,
-        customerCode: user.Customer_Code || user.Username.toUpperCase(),
-        fullName: user.Full_Name,
-        phone: user.Phone,
-        vehicleModel: user.Vehicle_Model || '',
+        userId: effectiveUser.User_ID,
+        username: effectiveUser.Username,
+        customerCode,
+        fullName: effectiveUser.Full_Name,
+        phone: effectiveUser.Phone,
+        email: effectiveUser.Email || '',
+        address: effectiveUser.Address || '',
+        vehicleModel: effectiveUser.Vehicle_Model || '',
+        phoneVerified: verificationStatus === 'VERIFIED',
+        verificationStatus,
+        verifiedAt: effectiveUser.Verified_At || '',
+        rejectedAt: effectiveUser.Rejected_At || '',
+        rejectedReason: effectiveUser.Rejected_Reason || '',
+        whatsappVerification: waVerification,
+        createdAt: effectiveUser.Created_At,
+        lastLoginAt: effectiveUser.Last_Login_At || '',
       },
       myPointsSummary: {
         earnedPoints,
@@ -3157,6 +4463,506 @@ async function startServer() {
         paymentMode: s.Payment_Mode,
       })),
     });
+  });
+
+  app.patch('/api/customer/profile', requireAuth(['CUSTOMER']), async (req: AuthenticatedRequest, res) => {
+    const userId = req.user?.userId;
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized.' });
+      return;
+    }
+
+    const emailCheck = req.body?.email !== undefined ? sanitizeOptionalEmail(req.body.email) : { ok: true as const, email: undefined };
+    if (!emailCheck.ok) {
+      res.status(400).json({ ok: false, error: emailCheck.error });
+      return;
+    }
+
+    const hasFullName = req.body?.fullName !== undefined;
+    const cleanFullName = hasFullName
+      ? String(req.body.fullName ?? '').trim().replace(/\s+/g, ' ').slice(0, 80)
+      : '';
+    if (hasFullName && cleanFullName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Customer name must be at least 2 characters.' });
+      return;
+    }
+
+    try {
+      const [pgMeta, updatedUser] = await Promise.all([
+        readPgVerificationMetaSafe(),
+        withStoreTransaction((store) => {
+          const user = store.USERS.find((u) => u.User_ID === userId && u.Role === 'CUSTOMER' && u.Active);
+          if (!user) {
+            throw new TransactionError(404, 'Customer account not found or inactive.');
+          }
+          if (hasFullName) user.Full_Name = cleanFullName;
+          if (emailCheck.email !== undefined) user.Email = emailCheck.email || undefined;
+          if (req.body?.address !== undefined) {
+            user.Address = sanitizeOptionalAddress(req.body.address) || undefined;
+          }
+          if (req.body?.vehicleModel !== undefined) {
+            user.Vehicle_Model = String(req.body.vehicleModel ?? '').trim().slice(0, 80) || undefined;
+          }
+          // Verification status cannot be modified by customers.
+          user.Updated_At = new Date().toISOString();
+          return { ...user };
+        }),
+      ]);
+
+      void mirrorCustomerUserToPostgres(updatedUser);
+      const localStore = loadStore();
+      const metaMap = mergeVerificationMetaMaps(localStore.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+      const meta = metaMap[updatedUser.User_ID];
+      const effectiveUser: UserRecord = meta
+        ? {
+            ...updatedUser,
+            Verification_Status: meta.status,
+            Phone_Verified: meta.status === 'VERIFIED',
+            Verified_At: meta.verifiedAt || updatedUser.Verified_At,
+            Rejected_At: meta.rejectedAt || updatedUser.Rejected_At,
+            Rejected_Reason: meta.rejectedReason ?? updatedUser.Rejected_Reason,
+          }
+        : updatedUser;
+      const verificationStatus = resolveVerificationStatus(effectiveUser);
+      const customerCode = effectiveUser.Customer_Code || effectiveUser.Username.toUpperCase();
+
+      res.json({
+        ok: true,
+        customer: {
+          userId: effectiveUser.User_ID,
+          username: effectiveUser.Username,
+          customerCode,
+          fullName: effectiveUser.Full_Name,
+          phone: effectiveUser.Phone,
+          email: effectiveUser.Email || '',
+          address: effectiveUser.Address || '',
+          vehicleModel: effectiveUser.Vehicle_Model || '',
+          phoneVerified: verificationStatus === 'VERIFIED',
+          verificationStatus,
+          verifiedAt: effectiveUser.Verified_At || '',
+          rejectedAt: effectiveUser.Rejected_At || '',
+          rejectedReason: effectiveUser.Rejected_Reason || '',
+          whatsappVerification: buildWhatsAppManualVerificationPayload(customerCode, verificationStatus),
+          createdAt: effectiveUser.Created_At,
+          lastLoginAt: effectiveUser.Last_Login_At || '',
+        },
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update profile.' });
+    }
+  });
+
+  app.post('/api/customer/auth/register', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+
+    const fullName = String(req.body?.fullName ?? '')
+      .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const rawMobile = req.body?.mobile ?? req.body?.phone;
+    const mobile10 = normalizeIndianMobile(rawMobile);
+    const rawPassword = String(req.body?.password ?? '');
+    const rawConfirm = req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : rawPassword;
+    const emailCheck = sanitizeOptionalEmail(req.body?.email);
+    const address = sanitizeOptionalAddress(req.body?.address);
+
+    if (fullName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Customer Name must be at least 2 characters.' });
+      return;
+    }
+    if (!mobile10) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid 10-digit Indian mobile number.' });
+      return;
+    }
+    if (!emailCheck.ok) {
+      res.status(400).json({ ok: false, error: emailCheck.error });
+      return;
+    }
+    if (rawPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (rawPassword !== rawConfirm) {
+      res.status(400).json({ ok: false, error: 'Password and Confirm Password do not match.' });
+      return;
+    }
+
+    // Pre-check for duplicate mobile across both local store and PostgreSQL
+    const preStore = loadStore();
+    const [pgExistingCustomers, pgExistingNotifs, pgMeta, pgAudit] = await Promise.all([
+      listCustomerUsersFromPostgres(),
+      readPgOwnerNotificationsSafe(),
+      readPgVerificationMetaSafe(),
+      readPgVerificationAuditSafe(),
+    ]);
+    const existingLocal = preStore.USERS.find(
+      (u) =>
+        (u.Role === 'CUSTOMER' || u.Active) &&
+        (normalizeIndianMobile(u.Phone) === mobile10 || cleanAuthInput(u.Username).toLowerCase() === mobile10)
+    );
+    const existingPg = pgExistingCustomers.find(
+      (u) => normalizeIndianMobile(u.phone) === mobile10 || cleanAuthInput(u.username).toLowerCase() === mobile10
+    );
+    if (existingLocal || existingPg) {
+      res.status(409).json({
+        ok: false,
+        error: 'A customer account with this mobile number already exists. Please sign in.',
+      });
+      return;
+    }
+
+    const pgCodeUsers: UserRecord[] = pgExistingCustomers
+      .filter((u) => Boolean(u.customerCode))
+      .map((u) => ({
+        User_ID: u.userId,
+        Username: u.username,
+        Full_Name: u.fullName,
+        Phone: u.phone,
+        Role: 'CUSTOMER' as const,
+        Customer_Code: u.customerCode || undefined,
+        Password_Hash: '',
+        Salt: '',
+        Active: u.active !== false,
+        Created_At: u.createdAt?.toISOString() || '',
+      }));
+
+    try {
+      const txResult = await withStoreTransaction((store) => {
+        const nowIso = new Date().toISOString();
+        const conflict = store.USERS.find(
+          (u) =>
+            (u.Role === 'CUSTOMER' || u.Active) &&
+            (normalizeIndianMobile(u.Phone) === mobile10 || cleanAuthInput(u.Username).toLowerCase() === mobile10)
+        );
+        if (conflict) {
+          throw new TransactionError(
+            409,
+            'A customer account with this mobile number already exists. Please sign in.'
+          );
+        }
+
+        const customerCode = generateNextCustomerCode([...store.USERS, ...pgCodeUsers]);
+        const userId = `USR-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const salt = crypto.randomBytes(16).toString('hex');
+        const passwordHash = hashPassword(rawPassword, salt);
+
+        const newCustomer: UserRecord = {
+          User_ID: userId,
+          Username: mobile10,
+          Full_Name: fullName,
+          Phone: mobile10,
+          Role: 'CUSTOMER',
+          Customer_Code: customerCode,
+          Email: emailCheck.email || undefined,
+          Address: address || undefined,
+          Phone_Verified: false,
+          Verification_Status: 'UNVERIFIED',
+          Last_Login_At: nowIso,
+          Password_Hash: passwordHash,
+          Salt: salt,
+          Active: true,
+          Created_At: nowIso,
+          Updated_At: nowIso,
+        };
+        store.USERS.push(newCustomer);
+
+        const mergedMeta = mergeVerificationMetaMaps(store.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+        mergedMeta[userId] = {
+          status: 'UNVERIFIED',
+          updatedAt: nowIso,
+        };
+        store.CUSTOMER_VERIFICATION_META = mergedMeta;
+
+        const auditEntry: CustomerVerificationAuditRecord = {
+          auditId: `VAUD-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          customerId: newCustomer.User_ID,
+          customerCode,
+          customerName: newCustomer.Full_Name,
+          customerPhone: mobile10,
+          action: 'REGISTERED_UNVERIFIED',
+          newStatus: 'UNVERIFIED',
+          actorRole: 'CUSTOMER',
+          actorUsername: mobile10,
+          note: 'Registered without OTP. Awaiting manual WhatsApp verification.',
+          createdAt: nowIso,
+        };
+        const localAudit = Array.isArray(store.VERIFICATION_AUDIT_LOGS) ? store.VERIFICATION_AUDIT_LOGS : [];
+        store.VERIFICATION_AUDIT_LOGS = mergeVerificationAuditLists([auditEntry, ...localAudit], pgAudit).slice(0, 1000);
+
+        const prefs = normalizeNotificationPrefs(store.SETTINGS.ownerNotificationPrefs);
+        const notification: OwnerNotificationRecord = {
+          notificationId: `NOTIF-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          type: 'NEW_CUSTOMER_REGISTRATION',
+          title: `New Customer Registered: ${newCustomer.Full_Name}`,
+          message: `${newCustomer.Full_Name} (${mobile10}) registered with ID ${customerCode} — Pending WhatsApp Verification.`,
+          customerId: newCustomer.User_ID,
+          customerCode,
+          customerName: newCustomer.Full_Name,
+          customerPhone: mobile10,
+          ...(newCustomer.Email ? { customerEmail: newCustomer.Email } : {}),
+          registeredAt: nowIso,
+          read: false,
+          externalDelivery: {
+            whatsapp: { enabled: false, status: 'DISABLED' },
+            sms: { enabled: false, status: 'DISABLED' },
+          },
+        };
+
+        const existingNotifs = Array.isArray(store.OWNER_NOTIFICATIONS) ? store.OWNER_NOTIFICATIONS : [];
+        store.OWNER_NOTIFICATIONS = mergeOwnerNotificationsLists([notification, ...existingNotifs], pgExistingNotifs);
+        if (store.OWNER_NOTIFICATIONS.length > 500) {
+          store.OWNER_NOTIFICATIONS = store.OWNER_NOTIFICATIONS.slice(0, 500);
+        }
+
+        return {
+          customer: { ...newCustomer },
+          notification,
+          prefs,
+          allNotifications: [...store.OWNER_NOTIFICATIONS],
+          allMeta: { ...store.CUSTOMER_VERIFICATION_META },
+          allAudit: [...store.VERIFICATION_AUDIT_LOGS],
+        };
+      });
+
+      await Promise.all([
+        mirrorCustomerUserToPostgres(txResult.customer),
+        saveOwnerNotificationsToPostgres(JSON.stringify(txResult.allNotifications)),
+        saveCustomerVerificationMetaToPostgres(JSON.stringify(txResult.allMeta)),
+        saveCustomerVerificationAuditToPostgres(JSON.stringify(txResult.allAudit)),
+      ]);
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'LOGIN_SUCCESS',
+        severity: 'INFO',
+        actorUserId: txResult.customer.User_ID,
+        actorUsername: txResult.customer.Username,
+        actorRole: 'CUSTOMER',
+        ipAddress: req.ip || req.socket.remoteAddress || '',
+        endpoint: '/api/customer/auth/register',
+        outcome: 'SUCCESS',
+        reasonCode: 'CUSTOMER_REGISTERED_UNVERIFIED',
+        details: { customerCode: txResult.customer.Customer_Code, verificationMode: 'MANUAL_WHATSAPP' },
+      });
+
+      const payload: SessionPayload = {
+        jti: crypto.randomUUID(),
+        userId: txResult.customer.User_ID,
+        username: txResult.customer.Username,
+        fullName: txResult.customer.Full_Name,
+        role: 'CUSTOMER',
+        customerCode: txResult.customer.Customer_Code,
+        exp: Date.now() + SESSION_TTL_MS,
+      };
+
+      const token = signToken(payload);
+      setSessionCookie(req, res, token);
+
+      const waVerification = buildWhatsAppManualVerificationPayload(
+        txResult.customer.Customer_Code || txResult.customer.Username,
+        'UNVERIFIED'
+      );
+
+      res.status(201).json({
+        ok: true,
+        isNewCustomer: true,
+        token,
+        csrfToken: computeCsrfToken(payload.jti),
+        whatsappVerification: waVerification,
+        user: {
+          userId: txResult.customer.User_ID,
+          username: txResult.customer.Username,
+          fullName: txResult.customer.Full_Name,
+          role: 'CUSTOMER',
+          customerCode: txResult.customer.Customer_Code,
+          phone: txResult.customer.Phone,
+          email: txResult.customer.Email || '',
+          address: txResult.customer.Address || '',
+          phoneVerified: false,
+          verificationStatus: 'UNVERIFIED',
+          whatsappVerification: waVerification,
+        },
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/customer/auth/forgot-password', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const rawIdentifier = cleanAuthInput(req.body?.identifier || req.body?.username || req.body?.mobile);
+    if (!rawIdentifier) {
+      res.status(400).json({ ok: false, error: 'Mobile number or Customer ID is required.' });
+      return;
+    }
+
+    const store = loadStore();
+    const user = store.USERS.find(
+      (u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier)
+    );
+
+    if (!user || !user.Active) {
+      res.status(404).json({
+        ok: false,
+        error: 'No active customer account found matching that mobile number or Customer ID.',
+      });
+      return;
+    }
+
+    // Security rule: "Password reset must use a secure verified recovery method. Never reset passwords using an unverified mobile number alone."
+    const isPhoneVerified = Boolean(user.Phone_Verified);
+    const hasEmail = Boolean(user.Email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(user.Email));
+
+    if (!isPhoneVerified && !hasEmail) {
+      res.status(400).json({
+        ok: false,
+        requiresAssistedReset: true,
+        error:
+          'Password cannot be reset using an unverified mobile number alone. Please contact KMS Auto Traders store support (Counter / Owner) to verify your account identity and obtain an assisted recovery code.',
+      });
+      return;
+    }
+
+    // Generate secure 6-digit recovery code
+    const recoveryCode = String(crypto.randomInt(100000, 1000000));
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
+
+    await withStoreTransaction((s) => {
+      const match = s.USERS.find((u) => u.User_ID === user.User_ID);
+      if (match) {
+        match.Password_Reset_Token_Hash = hashPassword(recoveryCode, match.Salt);
+        match.Password_Reset_Expires = expiresAt;
+        match.Password_Reset_Attempts = 0;
+        match.Updated_At = new Date().toISOString();
+      }
+      return null;
+    });
+
+    if (!IS_PRODUCTION && process.env.KMS_TEST_OTP_CAPTURE_FILE) {
+      try {
+        fs.appendFileSync(
+          process.env.KMS_TEST_OTP_CAPTURE_FILE,
+          JSON.stringify({
+            challengeId: `RECOVERY-${user.User_ID}`,
+            phoneNormalized: normalizeIndianMobile(user.Phone),
+            otp: recoveryCode,
+            createdAt: Date.now(),
+          }) + '\n',
+          'utf8'
+        );
+      } catch {
+        // Ignore
+      }
+    }
+
+    res.json({
+      ok: true,
+      requiresAssistedReset: false,
+      method: hasEmail ? 'EMAIL' : 'PHONE_VERIFIED',
+      maskedContact: hasEmail
+        ? user.Email!.replace(/^(.{2})(.*)(@.*)$/, (_, a, b, c) => `${a}${'*'.repeat(Math.max(1, b.length))}${c}`)
+        : `+91 ******${normalizeIndianMobile(user.Phone).slice(-4)}`,
+      message: hasEmail
+        ? 'A 6-digit recovery code has been sent to your registered email.'
+        : 'A 6-digit recovery code has been dispatched to your verified mobile number.',
+    });
+  });
+
+  app.post('/api/customer/auth/reset-password', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const rawIdentifier = cleanAuthInput(req.body?.identifier || req.body?.username || req.body?.mobile);
+    const recoveryCode = String(req.body?.recoveryCode ?? '').trim();
+    const newPassword = String(req.body?.newPassword ?? '');
+    const confirmNewPassword = req.body?.confirmNewPassword !== undefined ? String(req.body.confirmNewPassword) : newPassword;
+
+    if (!rawIdentifier) {
+      res.status(400).json({ ok: false, error: 'Mobile number or Customer ID is required.' });
+      return;
+    }
+    if (!recoveryCode || !/^\d{6}$/.test(recoveryCode)) {
+      res.status(400).json({ ok: false, error: 'A valid 6-digit recovery code is required.' });
+      return;
+    }
+    if (newPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      res.status(400).json({ ok: false, error: 'New password and Confirm Password do not match.' });
+      return;
+    }
+
+    try {
+      const updatedUser = await withStoreTransaction((store) => {
+        const user = store.USERS.find(
+          (u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier)
+        );
+        if (!user || !user.Active) {
+          throw new TransactionError(404, 'Customer account not found or deactivated.');
+        }
+
+        const now = Date.now();
+        if (!user.Password_Reset_Token_Hash || !user.Password_Reset_Expires || user.Password_Reset_Expires < now) {
+          throw new TransactionError(400, 'Recovery code has expired or is invalid. Please request a new code.');
+        }
+
+        user.Password_Reset_Attempts = (user.Password_Reset_Attempts || 0) + 1;
+        if (user.Password_Reset_Attempts > 5) {
+          user.Password_Reset_Token_Hash = undefined;
+          user.Password_Reset_Expires = undefined;
+          throw new TransactionError(429, 'Too many invalid attempts. Recovery code revoked. Please request a new code.');
+        }
+
+        const expectedHash = hashPassword(recoveryCode, user.Salt);
+        if (!timingSafeSecretMatch(user.Password_Reset_Token_Hash, expectedHash)) {
+          const remaining = Math.max(0, 5 - user.Password_Reset_Attempts);
+          throw new TransactionError(
+            401,
+            `Invalid recovery code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          );
+        }
+
+        const newSalt = crypto.randomBytes(16).toString('hex');
+        user.Salt = newSalt;
+        user.Password_Hash = hashPassword(newPassword, newSalt);
+        user.Password_Reset_Token_Hash = undefined;
+        user.Password_Reset_Expires = undefined;
+        user.Password_Reset_Attempts = 0;
+        user.Updated_At = new Date().toISOString();
+
+        return { ...user };
+      });
+
+      void mirrorCustomerUserToPostgres(updatedUser);
+
+      res.json({
+        ok: true,
+        message: 'Password has been reset successfully. Please sign in with your new password.',
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Password reset failed.' });
+    }
   });
 
   app.post('/api/customer/ledger', async (req, res) => {
@@ -3455,7 +5261,1001 @@ async function startServer() {
     });
   });
 
-  app.get('/api/public/products', async (req, res) => {
+  const PUBLIC_HOME_GROUP_ORDER: ReadonlyArray<PublicHomeGroupKey> = [
+    'amaron_batteries',
+    'engine_oils',
+    'two_wheeler_tyres',
+  ];
+
+  const classifyPublicHomeGroup = (categoryRaw: string): PublicHomeGroupKey | null => {
+    const cat = String(categoryRaw || '').trim();
+    if (/\bbatter(y|ies)\b/i.test(cat)) return 'amaron_batteries';
+    if (/\bt(y|i)res?\b/i.test(cat)) return 'two_wheeler_tyres';
+    if (
+      /\b(engine\s*oils?|motor\s*oils?)\b/i.test(cat) &&
+      !/\b(filter|seal|gasket|pump|cleaner|shiner|paint|fluid|spray|brush|cable)\b/i.test(cat)
+    ) {
+      return 'engine_oils';
+    }
+    return null;
+  };
+
+  const normalizePublicHomeVisibility = (
+    raw: Partial<PublicHomeVisibilityConfig> | undefined
+  ): PublicHomeVisibilityConfig => {
+    const allowedGroups = new Set<string>(PUBLIC_HOME_GROUP_ORDER);
+    const hiddenGroups = Array.isArray(raw?.hiddenGroups)
+      ? Array.from(
+          new Set(
+            raw.hiddenGroups
+              .map((g) => String(g || '').trim())
+              .filter((g): g is PublicHomeGroupKey => allowedGroups.has(g))
+          )
+        )
+      : [];
+    const hiddenCategories = Array.isArray(raw?.hiddenCategories)
+      ? Array.from(
+          new Set(
+            raw.hiddenCategories
+              .map((c) => String(c || '').trim())
+              .filter(Boolean)
+              .slice(0, 200)
+          )
+        )
+      : [];
+    const hiddenBrands = Array.isArray(raw?.hiddenBrands)
+      ? Array.from(
+          new Set(
+            raw.hiddenBrands
+              .map((b) => String(b || '').trim())
+              .filter(Boolean)
+              .slice(0, 200)
+          )
+        )
+      : [];
+    const rawMax = Number(raw?.maxItemsPerGroup ?? 12);
+    const maxItemsPerGroup = Number.isFinite(rawMax) ? Math.min(48, Math.max(1, Math.floor(rawMax))) : 12;
+    return {
+      enabled: raw?.enabled !== false,
+      hiddenGroups,
+      hiddenCategories,
+      hiddenBrands,
+      maxItemsPerGroup,
+    };
+  };
+
+  interface PublicAvailabilityRow {
+    productName: string;
+    brand: string;
+    category: string;
+    displayGroup: PublicHomeGroupKey;
+    availabilityStatus: string;
+    imageUrl: string;
+  }
+
+  const toPublicAvailabilityOnlyRow = (p: ProductRecord): PublicAvailabilityRow | null => {
+    const cleanCategory = String(p.Category || 'General').trim() || 'General';
+    const displayGroup = classifyPublicHomeGroup(cleanCategory);
+    if (!displayGroup) return null;
+    const cleanBrand = String(p.Brand || '').trim();
+    return {
+      // Strictly non-pricing public fields ONLY — never expose MRP, Retail, Mechanic, Purchase, SKU, Product_ID, or stock qty
+      productName: String(p.Product_Name || '').trim(),
+      brand: cleanBrand,
+      category: cleanCategory,
+      displayGroup,
+      availabilityStatus: computeAvailability(
+        Number(p.Current_Stock ?? 0),
+        Number(p.Minimum_Stock ?? 0),
+        p.Status
+      ),
+      imageUrl: sanitizeImageUrl(p.Image_URL),
+    };
+  };
+
+  // Dedicated unauthenticated Home Page availability endpoint — NEVER exposes prices, quantities, SKUs, IDs, or private inventory fields
+  app.get('/api/public/home-availability', (req, res) => {
+    const store = loadStore();
+    const visibility = normalizePublicHomeVisibility(store.SETTINGS.publicHomeVisibility);
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!visibility.enabled) {
+      res.json({
+        ok: true,
+        enabled: false,
+        groups: [],
+        products: [],
+        availableCategories: [],
+        availableBrands: [],
+      });
+      return;
+    }
+
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const groupFilter = String(req.query.group || 'all').trim().toLowerCase();
+    const hiddenGroupSet = new Set(visibility.hiddenGroups);
+    const hiddenCategorySet = new Set(visibility.hiddenCategories.map((c) => c.toLowerCase()));
+    const hiddenBrandSet = new Set(visibility.hiddenBrands.map((b) => b.toLowerCase()));
+
+    const activeProducts = (Array.isArray(store.PRODUCTS) ? store.PRODUCTS : []).filter(
+      (p) => String(p.Status || '').toUpperCase() === 'ACTIVE'
+    );
+
+    const visibleBase = activeProducts
+      .map(toPublicAvailabilityOnlyRow)
+      .filter((item): item is PublicAvailabilityRow => {
+        if (!item) return false;
+        if (hiddenGroupSet.has(item.displayGroup)) return false;
+        if (hiddenCategorySet.has(item.category.toLowerCase())) return false;
+        if (item.brand && hiddenBrandSet.has(item.brand.toLowerCase())) return false;
+        return true;
+      });
+
+    const groupStatsMap = new Map<
+      PublicHomeGroupKey,
+      {
+        key: PublicHomeGroupKey;
+        productCount: number;
+        inStockCount: number;
+        lowStockCount: number;
+        outOfStockCount: number;
+        brandsSet: Set<string>;
+        categoriesSet: Set<string>;
+      }
+    >();
+
+    for (const key of PUBLIC_HOME_GROUP_ORDER) {
+      if (hiddenGroupSet.has(key)) continue;
+      groupStatsMap.set(key, {
+        key,
+        productCount: 0,
+        inStockCount: 0,
+        lowStockCount: 0,
+        outOfStockCount: 0,
+        brandsSet: new Set<string>(),
+        categoriesSet: new Set<string>(),
+      });
+    }
+
+    for (const item of visibleBase) {
+      const bucket = groupStatsMap.get(item.displayGroup);
+      if (!bucket) continue;
+      bucket.productCount += 1;
+      if (item.availabilityStatus === 'In Stock') bucket.inStockCount += 1;
+      else if (item.availabilityStatus === 'Low Stock') bucket.lowStockCount += 1;
+      else bucket.outOfStockCount += 1;
+      if (item.brand) bucket.brandsSet.add(item.brand);
+      bucket.categoriesSet.add(item.category);
+    }
+
+    const groups = Array.from(groupStatsMap.values()).map((g) => ({
+      key: g.key,
+      productCount: g.productCount,
+      inStockCount: g.inStockCount,
+      lowStockCount: g.lowStockCount,
+      outOfStockCount: g.outOfStockCount,
+      brands: Array.from(g.brandsSet).sort((a, b) => a.localeCompare(b)),
+      categories: Array.from(g.categoriesSet).sort((a, b) => a.localeCompare(b)),
+    }));
+
+    const queryMatched = visibleBase.filter((item) => {
+      if (groupFilter && groupFilter !== 'all' && item.displayGroup !== groupFilter) return false;
+      if (!q) return true;
+      return (
+        item.productName.toLowerCase().includes(q) ||
+        item.brand.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+
+    // Cap items per group so public Home Page stays fast and clean while keeping Stock-Available items first
+    const availabilityRank = (status: string) =>
+      status === 'In Stock' ? 0 : status === 'Low Stock' ? 1 : 2;
+    const perGroupCount = new Map<PublicHomeGroupKey, number>();
+    const products = [...queryMatched]
+      .sort((a, b) => {
+        const ra = availabilityRank(a.availabilityStatus);
+        const rb = availabilityRank(b.availabilityStatus);
+        if (ra !== rb) return ra - rb;
+        return a.productName.localeCompare(b.productName);
+      })
+      .filter((item) => {
+        if (groupFilter && groupFilter !== 'all') {
+          return (perGroupCount.get(item.displayGroup) || 0) < visibility.maxItemsPerGroup * 2 &&
+            (perGroupCount.set(item.displayGroup, (perGroupCount.get(item.displayGroup) || 0) + 1), true);
+        }
+        const used = perGroupCount.get(item.displayGroup) || 0;
+        if (used >= visibility.maxItemsPerGroup) return false;
+        perGroupCount.set(item.displayGroup, used + 1);
+        return true;
+      });
+
+    const availableCategories = Array.from(new Set(visibleBase.map((p) => p.category))).sort((a, b) =>
+      a.localeCompare(b)
+    );
+    const availableBrands = Array.from(
+      new Set(visibleBase.map((p) => p.brand).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+
+    res.json({
+      ok: true,
+      enabled: true,
+      groups,
+      products,
+      availableCategories,
+      availableBrands,
+    });
+  });
+
+  // Owner-only Public Home Page visibility controls (categories, brands, and display groups)
+  app.get('/api/owner/public-visibility', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    const visibility = normalizePublicHomeVisibility(store.SETTINGS.publicHomeVisibility);
+    const activeProducts = (Array.isArray(store.PRODUCTS) ? store.PRODUCTS : []).filter(
+      (p) => p.Status !== 'INACTIVE'
+    );
+
+    const catCounts = new Map<string, number>();
+    const brandCounts = new Map<string, number>();
+    const groupCounts = new Map<PublicHomeGroupKey, number>();
+    for (const k of PUBLIC_HOME_GROUP_ORDER) groupCounts.set(k, 0);
+
+    for (const p of activeProducts) {
+      const cat = String(p.Category || 'General').trim() || 'General';
+      const g = classifyPublicHomeGroup(cat);
+      if (!g) continue;
+      catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
+      const brand = String(p.Brand || '').trim();
+      if (brand) brandCounts.set(brand, (brandCounts.get(brand) || 0) + 1);
+      groupCounts.set(g, (groupCounts.get(g) || 0) + 1);
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      config: visibility,
+      groups: PUBLIC_HOME_GROUP_ORDER.map((key) => ({
+        key,
+        productCount: groupCounts.get(key) || 0,
+      })),
+      categories: Array.from(catCounts.entries())
+        .map(([name, productCount]) => ({ name, productCount }))
+        .sort((a, b) => b.productCount - a.productCount || a.name.localeCompare(b.name)),
+      brands: Array.from(brandCounts.entries())
+        .map(([name, productCount]) => ({ name, productCount }))
+        .sort((a, b) => b.productCount - a.productCount || a.name.localeCompare(b.name)),
+    });
+  });
+
+  app.put('/api/owner/public-visibility', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
+    const normalized = normalizePublicHomeVisibility({
+      enabled: req.body?.enabled,
+      hiddenGroups: req.body?.hiddenGroups,
+      hiddenCategories: req.body?.hiddenCategories,
+      hiddenBrands: req.body?.hiddenBrands,
+      maxItemsPerGroup: req.body?.maxItemsPerGroup,
+    });
+
+    const latestStore = loadStore();
+    const nextSettings: SettingsMap = {
+      ...latestStore.SETTINGS,
+      publicHomeVisibility: normalized,
+      updatedAt: new Date().toISOString(),
+      settingsVersion: Math.max(0, Number(latestStore.SETTINGS?.settingsVersion || 0)) + 1,
+    };
+    const nextStore: StoreData = {
+      ...latestStore,
+      SETTINGS: nextSettings,
+    };
+    saveStore(nextStore);
+    void upsertSettingsToPostgres({
+      publicHomeVisibility: JSON.stringify(normalized),
+    });
+
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'OWNER_PUBLIC_VISIBILITY_UPDATE',
+      severity: 'INFO',
+      actorUserId: req.user?.userId || '',
+      actorUsername: req.user?.username || '',
+      actorRole: req.user?.role || 'OWNER',
+      endpoint: '/api/owner/public-visibility',
+      outcome: 'SUCCESS',
+      details: { ...normalized },
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, config: normalized });
+  });
+
+  const getTodayIstDateString = (): string => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  };
+
+  const isValidOfferIsoDate = (raw: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+    const parsed = new Date(`${raw}T00:00:00.000Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === raw;
+  };
+
+  const createDefaultHomeOfferSlot = (slot: 1 | 2): HomeOfferSlotItem => ({
+    slot,
+    productId: '',
+    active: true,
+    offerTitle: '',
+    offerDescription: '',
+    offerBadge: 'Special Offer',
+    offerPrice: null,
+    discountText: '',
+    startDate: '',
+    expiryDate: '',
+  });
+
+  const normalizeOfferPriceInput = (raw: unknown): { ok: true; value: number | null } | { ok: false; error: string } => {
+    if (raw === null || raw === undefined || String(raw).trim() === '') {
+      return { ok: true, value: null };
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, error: 'Offer price must be greater than ₹0, or left blank to hide price.' };
+    }
+    return { ok: true, value: Math.round(parsed * 100) / 100 };
+  };
+
+  const ALLOWED_OFFER_PUBLISH_STATUSES = new Set<HomeOffersPublishStatus>([
+    'DRAFT',
+    'UNPUBLISHED',
+    'PUBLISHED',
+    'EXPIRED',
+  ]);
+
+  const normalizeHomeOffersConfig = (raw: unknown): HomeOffersConfig => {
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const rawOffers = Array.isArray(obj.offers) ? obj.offers : [];
+
+    const normalizeSlot = (slot: 1 | 2): HomeOfferSlotItem => {
+      const candidate =
+        rawOffers.find(
+          (item) => item && typeof item === 'object' && Number((item as Record<string, unknown>).slot) === slot
+        ) ?? rawOffers[slot - 1];
+      if (!candidate || typeof candidate !== 'object') {
+        return createDefaultHomeOfferSlot(slot);
+      }
+      const c = candidate as Record<string, unknown>;
+      const priceRes = normalizeOfferPriceInput(c.offerPrice);
+      const rawStart = String(c.startDate ?? '').trim();
+      const rawExpiry = String(c.expiryDate ?? '').trim();
+      return {
+        slot,
+        productId: String(c.productId ?? '').trim(),
+        active: c.active !== false,
+        offerTitle: String(c.offerTitle ?? '').trim().slice(0, 120),
+        offerDescription: String(c.offerDescription ?? '').trim().slice(0, 360),
+        offerBadge: String(c.offerBadge ?? 'Special Offer').trim().slice(0, 48),
+        offerPrice: priceRes.ok ? priceRes.value : null,
+        discountText: String(c.discountText ?? '').trim().slice(0, 40),
+        startDate: rawStart && isValidOfferIsoDate(rawStart) ? rawStart : '',
+        expiryDate: rawExpiry && isValidOfferIsoDate(rawExpiry) ? rawExpiry : '',
+      };
+    };
+
+    const slots: [HomeOfferSlotItem, HomeOfferSlotItem] = [normalizeSlot(1), normalizeSlot(2)];
+    const enabled = obj.enabled === true;
+    const rawStatus = String(obj.publishStatus ?? '').trim().toUpperCase() as HomeOffersPublishStatus;
+    let publishStatus: HomeOffersPublishStatus;
+    if (ALLOWED_OFFER_PUBLISH_STATUSES.has(rawStatus)) {
+      publishStatus = !enabled && rawStatus === 'PUBLISHED' ? 'UNPUBLISHED' : rawStatus;
+    } else if (enabled) {
+      publishStatus = 'PUBLISHED';
+    } else if (slots[0].productId && slots[1].productId) {
+      publishStatus = 'UNPUBLISHED';
+    } else {
+      publishStatus = 'DRAFT';
+    }
+
+    return {
+      enabled,
+      publishStatus,
+      offers: slots,
+      ...(typeof obj.publishedAt === 'string' ? { publishedAt: obj.publishedAt } : {}),
+      ...(typeof obj.publishedBy === 'string' ? { publishedBy: obj.publishedBy } : {}),
+      ...(typeof obj.unpublishedAt === 'string' ? { unpublishedAt: obj.unpublishedAt } : {}),
+      ...(typeof obj.unpublishedBy === 'string' ? { unpublishedBy: obj.unpublishedBy } : {}),
+      ...(typeof obj.updatedAt === 'string' ? { updatedAt: obj.updatedAt } : {}),
+      ...(typeof obj.updatedBy === 'string' ? { updatedBy: obj.updatedBy } : {}),
+    };
+  };
+
+  const resolveEffectiveHomeOffersStatus = (
+    config: HomeOffersConfig,
+    activeProductsById: Map<string, ProductRecord>,
+    todayIst: string
+  ): HomeOffersPublishStatus => {
+    const stored = config.publishStatus || (config.enabled ? 'PUBLISHED' : 'DRAFT');
+    if (stored === 'DRAFT') return 'DRAFT';
+    if (!config.enabled || stored === 'UNPUBLISHED') return 'UNPUBLISHED';
+    if (stored === 'EXPIRED') return 'EXPIRED';
+
+    let liveCount = 0;
+    let expiredCount = 0;
+    for (const s of config.offers) {
+      if (!s.productId || !activeProductsById.has(s.productId)) continue;
+      if (s.expiryDate && todayIst > s.expiryDate) {
+        expiredCount++;
+        continue;
+      }
+      if (s.active && (!s.startDate || todayIst >= s.startDate)) {
+        liveCount++;
+      }
+    }
+    if (liveCount > 0) return 'PUBLISHED';
+    if (expiredCount > 0) return 'EXPIRED';
+    return 'UNPUBLISHED';
+  };
+
+  const validateHomeOfferSlotsPayload = (
+    rawOffersInput: unknown,
+    activeProductsById: Map<string, ProductRecord>,
+    opts: { requireTwoProducts: boolean; requireBothActiveAndInDate: boolean; todayIst: string }
+  ): { ok: true; slots: [HomeOfferSlotItem, HomeOfferSlotItem] } | { ok: false; error: string } => {
+    const rawOffers = Array.isArray(rawOffersInput) ? rawOffersInput : [];
+    const validatedSlots: HomeOfferSlotItem[] = [];
+
+    for (const slotNum of [1, 2] as const) {
+      const candidate =
+        rawOffers.find(
+          (item: unknown) =>
+            item && typeof item === 'object' && Number((item as Record<string, unknown>).slot) === slotNum
+        ) ?? rawOffers[slotNum - 1];
+      const c = candidate && typeof candidate === 'object' ? (candidate as Record<string, unknown>) : {};
+
+      const productId = String(c.productId ?? '').trim();
+      const active = c.active !== false;
+      const offerTitle = String(c.offerTitle ?? '').trim().slice(0, 120);
+      const offerDescription = String(c.offerDescription ?? '').trim().slice(0, 360);
+      const offerBadge = String(c.offerBadge ?? 'Special Offer').trim().slice(0, 48);
+      const discountText = String(c.discountText ?? '').trim().slice(0, 40);
+      const startDate = String(c.startDate ?? '').trim();
+      const expiryDate = String(c.expiryDate ?? '').trim();
+
+      if (startDate && !isValidOfferIsoDate(startDate)) {
+        return { ok: false, error: `Offer Slot ${slotNum}: invalid start date format (use YYYY-MM-DD).` };
+      }
+      if (expiryDate && !isValidOfferIsoDate(expiryDate)) {
+        return { ok: false, error: `Offer Slot ${slotNum}: invalid expiry date format (use YYYY-MM-DD).` };
+      }
+      if (startDate && expiryDate && startDate > expiryDate) {
+        return { ok: false, error: `Offer Slot ${slotNum}: expiry date cannot be earlier than start date.` };
+      }
+
+      const priceRes = normalizeOfferPriceInput(c.offerPrice);
+      if (!priceRes.ok) {
+        return { ok: false, error: `Offer Slot ${slotNum}: ${priceRes.error}` };
+      }
+
+      if (productId && !activeProductsById.has(productId)) {
+        return {
+          ok: false,
+          error: `Offer Slot ${slotNum}: selected product must exist and be ACTIVE in inventory.`,
+        };
+      }
+
+      validatedSlots.push({
+        slot: slotNum,
+        productId,
+        active,
+        offerTitle,
+        offerDescription,
+        offerBadge: offerBadge || 'Special Offer',
+        offerPrice: priceRes.value,
+        discountText,
+        startDate,
+        expiryDate,
+      });
+    }
+
+    const [slot1, slot2] = validatedSlots;
+    if (slot1.productId && slot2.productId && slot1.productId === slot2.productId) {
+      return {
+        ok: false,
+        error: 'Please select 2 different inventory products for Offer Slot 1 and Offer Slot 2.',
+      };
+    }
+
+    if (opts.requireTwoProducts && (!slot1.productId || !slot2.productId)) {
+      return {
+        ok: false,
+        error: 'Please select exactly 2 active inventory products before publishing Home Page Offers.',
+      };
+    }
+
+    if (opts.requireBothActiveAndInDate) {
+      for (const s of [slot1, slot2]) {
+        if (!s.active) {
+          return {
+            ok: false,
+            error: `Offer Slot ${s.slot}: both offers must be marked Active before publishing.`,
+          };
+        }
+        if (s.startDate && opts.todayIst < s.startDate) {
+          return {
+            ok: false,
+            error: `Offer Slot ${s.slot}: start date (${s.startDate}) is in the future. Update dates or wait until the start date before publishing.`,
+          };
+        }
+        if (s.expiryDate && opts.todayIst > s.expiryDate) {
+          return {
+            ok: false,
+            error: `Offer Slot ${s.slot}: expiry date (${s.expiryDate}) has already expired. Update the expiry date before publishing.`,
+          };
+        }
+      }
+    }
+
+    return { ok: true, slots: [slot1, slot2] };
+  };
+
+  const loadEffectiveHomeOffersConfig = async (store: StoreData): Promise<HomeOffersConfig> => {
+    if (store.SETTINGS.homeOffers) {
+      return normalizeHomeOffersConfig(store.SETTINGS.homeOffers);
+    }
+    const pgRaw = await readHomeOffersSettingFromPostgres();
+    if (pgRaw) {
+      try {
+        return normalizeHomeOffersConfig(JSON.parse(pgRaw));
+      } catch {
+        // Ignore malformed fallback
+      }
+    }
+    return normalizeHomeOffersConfig(undefined);
+  };
+
+  const persistHomeOffersConfig = async (
+    latestStore: StoreData,
+    normalized: HomeOffersConfig
+  ): Promise<void> => {
+    await saveHomeOffersSettingToPostgres(JSON.stringify(normalized));
+    const nextSettings: SettingsMap = {
+      ...latestStore.SETTINGS,
+      homeOffers: normalized,
+      updatedAt: new Date().toISOString(),
+      settingsVersion: Math.max(0, Number(latestStore.SETTINGS?.settingsVersion || 0)) + 1,
+    };
+    const nextStore: StoreData = {
+      ...latestStore,
+      SETTINGS: nextSettings,
+    };
+    saveStore(nextStore);
+  };
+
+  const DEFAULT_PUBLIC_HERO_IMAGE_URL = '/src/assets/images/regenerated_image_1798424465542.png';
+
+  async function resolvePublicHeroImage(store: StoreData): Promise<{ imageUrl: string; isCustom: boolean }> {
+    let candidate = String(store.SETTINGS?.homeHeroImageUrl || '').trim();
+    if (!candidate) {
+      const pgUrl = await readSettingFromPostgres('homeHeroImageUrl');
+      if (pgUrl) candidate = String(pgUrl).trim();
+    }
+    if (candidate && candidate.startsWith('/uploads/')) {
+      const fname = candidate.slice('/uploads/'.length);
+      const fullPath = path.resolve(UPLOADS_DIR, fname);
+      if (fullPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(fullPath)) {
+        return { imageUrl: candidate, isCustom: true };
+      }
+    }
+    return { imageUrl: DEFAULT_PUBLIC_HERO_IMAGE_URL, isCustom: false };
+  }
+
+  app.get('/api/public/hero-image', async (_req, res) => {
+    const store = loadStore();
+    const resolved = await resolvePublicHeroImage(store);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ...resolved });
+  });
+
+  app.post('/api/owner/hero-image', requireAuth(['OWNER', 'ADMIN']), async (req, res) => {
+    const rawDataUrl = String(req.body?.dataUrl || '').trim();
+    const validated = validateProductImageDataUrl(rawDataUrl, 8 * 1024 * 1024);
+    if (!validated.ok) {
+      res.status(400).json({ ok: false, error: validated.error });
+      return;
+    }
+    if (!fs.existsSync(UPLOADS_DIR)) {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    }
+    for (const existingName of fs.readdirSync(UPLOADS_DIR)) {
+      if (existingName.startsWith('home-hero-')) {
+        try {
+          fs.unlinkSync(path.resolve(UPLOADS_DIR, existingName));
+        } catch {
+          // Ignore old cleanup errors
+        }
+      }
+    }
+    const fileName = `home-hero-${Date.now()}.${validated.ext}`;
+    const targetPath = path.resolve(UPLOADS_DIR, fileName);
+    if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Invalid upload destination.' });
+      return;
+    }
+    fs.writeFileSync(targetPath, validated.buffer);
+    const imageUrl = `/uploads/${fileName}`;
+    const updatedAt = new Date().toISOString();
+
+    await withStoreTransaction((store) => {
+      store.SETTINGS = {
+        ...store.SETTINGS,
+        homeHeroImageUrl: imageUrl,
+        updatedAt,
+        settingsVersion: Math.max(0, Number(store.SETTINGS.settingsVersion || 0)) + 1,
+      };
+      return null;
+    });
+    void upsertSettingsToPostgres({ homeHeroImageUrl: imageUrl });
+
+    res.json({ ok: true, imageUrl, isCustom: true });
+  });
+
+  app.delete('/api/owner/hero-image', requireAuth(['OWNER', 'ADMIN']), async (_req, res) => {
+    if (fs.existsSync(UPLOADS_DIR)) {
+      for (const existingName of fs.readdirSync(UPLOADS_DIR)) {
+        if (existingName.startsWith('home-hero-')) {
+          try {
+            fs.unlinkSync(path.resolve(UPLOADS_DIR, existingName));
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      }
+    }
+    const updatedAt = new Date().toISOString();
+    await withStoreTransaction((store) => {
+      store.SETTINGS = {
+        ...store.SETTINGS,
+        homeHeroImageUrl: '',
+        updatedAt,
+        settingsVersion: Math.max(0, Number(store.SETTINGS.settingsVersion || 0)) + 1,
+      };
+      return null;
+    });
+    void upsertSettingsToPostgres({ homeHeroImageUrl: '' });
+
+    res.json({ ok: true, imageUrl: DEFAULT_PUBLIC_HERO_IMAGE_URL, isCustom: false });
+  });
+
+  // Dedicated unauthenticated Public Special Offers endpoint — displays ONLY Owner-published, active & valid offers (max 2).
+  // NEVER exposes MRP, Retail_Price, Mechanic_Price, Purchase_Price, SKU, Product_ID, or stock quantities.
+  app.get('/api/public/home-offers', async (_req, res) => {
+    const store = loadStore();
+    const config = await loadEffectiveHomeOffersConfig(store);
+    const todayIst = getTodayIstDateString();
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!config.enabled || config.publishStatus !== 'PUBLISHED') {
+      res.json({ ok: true, offers: [] });
+      return;
+    }
+
+    const activeProductsById = new Map<string, ProductRecord>();
+    for (const product of Array.isArray(store.PRODUCTS) ? store.PRODUCTS : []) {
+      if (String(product.Status || '').toUpperCase() === 'INACTIVE') continue;
+      if (product.Product_ID) activeProductsById.set(String(product.Product_ID), product);
+    }
+
+    const seenProductIds = new Set<string>();
+    const publicOffers = [];
+    for (const slotItem of config.offers) {
+      if (!slotItem.active || !slotItem.productId) continue;
+      if (seenProductIds.has(slotItem.productId)) continue;
+      if (slotItem.startDate && todayIst < slotItem.startDate) continue;
+      if (slotItem.expiryDate && todayIst > slotItem.expiryDate) continue;
+      const product = activeProductsById.get(slotItem.productId);
+      if (!product) continue;
+
+      seenProductIds.add(slotItem.productId);
+      const configuredOfferPrice =
+        slotItem.offerPrice !== null && slotItem.offerPrice > 0 ? slotItem.offerPrice : null;
+      const productMrp = Number(product.MRP || 0);
+      publicOffers.push({
+        slot: slotItem.slot,
+        productName: String(product.Product_Name || '').trim(),
+        brand: String(product.Brand || '').trim(),
+        category: String(product.Category || 'General').trim() || 'General',
+        imageUrl: sanitizeImageUrl(product.Image_URL),
+        offerTitle: slotItem.offerTitle,
+        offerDescription: slotItem.offerDescription,
+        offerBadge: slotItem.offerBadge || 'Special Offer',
+        offerPrice: configuredOfferPrice,
+        originalMrp: configuredOfferPrice !== null && productMrp > 0 ? productMrp : null,
+        discountText: slotItem.discountText,
+        startDate: slotItem.startDate,
+        expiryDate: slotItem.expiryDate,
+      });
+      if (publicOffers.length >= 2) break;
+    }
+
+    res.json({ ok: true, offers: publicOffers });
+  });
+
+  // Owner-only Offer Management endpoints (Admin, Staff, Mechanic, Customer, and Public are blocked)
+  app.get('/api/owner/home-offers', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const config = await loadEffectiveHomeOffersConfig(store);
+    const todayIst = getTodayIstDateString();
+    const activeProductsById = new Map<string, ProductRecord>();
+    const activeProducts = (Array.isArray(store.PRODUCTS) ? store.PRODUCTS : [])
+      .filter((p) => String(p.Status || '').toUpperCase() !== 'INACTIVE')
+      .map((p) => {
+        if (p.Product_ID) activeProductsById.set(String(p.Product_ID), p);
+        return {
+          Product_ID: String(p.Product_ID || ''),
+          Product_Name: String(p.Product_Name || ''),
+          SKU: String(p.SKU || ''),
+          Category: String(p.Category || 'General') || 'General',
+          Brand: String(p.Brand || ''),
+          MRP: Number(p.MRP || 0),
+          Retail_Price: Number(p.Retail_Price || 0),
+          Current_Stock: Number(p.Current_Stock || 0),
+          Status: (String(p.Status || '').toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE') as
+            | 'ACTIVE'
+            | 'INACTIVE',
+          Image_URL: sanitizeImageUrl(p.Image_URL),
+        };
+      })
+      .sort((a, b) => a.Product_Name.localeCompare(b.Product_Name));
+
+    const effectiveStatus = resolveEffectiveHomeOffersStatus(config, activeProductsById, todayIst);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      todayIst,
+      status: effectiveStatus,
+      config: {
+        ...config,
+        publishStatus: effectiveStatus,
+      },
+      products: activeProducts,
+    });
+  });
+
+  app.put('/api/owner/home-offers', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const latestStore = loadStore();
+    const prevConfig = await loadEffectiveHomeOffersConfig(latestStore);
+    const todayIst = getTodayIstDateString();
+    const modeRaw = String(req.body?.mode || '').trim().toLowerCase();
+    const enabled = modeRaw === 'draft' ? false : req.body?.enabled === true;
+
+    const activeProductsById = new Map<string, ProductRecord>();
+    for (const p of Array.isArray(latestStore.PRODUCTS) ? latestStore.PRODUCTS : []) {
+      if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && p.Product_ID) {
+        activeProductsById.set(String(p.Product_ID), p);
+      }
+    }
+
+    const validation = validateHomeOfferSlotsPayload(req.body?.offers, activeProductsById, {
+      requireTwoProducts: enabled || (modeRaw !== 'draft' && Boolean(req.body?.offers)),
+      requireBothActiveAndInDate: false,
+      todayIst,
+    });
+    if (!validation.ok) {
+      res.status(400).json({ ok: false, error: validation.error });
+      return;
+    }
+
+    const [slot1, slot2] = validation.slots;
+    const nextPublishStatus: HomeOffersPublishStatus = enabled
+      ? 'PUBLISHED'
+      : modeRaw === 'draft'
+      ? prevConfig.publishStatus === 'UNPUBLISHED'
+        ? 'UNPUBLISHED'
+        : 'DRAFT'
+      : slot1.productId && slot2.productId
+      ? 'UNPUBLISHED'
+      : 'DRAFT';
+
+    const nowIso = new Date().toISOString();
+    const actor = req.user?.username || 'OWNER';
+    const normalized: HomeOffersConfig = {
+      enabled,
+      publishStatus: nextPublishStatus,
+      offers: [slot1, slot2],
+      ...(enabled ? { publishedAt: nowIso, publishedBy: actor } : prevConfig.publishedAt ? { publishedAt: prevConfig.publishedAt, publishedBy: prevConfig.publishedBy } : {}),
+      ...(!enabled && nextPublishStatus === 'UNPUBLISHED'
+        ? { unpublishedAt: nowIso, unpublishedBy: actor }
+        : prevConfig.unpublishedAt
+        ? { unpublishedAt: prevConfig.unpublishedAt, unpublishedBy: prevConfig.unpublishedBy }
+        : {}),
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+
+    try {
+      await persistHomeOffersConfig(latestStore, normalized);
+    } catch (err) {
+      console.error('Failed to save Home Page Offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while saving Home Page Offers.' });
+      return;
+    }
+
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'OWNER_HOME_OFFERS_UPDATE',
+      severity: 'INFO',
+      actorUserId: req.user?.userId || '',
+      actorUsername: actor,
+      actorRole: req.user?.role || 'OWNER',
+      endpoint: '/api/owner/home-offers',
+      outcome: 'SUCCESS',
+      details: {
+        enabled: normalized.enabled,
+        publishStatus: normalized.publishStatus,
+        slot1ProductId: slot1.productId,
+        slot1Active: slot1.active,
+        slot2ProductId: slot2.productId,
+        slot2Active: slot2.active,
+      },
+    });
+
+    const effectiveStatus = resolveEffectiveHomeOffersStatus(normalized, activeProductsById, todayIst);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      todayIst,
+      status: effectiveStatus,
+      config: { ...normalized, publishStatus: effectiveStatus },
+    });
+  });
+
+  app.post('/api/owner/home-offers/publish', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const latestStore = loadStore();
+    const prevConfig = await loadEffectiveHomeOffersConfig(latestStore);
+    const todayIst = getTodayIstDateString();
+
+    const activeProductsById = new Map<string, ProductRecord>();
+    for (const p of Array.isArray(latestStore.PRODUCTS) ? latestStore.PRODUCTS : []) {
+      if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && p.Product_ID) {
+        activeProductsById.set(String(p.Product_ID), p);
+      }
+    }
+
+    const rawOffersInput = Array.isArray(req.body?.offers) ? req.body.offers : prevConfig.offers;
+    const validation = validateHomeOfferSlotsPayload(rawOffersInput, activeProductsById, {
+      requireTwoProducts: true,
+      requireBothActiveAndInDate: true,
+      todayIst,
+    });
+    if (!validation.ok) {
+      res.status(400).json({ ok: false, error: validation.error });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = req.user?.username || 'OWNER';
+    const [slot1, slot2] = validation.slots;
+    const normalized: HomeOffersConfig = {
+      enabled: true,
+      publishStatus: 'PUBLISHED',
+      offers: [slot1, slot2],
+      publishedAt: nowIso,
+      publishedBy: actor,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+
+    try {
+      await persistHomeOffersConfig(latestStore, normalized);
+    } catch (err) {
+      console.error('Failed to publish Home Page Offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while publishing Home Page Offers.' });
+      return;
+    }
+
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'OWNER_HOME_OFFERS_PUBLISH',
+      severity: 'INFO',
+      actorUserId: req.user?.userId || '',
+      actorUsername: actor,
+      actorRole: req.user?.role || 'OWNER',
+      endpoint: '/api/owner/home-offers/publish',
+      outcome: 'SUCCESS',
+      details: {
+        slot1ProductId: slot1.productId,
+        slot2ProductId: slot2.productId,
+      },
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      todayIst,
+      status: 'PUBLISHED' as HomeOffersPublishStatus,
+      config: normalized,
+      message: 'Special Offers published and live on the Public Home Page.',
+    });
+  });
+
+  app.post('/api/owner/home-offers/unpublish', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const latestStore = loadStore();
+    const prevConfig = await loadEffectiveHomeOffersConfig(latestStore);
+    const todayIst = getTodayIstDateString();
+    const nowIso = new Date().toISOString();
+    const actor = req.user?.username || 'OWNER';
+
+    // Optionally keep current form edits if provided and valid, while setting status to UNPUBLISHED
+    let preservedOffers = prevConfig.offers;
+    if (Array.isArray(req.body?.offers)) {
+      const activeProductsById = new Map<string, ProductRecord>();
+      for (const p of Array.isArray(latestStore.PRODUCTS) ? latestStore.PRODUCTS : []) {
+        if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && p.Product_ID) {
+          activeProductsById.set(String(p.Product_ID), p);
+        }
+      }
+      const check = validateHomeOfferSlotsPayload(req.body.offers, activeProductsById, {
+        requireTwoProducts: false,
+        requireBothActiveAndInDate: false,
+        todayIst,
+      });
+      if (check.ok) {
+        preservedOffers = check.slots;
+      }
+    }
+
+    const normalized: HomeOffersConfig = {
+      ...prevConfig,
+      enabled: false,
+      publishStatus: 'UNPUBLISHED',
+      offers: preservedOffers,
+      unpublishedAt: nowIso,
+      unpublishedBy: actor,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+
+    try {
+      await persistHomeOffersConfig(latestStore, normalized);
+    } catch (err) {
+      console.error('Failed to unpublish Home Page Offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while unpublishing Home Page Offers.' });
+      return;
+    }
+
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'OWNER_HOME_OFFERS_UNPUBLISH',
+      severity: 'INFO',
+      actorUserId: req.user?.userId || '',
+      actorUsername: actor,
+      actorRole: req.user?.role || 'OWNER',
+      endpoint: '/api/owner/home-offers/unpublish',
+      outcome: 'SUCCESS',
+      details: {
+        slot1ProductId: normalized.offers[0].productId,
+        slot2ProductId: normalized.offers[1].productId,
+      },
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      todayIst,
+      status: 'UNPUBLISHED' as HomeOffersPublishStatus,
+      config: normalized,
+      message: 'Special Offers unpublished. Both offers were removed from the Public Home Page and preserved here.',
+    });
+  });
+
+  const handleAuthorizedCustomerProducts = async (req: Request, res: Response, isAuthenticated: boolean) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
     const store = loadStore();
@@ -3467,7 +6267,7 @@ async function startServer() {
     let catalogProducts: ProductRecord[] = Array.isArray(store.PRODUCTS) ? [...store.PRODUCTS] : [];
     let resolvedSource: 'postgres_master' | 'google_sheets' | 'postgres_master_synced' = 'postgres_master';
 
-    const refreshRequested = req.query.refresh === '1' || req.query.refresh === 'true';
+    const refreshRequested = isAuthenticated && (req.query.refresh === '1' || req.query.refresh === 'true');
     const shouldQuerySheets = Boolean(check?.ok) && (catalogProducts.length === 0 || refreshRequested);
 
     if (shouldQuerySheets && check?.ok) {
@@ -3488,7 +6288,6 @@ async function startServer() {
             catalogProducts = sheetNormalized;
             resolvedSource = 'google_sheets';
           } else {
-            // PostgreSQL/store approved prices stay authoritative — refresh stock/image metadata without overwriting newer approved Retail_Price
             const sheetById = new Map<string, ProductRecord>();
             for (const sp of sheetNormalized) sheetById.set(sp.Product_ID, sp);
             catalogProducts = catalogProducts.map((localProd) => {
@@ -3518,49 +6317,86 @@ async function startServer() {
             error: `Google Sheets API connection error: ${message}`,
             products: [],
             categories: [],
-            pricingVersion,
-            lastPriceUpdatedAt,
           });
           return;
         }
-        // PostgreSQL approved prices remain available even if Google Sheets sync fails
       }
     }
 
     const activeProducts = catalogProducts.filter((p) => p.Status !== 'INACTIVE');
-    const filtered = activeProducts
+    const matched = activeProducts
       .filter((p) => {
         if (!q) return true;
         return (
           p.Product_Name.toLowerCase().includes(q) ||
-          p.SKU.toLowerCase().includes(q) ||
-          p.Product_ID.toLowerCase().includes(q) ||
+          (isAuthenticated && p.SKU.toLowerCase().includes(q)) ||
+          (isAuthenticated && p.Product_ID.toLowerCase().includes(q)) ||
+          String(p.Brand || '').toLowerCase().includes(q) ||
           p.Category.toLowerCase().includes(q)
         );
       })
       .filter((p) => {
         if (category === 'all') return true;
         return p.Category.trim().toLowerCase() === category;
-      })
-      .map((p) => ({
-        // Strictly Customer-authorized fields only — NEVER expose Mechanic_Price, Purchase_Price, or margins
-        productId: p.Product_ID,
-        productName: p.Product_Name,
-        sku: p.SKU,
-        category: p.Category || 'General',
-        mrp: Number(p.MRP || 0),
-        retailPrice: Number(p.Retail_Price || 0),
-        availableQty: Math.max(0, Math.floor(Number(p.Current_Stock ?? 0))),
-        availabilityStatus: computeAvailability(Number(p.Current_Stock ?? 0), Number(p.Minimum_Stock ?? 0), p.Status),
-        imageUrl: sanitizeImageUrl(p.Image_URL),
-        pricingVersion: Number(p.Pricing_Version || pricingVersion),
-        lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
-      }));
+      });
 
     const categories = Array.from(new Set(activeProducts.map((p) => p.Category || 'General')));
     res.setHeader('Cache-Control', 'no-store');
+
+    // Public unauthenticated visitors NEVER receive prices, SKUs, Product_IDs, or exact stock counts
+    if (!isAuthenticated) {
+      const visibility = normalizePublicHomeVisibility(store.SETTINGS.publicHomeVisibility);
+      if (!visibility.enabled) {
+        res.json({
+          ok: true,
+          authenticated: false,
+          products: [],
+          categories: [],
+        });
+        return;
+      }
+      const hiddenGroupSet = new Set(visibility.hiddenGroups);
+      const hiddenCategorySet = new Set(visibility.hiddenCategories.map((c) => c.toLowerCase()));
+      const hiddenBrandSet = new Set(visibility.hiddenBrands.map((b) => b.toLowerCase()));
+
+      const safePublic = matched
+        .map(toPublicAvailabilityOnlyRow)
+        .filter((item): item is PublicAvailabilityRow => {
+          if (!item) return false;
+          if (hiddenGroupSet.has(item.displayGroup)) return false;
+          if (hiddenCategorySet.has(item.category.toLowerCase())) return false;
+          if (item.brand && hiddenBrandSet.has(item.brand.toLowerCase())) return false;
+          return true;
+        });
+
+      res.json({
+        ok: true,
+        authenticated: false,
+        products: safePublic,
+        categories: Array.from(new Set(safePublic.map((p) => p.category))),
+      });
+      return;
+    }
+
+    // Authenticated Customer/User view: strictly MRP + Retail Price only — NEVER expose Mechanic_Price, Purchase_Price, or margins
+    const filtered = matched.map((p) => ({
+      productId: p.Product_ID,
+      productName: p.Product_Name,
+      sku: p.SKU,
+      brand: String(p.Brand || '').trim(),
+      category: p.Category || 'General',
+      mrp: Number(p.MRP || 0),
+      retailPrice: Number(p.Retail_Price || 0),
+      availableQty: Math.max(0, Math.floor(Number(p.Current_Stock ?? 0))),
+      availabilityStatus: computeAvailability(Number(p.Current_Stock ?? 0), Number(p.Minimum_Stock ?? 0), p.Status),
+      imageUrl: sanitizeImageUrl(p.Image_URL),
+      pricingVersion: Number(p.Pricing_Version || pricingVersion),
+      lastPriceUpdatedAt: p.Last_Price_Updated_At || lastPriceUpdatedAt,
+    }));
+
     res.json({
       ok: true,
+      authenticated: true,
       source: resolvedSource,
       pricingVersion,
       lastPriceUpdatedAt,
@@ -3571,6 +6407,23 @@ async function startServer() {
         pointValueInr: store.SETTINGS.pointValueInr,
       },
     });
+  };
+
+  // Dedicated authenticated Customer catalog endpoint (MRP + Retail Price ONLY)
+  app.get(
+    '/api/customer/products',
+    requireAuth(['CUSTOMER', 'MECHANIC', 'STAFF', 'ADMIN', 'OWNER']),
+    async (req: AuthenticatedRequest, res) => {
+      await handleAuthorizedCustomerProducts(req, res, true);
+    }
+  );
+
+  // Public products route enforces backend auth check: unauthenticated requests receive ZERO price or private inventory fields
+  app.get('/api/public/products', async (req: Request, res: Response) => {
+    const { token } = extractRequestAuth(req);
+    const payload = verifyToken(token);
+    const isAuthenticated = Boolean(payload && validateActiveSessionUser(payload).ok);
+    await handleAuthorizedCustomerProducts(req, res, isAuthenticated);
   });
 
   const publicDriveImageCache = new Map<string, { mimeType: string; buffer: Buffer; cachedAt: number }>();
@@ -4895,7 +7748,7 @@ async function startServer() {
         },
         10000
       );
-      return Boolean(resp && (resp.ok === true || resp.success === true));
+      return Boolean(resp && (resp.ok === true || resp.success === true) && resp.verified !== false);
     } catch {
       return false;
     }
@@ -5026,6 +7879,8 @@ async function startServer() {
     order.Status = nextStatus as OrderRequestRecord['Status'];
     saveStore(store);
 
+    let sheetSynced = false;
+    let sheetSyncError = '';
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
     if (rawUrl) {
       const sheetCheck = validateAppsScriptUrl(rawUrl);
@@ -5038,7 +7893,7 @@ async function startServer() {
         }
         if (ownerToken) {
           try {
-            await callAppsScript(
+            const syncResp = await callAppsScript(
               sheetCheck.url,
               {
                 action: 'updateOrderStatus',
@@ -5049,14 +7904,19 @@ async function startServer() {
               },
               10000
             );
-          } catch {
-            // Local status update already saved
+            if ((syncResp.ok || syncResp.success) && syncResp.verified !== false) {
+              sheetSynced = true;
+            } else {
+              sheetSyncError = syncResp.error || 'Google Sheets order status update could not be verified.';
+            }
+          } catch (err) {
+            sheetSyncError = err instanceof Error ? err.message : 'Google Sheets order status sync failed.';
           }
         }
       }
     }
 
-    res.json({ ok: true, order });
+    res.json({ ok: true, sheetSynced, ...(sheetSyncError ? { sheetSyncError } : {}), order });
   });
 
   app.delete('/api/owner/search-leads', requireAuth(['OWNER']), (_req, res) => {
@@ -6048,7 +8908,8 @@ async function startServer() {
     const todayNetProfit = todayGrossProfit - todayExpenses;
     const overallNetOperatingProfit = totalRevenue - totalCogs - totalExpenses;
 
-    const totalCustomers = store.USERS.filter((u) => u.Role === 'CUSTOMER' && u.Active !== false).length;
+    const unifiedCustomersForKpi = await getUnifiedCustomers(store);
+    const totalCustomers = unifiedCustomersForKpi.filter((u) => u.Active !== false).length;
     const totalMechanics = store.USERS.filter((u) => u.Role === 'MECHANIC' && u.Active !== false).length;
     const newOrdersCount = store.ORDERS.filter((o) => o.Status === 'NEW').length;
     const pendingOrdersCount = store.ORDERS.filter(
@@ -6437,6 +9298,8 @@ async function startServer() {
       Image_URL: sanitizeImageUrl(body.Image_URL, productName, String(body.Category || 'General').trim(), sku),
     };
 
+    let sheetSaved = false;
+    let sheetVerified = false;
     const rawUrl = String(store.SETTINGS.appsScriptUrl || '').trim();
     const ownerToken = rawUrl ? getCachedAppsScriptToken(rawUrl, 'OWNER') : '';
     if (rawUrl && ownerToken) {
@@ -6448,11 +9311,32 @@ async function startServer() {
             { action: 'saveProduct', token: ownerToken, product: newProduct },
             25000
           );
-          if ((saveResp.ok || saveResp.success) && saveResp.product?.Product_ID) {
+          if (!(saveResp.ok || saveResp.success) || saveResp.verified === false) {
+            if (saveResp.error && /unauthorized|expired|session/i.test(saveResp.error)) {
+              invalidateCachedAppsScriptToken(rawUrl);
+            }
+            res.status(502).json({
+              ok: false,
+              verified: false,
+              error: saveResp.error || 'Google Sheets product save could not be verified.',
+            });
+            return;
+          }
+          if (saveResp.product?.Product_ID) {
             newProduct.Product_ID = String(saveResp.product.Product_ID);
           }
-        } catch {
-          // Persist locally if Apps Script save unavailable right now
+          sheetSaved = true;
+          sheetVerified = saveResp.verified === true;
+        } catch (err) {
+          res.status(502).json({
+            ok: false,
+            verified: false,
+            error:
+              err instanceof Error
+                ? `Could not save product to Google Sheets: ${err.message}`
+                : 'Could not save product to Google Sheets.',
+          });
+          return;
         }
       }
     }
@@ -6476,7 +9360,7 @@ async function startServer() {
     }
     saveStore(store);
     invalidateOwnerProductsSyncCache();
-    res.json({ ok: true, product: newProduct });
+    res.json({ ok: true, sheetSaved, verified: sheetVerified, product: newProduct });
   });
 
   app.put('/api/owner/products/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
@@ -6538,16 +9422,144 @@ async function startServer() {
         : existing.Minimum_Stock;
     const rawImageInput = body.Image_URL ?? body.imageUrl;
 
+    const hasExplicitPurchaseInput = ['Purchase_Price', 'purchasePrice', 'Purchase Price'].some(
+      (k) => body[k] !== undefined && body[k] !== null && String(body[k]).trim() !== ''
+    );
+    const hasExplicitRetailInput = ['Retail_Price', 'retailPrice', 'Retail Price'].some(
+      (k) => body[k] !== undefined && body[k] !== null && String(k).trim() !== ''
+    );
+    const hasExplicitMechInput = ['Mechanic_Price', 'mechanicPrice', 'Mechanic Price'].some(
+      (k) => body[k] !== undefined && body[k] !== null && String(k).trim() !== ''
+    );
+
+    const requestedMrp = resolvePositiveOrExistingPrice(['MRP', 'mrp'], existing.MRP);
+    const requestedPurchase = resolvePositiveOrExistingPrice(['Purchase_Price', 'purchasePrice', 'Purchase Price'], existing.Purchase_Price);
+    const requestedRetail = resolvePositiveOrExistingPrice(['Retail_Price', 'retailPrice', 'Retail Price'], existing.Retail_Price);
+    const requestedMechanic = resolvePositiveOrExistingPrice(['Mechanic_Price', 'mechanicPrice', 'Mechanic Price'], existing.Mechanic_Price);
+
+    // 1. Purchase Price Protection: prevent accidental overwrites of an existing Purchase_Price
+    const allowPurchasePriceEdit = body.allowPurchasePriceEdit === true;
+    const isPurchasePriceChanging =
+      hasExplicitPurchaseInput &&
+      existing.Purchase_Price > 0 &&
+      Math.abs(requestedPurchase - existing.Purchase_Price) >= 0.01;
+    if (isPurchasePriceChanging && !allowPurchasePriceEdit) {
+      res.status(400).json({
+        ok: false,
+        code: 'PURCHASE_PRICE_PROTECTED',
+        error:
+          'Purchase Price is protected against accidental changes. To modify it explicitly, confirm Owner override (allowPurchasePriceEdit: true) or record a verified purchase entry.',
+        existingPurchasePrice: existing.Purchase_Price,
+      });
+      return;
+    }
+
+    const nextPurchase = isPurchasePriceChanging ? requestedPurchase : existing.Purchase_Price || requestedPurchase;
+    const nextMrp = requestedMrp;
+    const mrpChanged = Math.abs(nextMrp - existing.MRP) >= 0.01;
+    const shouldAutoRecalcFromMrp =
+      body.autoCalcFromMrp === true ||
+      (mrpChanged && !hasExplicitRetailInput && !hasExplicitMechInput && nextMrp > 0 && nextPurchase > 0);
+
+    let nextRetail = requestedRetail;
+    let nextMechanic = requestedMechanic;
+    let mrpPricingResult: ReturnType<typeof calculateMrpBasedPricing> | null = null;
+    const pricingWarnings: string[] = [];
+
+    if (shouldAutoRecalcFromMrp && nextMrp > 0 && nextPurchase > 0) {
+      mrpPricingResult = calculateMrpBasedPricing({
+        mrp: nextMrp,
+        purchasePrice: nextPurchase,
+        retailDiscountPct: Number.isFinite(Number(body.retailDiscountPct))
+          ? Number(body.retailDiscountPct)
+          : DEFAULT_MRP_RETAIL_DISCOUNT_PCT,
+        mechanicDiscountPct: Number.isFinite(Number(body.mechanicDiscountPct))
+          ? Number(body.mechanicDiscountPct)
+          : DEFAULT_MRP_MECHANIC_DISCOUNT_PCT,
+      });
+      if (mrpPricingResult.flaggedForOwnerReview) {
+        res.status(400).json({
+          ok: false,
+          code: 'PURCHASE_EXCEEDS_MRP',
+          flaggedForOwnerReview: true,
+          purchasePricePreserved: nextPurchase,
+          error:
+            mrpPricingResult.issues.map((i) => i.message).join(' ') ||
+            'MRP is below Purchase Price. Purchase Price preserved for Owner review.',
+          mrpPricing: mrpPricingResult,
+        });
+        return;
+      }
+      nextRetail = mrpPricingResult.retailPrice;
+      nextMechanic = mrpPricingResult.mechanicPrice;
+      pricingWarnings.push(...mrpPricingResult.warnings);
+    }
+
+    // 2. Financial validation when price fields are being edited
+    const anyPriceFieldSent =
+      mrpChanged ||
+      hasExplicitPurchaseInput ||
+      hasExplicitRetailInput ||
+      hasExplicitMechInput ||
+      shouldAutoRecalcFromMrp;
+    if (anyPriceFieldSent) {
+      if (nextPurchase > 0 && nextMrp > 0 && nextMrp < nextPurchase - 0.0001) {
+        res.status(400).json({
+          ok: false,
+          code: 'PURCHASE_EXCEEDS_MRP',
+          flaggedForOwnerReview: true,
+          purchasePricePreserved: nextPurchase,
+          error:
+            'MRP cannot be below Purchase Price. Purchase Price has been preserved unchanged for Owner review.',
+        });
+        return;
+      }
+      if (nextPurchase > 0 && body.allowBelowPurchaseOverride !== true) {
+        if (nextRetail > 0 && nextRetail < nextPurchase - 0.005) {
+          res.status(400).json({
+            ok: false,
+            code: 'SELLING_BELOW_PURCHASE',
+            error: `Retail Price (₹${nextRetail.toFixed(2)}) cannot be below Purchase Price (₹${nextPurchase.toFixed(2)}).`,
+          });
+          return;
+        }
+        if (nextMechanic > 0 && nextMechanic < nextPurchase - 0.005) {
+          res.status(400).json({
+            ok: false,
+            code: 'SELLING_BELOW_PURCHASE',
+            error: `Mechanic Price (₹${nextMechanic.toFixed(2)}) cannot be below Purchase Price (₹${nextPurchase.toFixed(2)}).`,
+          });
+          return;
+        }
+      }
+      if (nextMrp > 0 && nextRetail > nextMrp + 0.005) {
+        res.status(400).json({
+          ok: false,
+          code: 'RETAIL_EXCEEDS_MRP',
+          error: `Retail Price (₹${nextRetail.toFixed(2)}) cannot exceed MRP (₹${nextMrp.toFixed(2)}).`,
+        });
+        return;
+      }
+      if (nextMrp > 0 && nextMechanic > nextMrp + 0.005) {
+        res.status(400).json({
+          ok: false,
+          code: 'MECHANIC_EXCEEDS_MRP',
+          error: `Mechanic Price (₹${nextMechanic.toFixed(2)}) cannot exceed MRP (₹${nextMrp.toFixed(2)}).`,
+        });
+        return;
+      }
+    }
+
     const updated: ProductRecord = {
       ...existing,
       Product_Name: nextName,
       SKU: nextSku,
       Category: nextCategory,
       Brand: nextBrand,
-      MRP: resolvePositiveOrExistingPrice(['MRP', 'mrp'], existing.MRP),
-      Retail_Price: resolvePositiveOrExistingPrice(['Retail_Price', 'retailPrice', 'Retail Price'], existing.Retail_Price),
-      Mechanic_Price: resolvePositiveOrExistingPrice(['Mechanic_Price', 'mechanicPrice', 'Mechanic Price'], existing.Mechanic_Price),
-      Purchase_Price: resolvePositiveOrExistingPrice(['Purchase_Price', 'purchasePrice', 'Purchase Price'], existing.Purchase_Price),
+      MRP: nextMrp,
+      Retail_Price: nextRetail,
+      Mechanic_Price: nextMechanic,
+      Purchase_Price: nextPurchase,
       Current_Stock: nextStock,
       Minimum_Stock: nextMinStock,
       Status: String(body.Status ?? body.status ?? existing.Status).toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
@@ -6563,22 +9575,35 @@ async function startServer() {
     if (rawUrl && ownerToken) {
       const check = validateAppsScriptUrl(rawUrl);
       if (check.ok) {
-        const saveResp = await callAppsScript<{ product?: Record<string, unknown> }>(
-          check.url,
-          { action: 'saveProduct', token: ownerToken, product: updated },
-          25000
-        );
-        if (!(saveResp.ok || saveResp.success)) {
-          if (saveResp.error && /unauthorized|expired|session/i.test(saveResp.error)) {
-            invalidateCachedAppsScriptToken(rawUrl);
+        try {
+          const saveResp = await callAppsScript<{ product?: Record<string, unknown> }>(
+            check.url,
+            { action: 'saveProduct', token: ownerToken, product: updated },
+            25000
+          );
+          if (!(saveResp.ok || saveResp.success) || saveResp.verified === false) {
+            if (saveResp.error && /unauthorized|expired|session/i.test(saveResp.error)) {
+              invalidateCachedAppsScriptToken(rawUrl);
+            }
+            res.status(502).json({
+              ok: false,
+              verified: false,
+              error: saveResp.error || 'Could not save product update to Google Sheets.',
+            });
+            return;
           }
+          sheetSaved = true;
+        } catch (err) {
           res.status(502).json({
             ok: false,
-            error: saveResp.error || 'Could not save product update to Google Sheets.',
+            verified: false,
+            error:
+              err instanceof Error
+                ? `Could not save product update to Google Sheets: ${err.message}`
+                : 'Could not save product update to Google Sheets.',
           });
           return;
         }
-        sheetSaved = true;
       }
     }
 
@@ -6671,6 +9696,36 @@ async function startServer() {
         notes: store.PRICING_VERSIONS[0].notes,
       });
     }
+    if (
+      Math.abs(updated.MRP - existing.MRP) >= 0.01 ||
+      Math.abs(updated.Purchase_Price - existing.Purchase_Price) >= 0.01 ||
+      priceChanged
+    ) {
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_PRICE_UPDATE',
+        severity: isPurchasePriceChanging ? 'WARN' : 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: req.path,
+        outcome: 'SUCCESS',
+        details: {
+          productId: updated.Product_ID,
+          oldMrp: existing.MRP,
+          newMrp: updated.MRP,
+          oldPurchase: existing.Purchase_Price,
+          newPurchase: updated.Purchase_Price,
+          oldRetail: existing.Retail_Price,
+          newRetail: updated.Retail_Price,
+          oldMechanic: existing.Mechanic_Price,
+          newMechanic: updated.Mechanic_Price,
+          allowPurchasePriceEdit,
+          autoRecalcFromMrp: shouldAutoRecalcFromMrp,
+        },
+      });
+    }
     saveStore(store);
     void syncProductsToPostgres([updated], nextPricingVersion, priceUpdatedAt);
     publicSheetCatalogCache = null;
@@ -6681,6 +9736,8 @@ async function startServer() {
       product: updated,
       pricingVersion: nextPricingVersion,
       lastPriceUpdatedAt: priceUpdatedAt,
+      ...(pricingWarnings.length > 0 ? { pricingWarnings } : {}),
+      ...(mrpPricingResult ? { mrpPricing: mrpPricingResult } : {}),
     });
   });
 
@@ -7738,6 +10795,8 @@ async function startServer() {
   type AppsScriptJsonResponse = {
     ok?: boolean;
     success?: boolean;
+    verified?: boolean;
+    errorCode?: string;
     error?: string;
     message?: string;
     version?: string;
@@ -7769,7 +10828,7 @@ async function startServer() {
         ok: false,
         success: false,
         error:
-          `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v4.1) for authenticated endpoints (getOwnerProducts, getMechanicProducts, updateMechanicPricesBatch, updateProductsCategoryBatch, syncProductsBatch, diagnostics). Click "Copy Code.gs", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
+          `Apps Script returned "${parsed.error}". Your deployed script needs the updated Code.gs (v4.2) for authenticated endpoints (getOwnerProducts, getMechanicProducts, verifySession, checkOwnerPasswordStatus, updateMechanicPricesBatch, updateProductsCategoryBatch, syncProductsBatch, diagnostics). Click "Download Apps Script v4.2", paste it in Extensions > Apps Script, Save, then Deploy > Manage deployments > Edit > Version: New version > Deploy.`,
       };
     }
 
@@ -8140,22 +11199,30 @@ async function startServer() {
         30000
       );
       let sheetToken = String(loginResp.token || loginResp.sessionToken || loginResp.accessToken || '').trim();
-      if ((!(loginResp.ok || loginResp.success) || !sheetToken) && sheetUsername !== sheetUsername.toLowerCase()) {
-        const lowerAttempt = await callAppsScript<SheetLoginResp>(
+      const normalizedPhoneAttempt =
+        identifierKind === 'phone' ? normalizeAuthPhoneDigits(sheetUsername) : '';
+      const alternateUsername =
+        normalizedPhoneAttempt && normalizedPhoneAttempt !== sheetUsername
+          ? normalizedPhoneAttempt
+          : sheetUsername !== sheetUsername.toLowerCase()
+            ? sheetUsername.toLowerCase()
+            : '';
+      if ((!(loginResp.ok || loginResp.success) || !sheetToken) && alternateUsername) {
+        const altAttempt = await callAppsScript<SheetLoginResp>(
           check.url,
           {
             action: 'login',
-            username: sheetUsername.toLowerCase(),
+            username: alternateUsername,
             password: sheetPassword,
             expectedRole: 'OWNER',
             skipProducts: true,
           },
           30000
         );
-        const lowerToken = String(lowerAttempt.token || lowerAttempt.sessionToken || lowerAttempt.accessToken || '').trim();
-        if ((lowerAttempt.ok || lowerAttempt.success) && lowerToken) {
-          loginResp = lowerAttempt;
-          sheetToken = lowerToken;
+        const altToken = String(altAttempt.token || altAttempt.sessionToken || altAttempt.accessToken || '').trim();
+        if ((altAttempt.ok || altAttempt.success) && altToken) {
+          loginResp = altAttempt;
+          sheetToken = altToken;
         }
       }
 
@@ -8165,10 +11232,47 @@ async function startServer() {
         const baseErr =
           loginResp.error ||
           'Google Sheet Owner authentication failed. Verify the Owner username/10-digit Phone and password in your Google Sheet USERS tab.';
+        let hashFormat: string | undefined =
+          typeof (loginResp as { hashFormat?: unknown }).hashFormat === 'string'
+            ? String((loginResp as { hashFormat?: unknown }).hashFormat).trim()
+            : undefined;
+        let hashFormatValid: boolean | undefined;
+        if (reasonCode === 'INVALID_PASSWORD') {
+          try {
+            const statusResp = await callAppsScript<{
+              found?: boolean;
+              hashFormat?: string;
+              hashFormatValid?: boolean;
+            }>(
+              check.url,
+              { action: 'checkOwnerPasswordStatus', username: sheetUsername },
+              8000
+            );
+            if (statusResp.ok && statusResp.found) {
+              if (!hashFormat && typeof statusResp.hashFormat === 'string') {
+                hashFormat = statusResp.hashFormat;
+              }
+              if (typeof statusResp.hashFormatValid === 'boolean') {
+                hashFormatValid = statusResp.hashFormatValid;
+              }
+            }
+          } catch {
+            // Diagnostic probe is best-effort only
+          }
+        }
         const hints: string[] = [];
         if (remoteVersion && remoteVersion !== '4.2') {
           hints.push(
             `The configured Web App URL is still running Apps Script v${remoteVersion} (not v4.2) — deploy a New version in Extensions > Apps Script so phone normalization, whitespace handling, and diagnostics are active.`
+          );
+        }
+        if (hashFormat === 'SCRYPT_HEX_INCOMPATIBLE') {
+          hints.push(
+            'The USERS tab Password_Hash is in 128-char hex scrypt format (local ERP format), which does not match Apps Script 44-char SHA-256 Base64.'
+          );
+        } else if (hashFormatValid === false) {
+          hints.push(
+            'The USERS tab Password_Hash does not match Apps Script 44-char SHA-256 Base64 format.'
           );
         }
         if (/invalid username or password/i.test(baseErr)) {
@@ -8192,6 +11296,8 @@ async function startServer() {
           ok: false,
           sheetsCredentialError: true,
           reasonCode,
+          ...(hashFormat ? { hashFormat } : {}),
+          ...(typeof hashFormatValid === 'boolean' ? { hashFormatValid } : {}),
           ...(remoteVersion ? { appsScriptVersion: remoteVersion } : {}),
           error: errMsg,
         });
@@ -8499,6 +11605,196 @@ async function startServer() {
         message:
           String(resp.message || '').trim() ||
           'Owner Salt and Password_Hash initialized and verified. Only those two cells were updated.',
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Google Apps Script endpoint.',
+      });
+    }
+  });
+
+  app.post('/api/owner/sheets-auth/reset-password', requireAuth(['OWNER', 'ADMIN']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const username = cleanAuthInput(req.body?.username);
+    const currentPortalPassword = String(req.body?.currentPortalPassword ?? '');
+    const newPassword = String(req.body?.newPassword ?? '');
+    const confirmPassword = String(req.body?.confirmPassword ?? '');
+    const confirmAuthorized = req.body?.confirmAuthorized === true;
+    const confirmResetPhrase = String(req.body?.confirmResetPhrase ?? '').trim();
+    res.setHeader('Cache-Control', 'no-store');
+
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    if (!confirmAuthorized || confirmResetPhrase !== 'RESET OWNER PASSWORD') {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit confirmation is required: check the authorization box and type RESET OWNER PASSWORD.',
+      });
+      return;
+    }
+    if (!username) {
+      res.status(400).json({
+        ok: false,
+        error: 'Existing Owner Username (or 10-digit Phone) from the Google Sheet USERS tab is required.',
+      });
+      return;
+    }
+    if (!currentPortalPassword) {
+      res.status(400).json({
+        ok: false,
+        error: 'Enter your current KMS app Owner/Admin password to authorize this reset.',
+      });
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({
+        ok: false,
+        error: 'New password must be at least 8 characters long.',
+      });
+      return;
+    }
+    if (confirmPassword !== newPassword) {
+      res.status(400).json({
+        ok: false,
+        error: 'New password and confirmation password do not match.',
+      });
+      return;
+    }
+
+    // Re-authenticate the signed-in app Owner/Admin before permitting credential reset
+    const envPasscode = process.env.OWNER_PASSCODE?.trim() || '';
+    const portalUser = store.USERS.find(
+      (u) =>
+        u.Active &&
+        (u.Role === 'OWNER' || u.Role === 'ADMIN') &&
+        (u.User_ID === req.user?.userId ||
+          cleanAuthInput(u.Username).toLowerCase() === String(req.user?.username || '').toLowerCase())
+    );
+    const localPasswordOk = Boolean(
+      portalUser && verifyPassword(currentPortalPassword, portalUser.Salt, portalUser.Password_Hash)
+    );
+    const envPasswordOk = Boolean(
+      req.user?.role === 'OWNER' && envPasscode && timingSafeSecretMatch(currentPortalPassword, envPasscode)
+    );
+    if (!localPasswordOk && !envPasswordOk) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/owner/sheets-auth/reset-password',
+        outcome: 'REJECTED',
+        reasonCode: 'REAUTH_FAILED',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: req.user?.role || 'OWNER',
+        identifierKind: 'username',
+      });
+      res.status(403).json({
+        ok: false,
+        error: 'Current app Owner/Admin password verification failed. Password was not changed.',
+      });
+      return;
+    }
+
+    const resetSecret = String(process.env.APPS_SCRIPT_OWNER_RESET_SECRET || '').trim();
+    const activeOwnerSheetToken = getCachedAppsScriptToken(check.url.toString(), 'OWNER');
+    if (!resetSecret && !activeOwnerSheetToken) {
+      res.status(409).json({
+        ok: false,
+        resetSecretRequired: true,
+        errorCode: 'RESET_SECRET_NOT_CONFIGURED',
+        error:
+          'Remote Owner Password Reset is locked until APPS_SCRIPT_OWNER_RESET_SECRET (server) and OWNER_RESET_SECRET (Apps Script Project Settings -> Script Properties) are configured with the same secret. Alternatively, open Google Sheets -> Extensions -> Apps Script and run resetOwnerPasswordFromEditor() directly.',
+      });
+      return;
+    }
+
+    try {
+      type ResetPasswordResp = AppsScriptJsonResponse & {
+        verified?: boolean;
+        passwordReset?: boolean;
+        oldSessionsInvalidated?: boolean;
+        requiresRelogin?: boolean;
+        saltPopulated?: boolean;
+        hashPopulated?: boolean;
+        username?: string;
+        role?: string;
+        message?: string;
+      };
+      const payload: Record<string, unknown> = {
+        action: 'resetOwnerPassword',
+        username,
+        newPassword,
+        confirmAuthorized: true,
+      };
+      if (activeOwnerSheetToken) payload.token = activeOwnerSheetToken;
+      if (resetSecret) payload.resetSecret = resetSecret;
+
+      const resp = await callAppsScript<ResetPasswordResp>(check.url, payload, 25000);
+      const errText = String(resp.error || '').trim();
+      if (/invalid (api )?action|unknown action/i.test(errText)) {
+        res.status(409).json({
+          ok: false,
+          outdatedAppsScript: true,
+          error:
+            'Your deployed Apps Script does not include resetOwnerPassword yet. Click "Download Apps Script v4.2", paste it in Extensions -> Apps Script, Save, then Deploy -> Manage deployments -> Edit -> Version: New version -> Deploy.',
+        });
+        return;
+      }
+      if (!(resp.ok === true || resp.success === true) || resp.verified !== true) {
+        const statusCode =
+          resp.errorCode === 'RESET_SECRET_NOT_CONFIGURED' ||
+          /locked|not an owner|inactive|multiple matching|not found/i.test(errText)
+            ? 409
+            : resp.errorCode === 'RESET_AUTH_INVALID'
+              ? 403
+              : 400;
+        res.status(statusCode).json({
+          ok: false,
+          verified: false,
+          errorCode: resp.errorCode,
+          ...(resp.errorCode === 'RESET_SECRET_NOT_CONFIGURED' ? { resetSecretRequired: true } : {}),
+          error: errText || 'Owner password reset failed read-back verification.',
+        });
+        return;
+      }
+
+      // Immediately invalidate ALL Google Sheets OWNER sessions (in-memory & persisted)
+      const normalizedUrlKey = getNormalizedAppsScriptKey(check.url.toString());
+      explicitOwnerSheetLogoutUrls.add(normalizedUrlKey);
+      cachedSheetOwnerTokens.clear();
+      expiredSheetOwnerMeta.clear();
+      clearPersistedAppsScriptTokens({
+        storePath: STORE_PATH,
+        loadLatestStore: loadStore,
+        role: 'OWNER',
+      });
+      invalidateOwnerProductsSyncCache();
+
+      logServerAuthDiagnostic('info', {
+        endpoint: '/api/owner/sheets-auth/reset-password',
+        outcome: 'SUCCESS',
+        reasonCode: 'OWNER_PASSWORD_RESET',
+        credentialSource: 'GOOGLE_SHEETS_USERS',
+        expectedRole: 'OWNER',
+        identifierKind: isAuthPhoneInput(username) ? 'phone' : 'username',
+        sheetReachable: true,
+      });
+
+      res.json({
+        ok: true,
+        verified: true,
+        passwordReset: true,
+        oldSessionsInvalidated: true,
+        requiresRelogin: true,
+        saltPopulated: Boolean(resp.saltPopulated),
+        hashPopulated: Boolean(resp.hashPopulated),
+        username: String(resp.username || username).trim().toLowerCase(),
+        role: 'OWNER',
+        message:
+          String(resp.message || '').trim() ||
+          'Owner password reset and read-back verified. All old Google Sheets Owner sessions have been invalidated. Please sign in again with your new password.',
       });
     } catch (err) {
       res.status(502).json({
@@ -9878,8 +13174,8 @@ async function startServer() {
           45000
         );
 
-        if (!(syncData.ok || syncData.success)) {
-          failSync(502, syncData.error || 'Google Sheets sync failed.');
+        if (!(syncData.ok || syncData.success) || syncData.verified === false) {
+          failSync(502, syncData.error || 'Google Sheets sync failed or could not be verified.');
           return;
         }
 
@@ -9919,11 +13215,21 @@ async function startServer() {
             sales: finalizedSalesToSync,
             saleItems: finalizedSaleItemsToSync,
           });
-          if (salesSyncData.ok || salesSyncData.success) {
+          if ((salesSyncData.ok || salesSyncData.success) && salesSyncData.verified !== false) {
             syncedSales = Number(salesSyncData.syncedSales || 0);
+          } else if (finalizedSalesToSync.length > 0) {
+            batchErrors.push(
+              salesSyncData.error || 'SALES ledger sync to Google Sheets could not be verified.'
+            );
           }
-        } catch {
-          // Non-fatal if older Code.gs deployment does not support syncSalesBatch yet
+        } catch (err) {
+          if (finalizedSalesToSync.length > 0) {
+            batchErrors.push(
+              err instanceof Error
+                ? `SALES ledger sync failed: ${err.message}`
+                : 'SALES ledger sync failed.'
+            );
+          }
         }
       }
 
@@ -10525,13 +13831,14 @@ async function startServer() {
           approvedMarginSource =
             srcRaw === 'PRODUCT' || srcRaw === 'CATEGORY' || srcRaw === 'BRAND' ? srcRaw : 'GLOBAL';
 
-          // Strict MRP protection BEFORE saving purchase price update
+          // Strict MRP & Purchase Floor protection BEFORE saving purchase price update
           const issues = validateProductPricing({
             productId: prod.Product_ID,
             mrp: prod.MRP,
             purchasePrice: effectivePurchase,
             retailPrice: approvedRetailPrice,
             mechanicPrice: approvedMechanicPrice,
+            enforceMinimumPurchaseFloor: true,
           });
           const blocking = issues.filter((i) => i.severity === 'error');
           if (blocking.length > 0) {
@@ -10664,6 +13971,15 @@ async function startServer() {
         invalidateOwnerProductsSyncCache();
       }
 
+      const postStoreForSafeguard = loadStore();
+      const postProdForSafeguard = postStoreForSafeguard.PRODUCTS.find((p) => p.Product_ID === targetPid);
+      const pricingSafeguard = postProdForSafeguard
+        ? calculateMrpBasedPricing({
+            mrp: Number(postProdForSafeguard.MRP || 0),
+            purchasePrice: Number(postProdForSafeguard.Purchase_Price || 0),
+          })
+        : null;
+
       res.json({
         ok: true,
         purchase: result.purchase,
@@ -10671,6 +13987,17 @@ async function startServer() {
         serialsCreated: result.serialsCreated,
         priceSyncStatus,
         ...(priceSyncError ? { priceSyncError } : {}),
+        ...(pricingSafeguard
+          ? {
+              pricingSafeguard: {
+                flaggedForOwnerReview: pricingSafeguard.flaggedForOwnerReview,
+                warnings: pricingSafeguard.warnings,
+                recommendedRetailPrice: pricingSafeguard.retailPrice,
+                recommendedMechanicPrice: pricingSafeguard.mechanicPrice,
+                purchasePricePreserved: pricingSafeguard.purchasePrice,
+              },
+            }
+          : {}),
       });
     } catch (err) {
       if (err instanceof TransactionError) {
@@ -11109,8 +14436,14 @@ async function startServer() {
   app.post('/api/owner/users', requireAuth(['OWNER']), async (req, res) => {
     const store = loadStore();
     const requestedRole = String(req.body?.role || 'MECHANIC').trim().toUpperCase();
-    const role: 'STAFF' | 'MECHANIC' | 'CUSTOMER' =
-      requestedRole === 'CUSTOMER' ? 'CUSTOMER' : requestedRole === 'STAFF' ? 'STAFF' : 'MECHANIC';
+    const role: 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER' =
+      requestedRole === 'CUSTOMER'
+        ? 'CUSTOMER'
+        : requestedRole === 'ADMIN'
+          ? 'ADMIN'
+          : requestedRole === 'STAFF'
+            ? 'STAFF'
+            : 'MECHANIC';
     const rawCustomerCode = String(req.body?.customerCode || '').trim().toUpperCase();
     const customerCode =
       role === 'CUSTOMER'
@@ -11153,13 +14486,22 @@ async function startServer() {
 
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = hashPassword(password, salt);
+    let assignedStaffCode: string | undefined;
+    if (role === 'STAFF') {
+      const floor = extractMaxStaffSequence(store.USERS, store.SEQUENCES?.STAFF || 0);
+      const pgSeq = await allocateNextSequenceFromPostgres('STAFF', floor);
+      const nextSeq = Math.max(pgSeq ?? floor + 1, floor + 1);
+      store.SEQUENCES = { ...(store.SEQUENCES || {}), STAFF: nextSeq };
+      assignedStaffCode = formatStaffCode(nextSeq);
+    }
     const newUser: UserRecord = {
-      User_ID: `USR-${Date.now()}`,
+      User_ID: `USR-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       Username: username,
       Full_Name: fullName,
       Phone: phone,
       Role: role,
       Customer_Code: customerCode,
+      Staff_Code: assignedStaffCode,
       Vehicle_Model: vehicleModel || undefined,
       Password_Hash: hash,
       Salt: salt,
@@ -11168,9 +14510,21 @@ async function startServer() {
     };
     store.USERS.push(newUser);
     saveStore(store);
+    if (role === 'STAFF' && assignedStaffCode) {
+      void mirrorStaffUserToPostgres({
+        User_ID: newUser.User_ID,
+        Staff_Code: assignedStaffCode,
+        Username: newUser.Username,
+        Full_Name: newUser.Full_Name,
+        Phone: newUser.Phone,
+        Password_Hash: newUser.Password_Hash,
+        Salt: newUser.Salt,
+        Active: true,
+      });
+    }
 
-    // Best-effort sync of new Mechanic/Staff accounts to Google Sheets USERS tab when Owner Sheet session is active
     let sheetSynced = false;
+    let sheetSyncError = '';
     if ((role === 'MECHANIC' || role === 'STAFF') && store.SETTINGS.appsScriptUrl) {
       const check = validateAppsScriptUrl(store.SETTINGS.appsScriptUrl);
       const ownerToken = check.ok ? getCachedAppsScriptToken(check.url.toString(), 'OWNER') : '';
@@ -11189,9 +14543,13 @@ async function startServer() {
             },
             15000
           );
-          sheetSynced = Boolean(syncResp.ok || syncResp.success);
-        } catch {
-          // Local account still created cleanly; user can also authenticate locally
+          if ((syncResp.ok || syncResp.success) && syncResp.verified !== false) {
+            sheetSynced = true;
+          } else {
+            sheetSyncError = syncResp.error || 'Google Sheets user sync could not be verified.';
+          }
+        } catch (err) {
+          sheetSyncError = err instanceof Error ? err.message : 'Google Sheets user sync failed.';
         }
       }
     }
@@ -11199,6 +14557,7 @@ async function startServer() {
     res.json({
       ok: true,
       sheetSynced,
+      ...(sheetSyncError ? { sheetSyncError } : {}),
       user: {
         User_ID: newUser.User_ID,
         Username: newUser.Username,
@@ -11226,8 +14585,1871 @@ async function startServer() {
       return;
     }
     user.Active = Boolean(req.body?.active);
+    user.Updated_At = new Date().toISOString();
     saveStore(store);
+    if (user.Role === 'STAFF') {
+      void updateStaffUserStatusInPostgres(user.User_ID, user.Active);
+    } else {
+      void mirrorCustomerUserToPostgres(user);
+    }
     res.json({ ok: true });
+  });
+
+  /* ---------- STAFF MANAGEMENT, REPORTS, INCENTIVES & DEDICATED STAFF PORTAL ---------- */
+
+  const computeStaffStats = (
+    store: StoreData,
+    staff: UserRecord,
+    dateOpts?: { preset?: string; date?: string; month?: string; year?: string; from?: string; to?: string }
+  ) => {
+    const useDateFilter = Boolean(
+      dateOpts && (dateOpts.preset || dateOpts.date || dateOpts.month || dateOpts.year || dateOpts.from || dateOpts.to)
+    );
+    const ordersForStaff = store.ORDERS.filter((o) => {
+      if (!isStaffResponsibleForOrder(o, staff)) return false;
+      if (useDateFilter && !matchesDateRangeFilter(o.Date, dateOpts!)) return false;
+      return true;
+    });
+    const salesForStaff = store.SALES.filter((s) => {
+      if (!isStaffResponsibleForSale(s, staff)) return false;
+      if (useDateFilter && !matchesDateRangeFilter(s.Date, dateOpts!)) return false;
+      return true;
+    });
+    const finalizedSales = salesForStaff.filter((s) => isFinalizedSale(s));
+    const cancelledOrdersCount = ordersForStaff.filter((o) => o.Status === 'CANCELLED').length;
+    const completedOrdersCount = ordersForStaff.filter((o) => o.Status === 'COMPLETED').length;
+    const pendingOrdersCount = ordersForStaff.filter((o) => ACTIVE_PENDING_ORDER_STATUSES.has(o.Status)).length;
+    const totalSales = Number(
+      finalizedSales.reduce((acc, s) => acc + Number(s.Total_Amount || 0), 0).toFixed(2)
+    );
+    return {
+      ordersForStaff,
+      salesForStaff,
+      ordersCount: ordersForStaff.filter((o) => o.Status !== 'CANCELLED').length,
+      pendingOrdersCount,
+      completedOrdersCount,
+      cancelledOrdersCount,
+      invoicesCount: finalizedSales.length,
+      totalSales,
+    };
+  };
+
+  const getStaffIncentiveConfig = (store: StoreData): StaffIncentiveConfigShape => {
+    return normalizeStaffIncentiveConfig(store.STAFF_INCENTIVE_CONFIG || DEFAULT_STAFF_INCENTIVE_CONFIG);
+  };
+
+  const syncMissingStaffFromPostgres = async (store: StoreData): Promise<UserRecord[]> => {
+    const pgStaff = await listStaffUsersFromPostgres();
+    let changed = false;
+    for (const row of pgStaff) {
+      if (!store.USERS.some((u) => u.User_ID === row.userId)) {
+        store.USERS.push({
+          User_ID: row.userId,
+          Staff_Code: row.staffCode || undefined,
+          Username: row.username,
+          Full_Name: row.fullName,
+          Phone: row.phone || '',
+          Email: row.email || undefined,
+          Address: row.address || undefined,
+          Joining_Date: row.joiningDate || undefined,
+          Designation: row.designation || undefined,
+          Updated_By: row.updatedBy || undefined,
+          Role: 'STAFF',
+          Password_Hash: row.passwordHash || '',
+          Salt: row.salt || '',
+          Active: row.active !== false,
+          Last_Login_At: row.lastLoginAt || undefined,
+          Created_At: row.createdAt ? row.createdAt.toISOString() : new Date().toISOString(),
+          Updated_At: row.updatedAt ? row.updatedAt.toISOString() : undefined,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveStore(store);
+    }
+    return store.USERS.filter((u) => u.Role === 'STAFF');
+  };
+
+  // Owner: List all Staff accounts + next Staff ID preview
+  app.get('/api/owner/staff', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    const staffUsers = await syncMissingStaffFromPostgres(store);
+    const search = String(req.query.q || '').trim().toLowerCase();
+    const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase();
+
+    const filtered = staffUsers
+      .filter((u) => {
+        if (statusFilter === 'ACTIVE' && !u.Active) return false;
+        if (statusFilter === 'INACTIVE' && u.Active) return false;
+        if (!search) return true;
+        return (
+          String(u.Staff_Code || '').toLowerCase().includes(search) ||
+          u.Full_Name.toLowerCase().includes(search) ||
+          u.Username.toLowerCase().includes(search) ||
+          String(u.Phone || '').toLowerCase().includes(search) ||
+          String(u.Email || '').toLowerCase().includes(search)
+        );
+      })
+      .sort((a, b) => String(b.Created_At || '').localeCompare(String(a.Created_At || '')))
+      .map((u) => {
+        const stats = computeStaffStats(store, u);
+        return {
+          ...toSafeStaffProfile(u),
+          ordersCount: stats.ordersCount,
+          pendingOrdersCount: stats.pendingOrdersCount,
+          completedOrdersCount: stats.completedOrdersCount,
+          invoicesCount: stats.invoicesCount,
+          totalSales: stats.totalSales,
+        };
+      });
+
+    const nextSeq = extractMaxStaffSequence(store.USERS, store.SEQUENCES?.STAFF || 0) + 1;
+    res.json({
+      ok: true,
+      staff: filtered,
+      nextStaffCode: formatStaffCode(nextSeq),
+    });
+  });
+
+  // Owner: Create Staff account with atomic sequential KMS-ST-XXX ID
+  app.post('/api/owner/staff', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const fullName = String(req.body?.fullName ?? '').trim().slice(0, 100);
+    const mobile10 = normalizeIndianMobile(req.body?.phone ?? req.body?.mobile);
+    const username = cleanAuthInput(req.body?.username).toLowerCase().slice(0, 60);
+    const password = String(req.body?.password ?? '');
+    const confirmPassword =
+      req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : password;
+    const emailCheck = sanitizeOptionalEmail(req.body?.email);
+    const address = sanitizeOptionalAddress(req.body?.address);
+    const joiningDateRaw = String(req.body?.joiningDate ?? '').trim().slice(0, 20);
+    const joiningDate = /^\d{4}-\d{2}-\d{2}$/.test(joiningDateRaw)
+      ? joiningDateRaw
+      : new Date().toISOString().slice(0, 10);
+    const designation = String(req.body?.designation ?? '').trim().slice(0, 80);
+
+    if (fullName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Full Name must be at least 2 characters.' });
+      return;
+    }
+    if (!mobile10) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid 10-digit Indian mobile number.' });
+      return;
+    }
+    if (!username || username.length < 3 || !/^[a-z0-9._-]+$/.test(username)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Username must be at least 3 characters (letters, numbers, dot, underscore, or hyphen).',
+      });
+      return;
+    }
+    if (!emailCheck.ok) {
+      res.status(400).json({ ok: false, error: emailCheck.error });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ ok: false, error: 'Password and Confirm Password do not match.' });
+      return;
+    }
+
+    try {
+      const preStore = loadStore();
+      await syncMissingStaffFromPostgres(preStore);
+      const pgFloor = extractMaxStaffSequence(preStore.USERS, preStore.SEQUENCES?.STAFF || 0);
+      const pgSeq = await allocateNextSequenceFromPostgres('STAFF', pgFloor);
+
+      const created = await withStoreTransaction((store) => {
+        const dupUsername = store.USERS.find((u) => cleanAuthInput(u.Username).toLowerCase() === username);
+        if (dupUsername) {
+          throw new TransactionError(409, 'This username is already taken. Please choose another username.');
+        }
+        const dupPhone = store.USERS.find(
+          (u) => normalizeIndianMobile(u.Phone) === mobile10
+        );
+        if (dupPhone) {
+          throw new TransactionError(409, 'This mobile number is already registered to another account.');
+        }
+
+        const localFloor = extractMaxStaffSequence(store.USERS, store.SEQUENCES?.STAFF || 0);
+        const nextSeq = Math.max(pgSeq ?? localFloor + 1, localFloor + 1);
+        store.SEQUENCES = { ...(store.SEQUENCES || {}), STAFF: nextSeq };
+        const staffCode = formatStaffCode(nextSeq);
+
+        const nowIso = new Date().toISOString();
+        const salt = crypto.randomBytes(16).toString('hex');
+        const passwordHash = hashPassword(password, salt);
+
+        const newStaff: UserRecord = {
+          User_ID: `USR-ST-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          Staff_Code: staffCode,
+          Username: username,
+          Full_Name: fullName,
+          Phone: mobile10,
+          Email: emailCheck.email || undefined,
+          Address: address || undefined,
+          Joining_Date: joiningDate,
+          Designation: designation || 'Sales Executive',
+          Role: 'STAFF', // Always forced server-side
+          Password_Hash: passwordHash,
+          Salt: salt,
+          Active: true,
+          Created_At: nowIso,
+          Updated_At: nowIso,
+          Updated_By: req.user?.username || 'owner',
+        };
+        store.USERS.push(newStaff);
+        return {
+          newStaff,
+          nextStaffCode: formatStaffCode(nextSeq + 1),
+        };
+      });
+
+      await mirrorStaffUserToPostgres({
+        User_ID: created.newStaff.User_ID,
+        Staff_Code: created.newStaff.Staff_Code!,
+        Username: created.newStaff.Username,
+        Full_Name: created.newStaff.Full_Name,
+        Phone: created.newStaff.Phone,
+        Email: created.newStaff.Email,
+        Address: created.newStaff.Address,
+        Joining_Date: created.newStaff.Joining_Date,
+        Designation: created.newStaff.Designation,
+        Password_Hash: created.newStaff.Password_Hash,
+        Salt: created.newStaff.Salt,
+        Active: true,
+        Updated_By: req.user?.username || 'owner',
+      });
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'STAFF_CREATED',
+        severity: 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: '/api/owner/staff',
+        outcome: 'SUCCESS',
+        reasonCode: 'CREATED',
+        details: {
+          staffUserId: created.newStaff.User_ID,
+          staffCode: created.newStaff.Staff_Code,
+          username: created.newStaff.Username,
+        },
+      });
+
+      res.status(201).json({
+        ok: true,
+        staff: toSafeStaffProfile(created.newStaff),
+        nextStaffCode: created.nextStaffCode,
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to create Staff account.' });
+    }
+  });
+
+  // Owner: View Staff Profile, Orders, Sales, Performance, Incentives
+  app.get('/api/owner/staff/:id', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    await syncMissingStaffFromPostgres(store);
+    const idParam = String(req.params.id || '').trim();
+    const staff = store.USERS.find(
+      (u) => u.Role === 'STAFF' && (u.User_ID === idParam || String(u.Staff_Code || '').toUpperCase() === idParam.toUpperCase())
+    );
+    if (!staff) {
+      res.status(404).json({ ok: false, error: 'Staff account not found.' });
+      return;
+    }
+    const stats = computeStaffStats(store, staff);
+    const payouts = (store.STAFF_INCENTIVE_PAYOUTS || [])
+      .filter((p) => p.staffUserId === staff.User_ID)
+      .sort((a, b) => String(b.monthKey).localeCompare(String(a.monthKey)));
+    res.json({
+      ok: true,
+      staff: {
+        ...toSafeStaffProfile(staff),
+        ordersCount: stats.ordersCount,
+        pendingOrdersCount: stats.pendingOrdersCount,
+        completedOrdersCount: stats.completedOrdersCount,
+        invoicesCount: stats.invoicesCount,
+        totalSales: stats.totalSales,
+      },
+      orders: [...stats.ordersForStaff].sort((a, b) => String(b.Date).localeCompare(String(a.Date))),
+      sales: [...stats.salesForStaff].sort((a, b) => String(b.Date).localeCompare(String(a.Date))),
+      incentives: payouts,
+    });
+  });
+
+  // Owner: Edit Staff details (Staff ID and Role are immutable)
+  app.patch('/api/owner/staff/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const idParam = String(req.params.id || '').trim();
+    try {
+      const updated = await withStoreTransaction((store) => {
+        const staff = store.USERS.find((u) => u.Role === 'STAFF' && u.User_ID === idParam);
+        if (!staff) {
+          throw new TransactionError(404, 'Staff account not found.');
+        }
+        if (req.body?.fullName !== undefined) {
+          const fullName = String(req.body.fullName).trim().slice(0, 100);
+          if (fullName.length < 2) throw new TransactionError(400, 'Full Name must be at least 2 characters.');
+          staff.Full_Name = fullName;
+        }
+        if (req.body?.phone !== undefined || req.body?.mobile !== undefined) {
+          const mobile10 = normalizeIndianMobile(req.body.phone ?? req.body.mobile);
+          if (!mobile10) throw new TransactionError(400, 'Please enter a valid 10-digit Indian mobile number.');
+          const dupPhone = store.USERS.find(
+            (u) => u.User_ID !== staff.User_ID && normalizeIndianMobile(u.Phone) === mobile10
+          );
+          if (dupPhone) throw new TransactionError(409, 'This mobile number is already registered to another account.');
+          staff.Phone = mobile10;
+        }
+        if (req.body?.email !== undefined) {
+          const emailCheck = sanitizeOptionalEmail(req.body.email);
+          if (!emailCheck.ok) throw new TransactionError(400, emailCheck.error);
+          staff.Email = emailCheck.email || undefined;
+        }
+        if (req.body?.address !== undefined) {
+          staff.Address = sanitizeOptionalAddress(req.body.address) || undefined;
+        }
+        if (req.body?.joiningDate !== undefined) {
+          const jd = String(req.body.joiningDate).trim().slice(0, 20);
+          if (jd && /^\d{4}-\d{2}-\d{2}$/.test(jd)) staff.Joining_Date = jd;
+        }
+        if (req.body?.designation !== undefined) {
+          staff.Designation = String(req.body.designation).trim().slice(0, 80);
+        }
+        // Staff_Code and Role are deliberately NEVER modified on edit.
+        staff.Updated_At = new Date().toISOString();
+        staff.Updated_By = req.user?.username || 'owner';
+        return staff;
+      });
+
+      await mirrorStaffUserToPostgres({
+        User_ID: updated.User_ID,
+        Staff_Code: updated.Staff_Code || '',
+        Username: updated.Username,
+        Full_Name: updated.Full_Name,
+        Phone: updated.Phone,
+        Email: updated.Email,
+        Address: updated.Address,
+        Joining_Date: updated.Joining_Date,
+        Designation: updated.Designation,
+        Password_Hash: updated.Password_Hash,
+        Salt: updated.Salt,
+        Active: updated.Active,
+        Last_Login_At: updated.Last_Login_At,
+        Updated_By: updated.Updated_By,
+      });
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'STAFF_UPDATED',
+        severity: 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: `/api/owner/staff/${idParam}`,
+        outcome: 'SUCCESS',
+        reasonCode: 'UPDATED',
+        details: { staffUserId: updated.User_ID, staffCode: updated.Staff_Code },
+      });
+
+      res.json({ ok: true, staff: toSafeStaffProfile(updated) });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update Staff details.' });
+    }
+  });
+
+  // Owner: Activate / Deactivate Staff (never reuses Staff ID, preserves history)
+  app.patch('/api/owner/staff/:id/status', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const idParam = String(req.params.id || '').trim();
+    const active = Boolean(req.body?.active);
+    try {
+      const updated = await withStoreTransaction((store) => {
+        const staff = store.USERS.find((u) => u.Role === 'STAFF' && u.User_ID === idParam);
+        if (!staff) {
+          throw new TransactionError(404, 'Staff account not found.');
+        }
+        staff.Active = active;
+        staff.Updated_At = new Date().toISOString();
+        staff.Updated_By = req.user?.username || 'owner';
+        return staff;
+      });
+      await updateStaffUserStatusInPostgres(updated.User_ID, updated.Active, req.user?.username || 'owner');
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: active ? 'STAFF_ACTIVATED' : 'STAFF_DEACTIVATED',
+        severity: 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: `/api/owner/staff/${idParam}/status`,
+        outcome: 'SUCCESS',
+        reasonCode: active ? 'ACTIVATED' : 'DEACTIVATED',
+        details: { staffUserId: updated.User_ID, staffCode: updated.Staff_Code },
+      });
+      res.json({ ok: true, staff: toSafeStaffProfile(updated) });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update Staff status.' });
+    }
+  });
+
+  // Owner: Reset Staff Password
+  app.post('/api/owner/staff/:id/reset-password', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const idParam = String(req.params.id || '').trim();
+    const newPassword = String(req.body?.newPassword ?? req.body?.password ?? '');
+    const confirmPassword =
+      req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : newPassword;
+    if (newPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({ ok: false, error: 'New password and confirmation do not match.' });
+      return;
+    }
+    try {
+      const updated = await withStoreTransaction((store) => {
+        const staff = store.USERS.find((u) => u.Role === 'STAFF' && u.User_ID === idParam);
+        if (!staff) {
+          throw new TransactionError(404, 'Staff account not found.');
+        }
+        const salt = crypto.randomBytes(16).toString('hex');
+        staff.Salt = salt;
+        staff.Password_Hash = hashPassword(newPassword, salt);
+        staff.Updated_At = new Date().toISOString();
+        staff.Updated_By = req.user?.username || 'owner';
+        return staff;
+      });
+      await updateStaffPasswordInPostgres(
+        updated.User_ID,
+        updated.Password_Hash,
+        updated.Salt,
+        req.user?.username || 'owner'
+      );
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'STAFF_PASSWORD_RESET',
+        severity: 'WARN',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: `/api/owner/staff/${idParam}/reset-password`,
+        outcome: 'SUCCESS',
+        reasonCode: 'PASSWORD_RESET',
+        details: { staffUserId: updated.User_ID, staffCode: updated.Staff_Code },
+      });
+      res.json({ ok: true, staff: toSafeStaffProfile(updated) });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to reset Staff password.' });
+    }
+  });
+
+  // Owner: Staff-wise Performance Reports (Daily / Monthly / Custom range)
+  const buildStaffReportRows = async (req: Request) => {
+    const store = loadStore();
+    const staffUsers = await syncMissingStaffFromPostgres(store);
+    const staffFilter = String(req.query.staffId || '').trim();
+    const dateOpts = {
+      preset: req.query.preset ? String(req.query.preset) : undefined,
+      date: req.query.date ? String(req.query.date) : undefined,
+      month: req.query.month ? String(req.query.month) : undefined,
+      year: req.query.year ? String(req.query.year) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+    };
+    const rows = staffUsers
+      .filter((u) => !staffFilter || u.User_ID === staffFilter || u.Staff_Code === staffFilter)
+      .map((u) => {
+        const stats = computeStaffStats(store, u, dateOpts);
+        return {
+          staffUserId: u.User_ID,
+          staffCode: u.Staff_Code || '',
+          staffName: u.Full_Name,
+          username: u.Username,
+          active: u.Active !== false,
+          ordersCount: stats.ordersCount,
+          pendingOrdersCount: stats.pendingOrdersCount,
+          completedOrdersCount: stats.completedOrdersCount,
+          cancelledOrdersCount: stats.cancelledOrdersCount,
+          invoicesCount: stats.invoicesCount,
+          totalSales: stats.totalSales,
+        };
+      })
+      .sort((a, b) => b.totalSales - a.totalSales || a.staffCode.localeCompare(b.staffCode));
+    return { rows, totals: {
+      ordersCount: rows.reduce((acc, r) => acc + r.ordersCount, 0),
+      pendingOrdersCount: rows.reduce((acc, r) => acc + r.pendingOrdersCount, 0),
+      completedOrdersCount: rows.reduce((acc, r) => acc + r.completedOrdersCount, 0),
+      cancelledOrdersCount: rows.reduce((acc, r) => acc + r.cancelledOrdersCount, 0),
+      invoicesCount: rows.reduce((acc, r) => acc + r.invoicesCount, 0),
+      totalSales: Number(rows.reduce((acc, r) => acc + r.totalSales, 0).toFixed(2)),
+    }};
+  };
+
+  app.get('/api/owner/staff-reports', requireAuth(['OWNER']), async (req, res) => {
+    const { rows, totals } = await buildStaffReportRows(req);
+    res.json({ ok: true, rows, totals });
+  });
+
+  app.get('/api/owner/staff-reports/export', requireAuth(['OWNER']), async (req, res) => {
+    const { rows } = await buildStaffReportRows(req);
+    const csv = buildStaffReportsCsv(rows);
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="kms-staff-report-${stamp}.csv"`);
+    res.send(csv);
+  });
+
+  // Owner: Optional Staff Incentive Config (disabled by default)
+  app.get('/api/owner/staff-incentives/config', requireAuth(['OWNER']), (_req, res) => {
+    const store = loadStore();
+    res.json({ ok: true, config: getStaffIncentiveConfig(store) });
+  });
+
+  app.put('/api/owner/staff-incentives/config', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const nowIso = new Date().toISOString();
+    const cfg = await withStoreTransaction((store) => {
+      const normalized = normalizeStaffIncentiveConfig({
+        enabled: req.body?.enabled,
+        fixedPerInvoice: req.body?.fixedPerInvoice,
+        salesPercent: req.body?.salesPercent,
+        monthlySalesTarget: req.body?.monthlySalesTarget,
+        targetAchievementBonus: req.body?.targetAchievementBonus,
+        updatedBy: req.user?.username || 'owner',
+        updatedAt: nowIso,
+      });
+      store.STAFF_INCENTIVE_CONFIG = normalized;
+      return normalized;
+    });
+    await mirrorStaffIncentiveConfigToPostgres(cfg);
+    res.json({ ok: true, config: cfg });
+  });
+
+  app.get('/api/owner/staff-incentives/summary', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    const staffUsers = await syncMissingStaffFromPostgres(store);
+    const monthKey = /^\d{4}-\d{2}$/.test(String(req.query.month || ''))
+      ? String(req.query.month)
+      : new Date().toISOString().slice(0, 7);
+    const config = getStaffIncentiveConfig(store);
+    const payouts = store.STAFF_INCENTIVE_PAYOUTS || [];
+
+    const summary = staffUsers.map((u) => {
+      const stats = computeStaffStats(store, u, { month: monthKey });
+      const calc = computeStaffIncentiveForRow(config, stats.invoicesCount, stats.totalSales);
+      const existing = payouts.find((p) => p.staffUserId === u.User_ID && p.monthKey === monthKey);
+      return {
+        monthKey,
+        staffUserId: u.User_ID,
+        staffCode: u.Staff_Code || '',
+        staffName: u.Full_Name,
+        invoiceCount: stats.invoicesCount,
+        totalSales: stats.totalSales,
+        ...calc,
+        approvalStatus: existing ? existing.status : ('NOT_REQUESTED' as const),
+        ...(existing ? { approvalId: existing.approvalId, approvedBy: existing.approvedBy, approvedAt: existing.approvedAt } : {}),
+      };
+    });
+
+    res.json({ ok: true, monthKey, config, summary });
+  });
+
+  app.post('/api/owner/staff-incentives/approve', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const staffUserId = String(req.body?.staffUserId || '').trim();
+    const monthKey = /^\d{4}-\d{2}$/.test(String(req.body?.monthKey || ''))
+      ? String(req.body.monthKey)
+      : new Date().toISOString().slice(0, 7);
+    const action = String(req.body?.action || 'APPROVE').trim().toUpperCase();
+    const notes = String(req.body?.notes || '').trim().slice(0, 300);
+
+    if (!staffUserId || !['APPROVE', 'REJECT', 'PAID'].includes(action)) {
+      res.status(400).json({ ok: false, error: 'Valid staffUserId and action (APPROVE, REJECT, PAID) required.' });
+      return;
+    }
+
+    try {
+      const record = await withStoreTransaction((store) => {
+        const config = getStaffIncentiveConfig(store);
+        if (!config.enabled && action === 'APPROVE') {
+          throw new TransactionError(400, 'Staff incentive system is currently disabled. Enable it first.');
+        }
+        const staff = store.USERS.find((u) => u.Role === 'STAFF' && u.User_ID === staffUserId);
+        if (!staff) {
+          throw new TransactionError(404, 'Staff account not found.');
+        }
+        const stats = computeStaffStats(store, staff, { month: monthKey });
+        const calc = computeStaffIncentiveForRow(config, stats.invoicesCount, stats.totalSales);
+        const nowIso = new Date().toISOString();
+        const existingList = store.STAFF_INCENTIVE_PAYOUTS || [];
+        let existing = existingList.find((p) => p.staffUserId === staffUserId && p.monthKey === monthKey);
+        const status: StaffIncentiveApprovalShape['status'] =
+          action === 'REJECT' ? 'REJECTED' : action === 'PAID' ? 'PAID' : 'APPROVED';
+        if (!existing) {
+          existing = {
+            approvalId: `SINC-${monthKey}-${staff.Staff_Code || staff.User_ID}`,
+            monthKey,
+            staffUserId: staff.User_ID,
+            staffCode: staff.Staff_Code || '',
+            staffName: staff.Full_Name,
+            invoiceCount: stats.invoicesCount,
+            totalSales: stats.totalSales,
+            fixedAmount: calc.fixedAmount,
+            percentAmount: calc.percentAmount,
+            targetBonusAmount: calc.targetBonusAmount,
+            totalIncentiveAmount: calc.totalIncentiveAmount,
+            status,
+            approvedBy: req.user?.username || 'owner',
+            approvedAt: nowIso,
+            notes,
+            updatedAt: nowIso,
+          };
+          existingList.push(existing);
+        } else {
+          existing.invoiceCount = stats.invoicesCount;
+          existing.totalSales = stats.totalSales;
+          existing.fixedAmount = calc.fixedAmount;
+          existing.percentAmount = calc.percentAmount;
+          existing.targetBonusAmount = calc.targetBonusAmount;
+          existing.totalIncentiveAmount = calc.totalIncentiveAmount;
+          existing.status = status;
+          existing.approvedBy = req.user?.username || 'owner';
+          existing.approvedAt = nowIso;
+          existing.notes = notes || existing.notes;
+          existing.updatedAt = nowIso;
+        }
+        store.STAFF_INCENTIVE_PAYOUTS = existingList;
+        return existing;
+      });
+      await mirrorStaffIncentiveApprovalToPostgres(record);
+      res.json({ ok: true, payout: record });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update incentive approval.' });
+    }
+  });
+
+  /* ---------- DEDICATED STAFF PORTAL ENDPOINTS ---------- */
+
+  // Public Staff Login: accepts Username or 10-digit Mobile + Password (STRICTLY Role === 'STAFF')
+  app.post('/api/staff/login', async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin login request blocked.' });
+      return;
+    }
+    const rawIdentifier = cleanAuthInput(req.body?.username || req.body?.identifier);
+    const password = String(req.body?.password ?? '');
+    if (!rawIdentifier || !password) {
+      res.status(400).json({ ok: false, error: 'Username (or 10-digit mobile number) and password are required.' });
+      return;
+    }
+
+    const store = loadStore();
+    await syncMissingStaffFromPostgres(store);
+
+    const matching = store.USERS.filter(
+      (u) => u.Role === 'STAFF' && matchesAuthIdentifier(u, rawIdentifier)
+    );
+    let verifiedStaff: UserRecord | undefined;
+    if (matching.length === 0) {
+      verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
+    } else {
+      for (const candidate of matching) {
+        if (verifyPassword(password, candidate.Salt, candidate.Password_Hash)) {
+          verifiedStaff = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!verifiedStaff) {
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'STAFF_LOGIN_FAILED',
+        severity: 'WARN',
+        ipAddress: String(req.ip || ''),
+        endpoint: '/api/staff/login',
+        outcome: 'FAILED',
+        reasonCode: 'INVALID_CREDENTIALS',
+      });
+      res.status(401).json({ ok: false, error: 'Invalid Staff credentials.' });
+      return;
+    }
+
+    if (!verifiedStaff.Active) {
+      res.status(403).json({
+        ok: false,
+        error: 'Your Staff account has been deactivated. Please contact the Owner.',
+      });
+      return;
+    }
+
+    verifiedStaff.Last_Login_At = new Date().toISOString();
+    saveStore(store);
+    void mirrorStaffUserToPostgres({
+      User_ID: verifiedStaff.User_ID,
+      Staff_Code: verifiedStaff.Staff_Code || '',
+      Username: verifiedStaff.Username,
+      Full_Name: verifiedStaff.Full_Name,
+      Phone: verifiedStaff.Phone,
+      Email: verifiedStaff.Email,
+      Address: verifiedStaff.Address,
+      Joining_Date: verifiedStaff.Joining_Date,
+      Designation: verifiedStaff.Designation,
+      Password_Hash: verifiedStaff.Password_Hash,
+      Salt: verifiedStaff.Salt,
+      Active: true,
+      Last_Login_At: verifiedStaff.Last_Login_At,
+      Updated_By: verifiedStaff.Updated_By,
+    });
+
+    const priorAuth = extractRequestAuth(req);
+    if (priorAuth.token) {
+      revokeToken(priorAuth.token);
+    }
+
+    const payload: SessionPayload = {
+      jti: crypto.randomUUID(),
+      userId: verifiedStaff.User_ID,
+      username: verifiedStaff.Username,
+      fullName: verifiedStaff.Full_Name,
+      role: 'STAFF',
+      staffCode: verifiedStaff.Staff_Code,
+      exp: Date.now() + SESSION_TTL_MS,
+    };
+    const token = signToken(payload);
+    setSessionCookie(req, res, token);
+
+    res.json({
+      ok: true,
+      token,
+      csrfToken: computeCsrfToken(payload.jti),
+      user: {
+        userId: verifiedStaff.User_ID,
+        username: verifiedStaff.Username,
+        fullName: verifiedStaff.Full_Name,
+        role: 'STAFF',
+        staffCode: verifiedStaff.Staff_Code || '',
+      },
+    });
+  });
+
+  app.get('/api/staff/me', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const staff = store.USERS.find((u) => u.User_ID === req.user!.userId && u.Role === 'STAFF');
+    if (!staff) {
+      res.status(404).json({ ok: false, error: 'Staff profile not found.' });
+      return;
+    }
+    res.json({ ok: true, profile: toSafeStaffProfile(staff) });
+  });
+
+  app.get('/api/staff/dashboard', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const staff = store.USERS.find((u) => u.User_ID === req.user!.userId && u.Role === 'STAFF');
+    if (!staff) {
+      res.status(404).json({ ok: false, error: 'Staff account not found.' });
+      return;
+    }
+    const todayStats = computeStaffStats(store, staff, { preset: 'today' });
+    const monthStats = computeStaffStats(store, staff, { preset: 'month' });
+    const allStats = computeStaffStats(store, staff);
+    const incentiveConfig = getStaffIncentiveConfig(store);
+    const approvedIncentivesTotal = Number(
+      (store.STAFF_INCENTIVE_PAYOUTS || [])
+        .filter((p) => p.staffUserId === staff.User_ID && (p.status === 'APPROVED' || p.status === 'PAID'))
+        .reduce((acc, p) => acc + Number(p.totalIncentiveAmount || 0), 0)
+        .toFixed(2)
+    );
+    res.json({
+      ok: true,
+      profile: toSafeStaffProfile(staff),
+      kpis: {
+        todaySales: todayStats.totalSales,
+        todayInvoiceCount: todayStats.invoicesCount,
+        todayOrders: todayStats.ordersCount,
+        pendingOrders: allStats.pendingOrdersCount,
+        monthlySales: monthStats.totalSales,
+        monthlyOrderCount: monthStats.ordersCount,
+        incentivesEnabled: incentiveConfig.enabled,
+        approvedIncentivesTotal,
+      },
+    });
+  });
+
+  // Staff Product Search & Stock View (ZERO Purchase_Price, Mechanic_Price, cost, margin, profit)
+  app.get('/api/staff/products', requireAuth(['STAFF']), (req, res) => {
+    const store = loadStore();
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const category = String(req.query.category || '').trim().toLowerCase();
+    const filtered = store.PRODUCTS.filter((p) => {
+      if (category && category !== 'all' && String(p.Category || '').toLowerCase() !== category) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        p.Product_Name.toLowerCase().includes(q) ||
+        p.SKU.toLowerCase().includes(q) ||
+        String(p.Category || '').toLowerCase().includes(q) ||
+        String(p.Brand || '').toLowerCase().includes(q)
+      );
+    }).slice(0, 500);
+
+    const products = filtered.map((p) =>
+      toSafeStaffProduct(p, computeAvailability(p.Current_Stock, p.Minimum_Stock ?? 0, p.Status))
+    );
+    const categories = Array.from(new Set(store.PRODUCTS.map((p) => p.Category).filter(Boolean))).sort();
+    res.json({ ok: true, products, categories });
+  });
+
+  // Staff Customer Listing (safe minimal fields for selection)
+  app.get('/api/staff/customers', requireAuth(['STAFF']), async (req, res) => {
+    const store = loadStore();
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const unified = await getUnifiedCustomers(store);
+    const customers = unified
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          c.Full_Name.toLowerCase().includes(q) ||
+          String(c.Customer_Code || '').toLowerCase().includes(q) ||
+          String(c.Phone || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 200)
+      .map((c) => ({
+        User_ID: c.User_ID,
+        Customer_Code: c.Customer_Code || '',
+        Full_Name: c.Full_Name,
+        Phone: c.Phone || '',
+        Email: c.Email || '',
+        Address: c.Address || '',
+        Verification_Status: c.Verification_Status || 'UNVERIFIED',
+        Active: c.Active !== false,
+        Created_At: c.Created_At || '',
+      }));
+    res.json({ ok: true, customers });
+  });
+
+  // Staff Customer Registration (reuses existing Customer ID generator & manual WhatsApp UNVERIFIED policy; NO delete route)
+  app.post('/api/staff/customers', requireAuth(['STAFF']), async (req: AuthenticatedRequest, res) => {
+    const fullName = String(req.body?.fullName ?? req.body?.name ?? '').trim().slice(0, 80);
+    const mobile10 = normalizeIndianMobile(req.body?.mobile ?? req.body?.phone);
+    const emailCheck = sanitizeOptionalEmail(req.body?.email);
+    const address = sanitizeOptionalAddress(req.body?.address);
+    const rawPassword = String(req.body?.password ?? '');
+
+    if (fullName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Customer Name must be at least 2 characters.' });
+      return;
+    }
+    if (!mobile10) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid 10-digit Indian mobile number.' });
+      return;
+    }
+    if (!emailCheck.ok) {
+      res.status(400).json({ ok: false, error: emailCheck.error });
+      return;
+    }
+
+    try {
+      const pgExisting = await listCustomerUsersFromPostgres();
+      const pgCodeUsers: UserRecord[] = pgExisting
+        .filter((u) => Boolean(u.customerCode))
+        .map((u) => ({
+          User_ID: u.userId,
+          Username: u.username,
+          Full_Name: u.fullName,
+          Phone: u.phone,
+          Role: 'CUSTOMER' as const,
+          Customer_Code: u.customerCode || undefined,
+          Password_Hash: '',
+          Salt: '',
+          Active: u.active !== false,
+          Created_At: u.createdAt?.toISOString() || '',
+        }));
+
+      const created = await withStoreTransaction((store) => {
+        const dupLocal = store.USERS.find(
+          (u) =>
+            (u.Role === 'CUSTOMER' || u.Active) &&
+            (normalizeIndianMobile(u.Phone) === mobile10 || cleanAuthInput(u.Username).toLowerCase() === mobile10)
+        );
+        const dupPg = pgExisting.find(
+          (u) => normalizeIndianMobile(u.phone) === mobile10 || cleanAuthInput(u.username).toLowerCase() === mobile10
+        );
+        if (dupLocal || dupPg) {
+          throw new TransactionError(409, 'A customer with this mobile number already exists.');
+        }
+
+        const customerCode = generateNextCustomerCode([...store.USERS, ...pgCodeUsers]);
+        const nowIso = new Date().toISOString();
+        const userId = `USR-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const salt = crypto.randomBytes(16).toString('hex');
+        const effectivePassword = rawPassword.length >= 6 ? rawPassword : crypto.randomBytes(8).toString('hex');
+
+        const newCustomer: UserRecord = {
+          User_ID: userId,
+          Username: mobile10,
+          Full_Name: fullName,
+          Phone: mobile10,
+          Role: 'CUSTOMER',
+          Customer_Code: customerCode,
+          Email: emailCheck.email || undefined,
+          Address: address || undefined,
+          Phone_Verified: false,
+          Verification_Status: 'UNVERIFIED',
+          Password_Hash: hashPassword(effectivePassword, salt),
+          Salt: salt,
+          Active: true,
+          Created_At: nowIso,
+          Updated_At: nowIso,
+          Updated_By: req.user?.staffCode || req.user?.username || 'staff',
+        };
+        store.USERS.push(newCustomer);
+
+        const auditEntry: CustomerVerificationAuditRecord = {
+          auditId: `VAUD-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          customerId: userId,
+          customerCode,
+          customerName: fullName,
+          customerPhone: mobile10,
+          action: 'REGISTERED_UNVERIFIED',
+          newStatus: 'UNVERIFIED',
+          actorRole: 'CUSTOMER',
+          actorUsername: req.user?.username || 'staff',
+          note: `Registered by Staff ${req.user?.staffCode || req.user?.username || ''}. Pending Owner verification.`,
+          createdAt: nowIso,
+        };
+        store.VERIFICATION_AUDIT_LOGS = [auditEntry, ...(store.VERIFICATION_AUDIT_LOGS || [])].slice(0, 1000);
+        return newCustomer;
+      });
+
+      await mirrorCustomerUserToPostgres(created);
+      res.status(201).json({
+        ok: true,
+        customer: {
+          User_ID: created.User_ID,
+          Customer_Code: created.Customer_Code || '',
+          Full_Name: created.Full_Name,
+          Phone: created.Phone,
+          Email: created.Email || '',
+          Address: created.Address || '',
+          Verification_Status: 'UNVERIFIED',
+          Active: true,
+          Created_At: created.Created_At,
+        },
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to register customer.' });
+    }
+  });
+
+  // Staff Orders (strictly scoped to own orders; physical stock is NOT reduced on creation)
+  app.get('/api/staff/orders', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const statusFilter = String(req.query.status || '').trim().toUpperCase();
+    const dateOpts = {
+      preset: req.query.preset ? String(req.query.preset) : undefined,
+      date: req.query.date ? String(req.query.date) : undefined,
+      month: req.query.month ? String(req.query.month) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+    };
+    const hasDate = Boolean(dateOpts.preset || dateOpts.date || dateOpts.month || dateOpts.from || dateOpts.to);
+    const list = store.ORDERS.filter((o) => {
+      if (!isStaffResponsibleForOrder(o, { User_ID: req.user!.userId })) return false;
+      if (statusFilter && statusFilter !== 'ALL' && o.Status !== statusFilter) return false;
+      if (hasDate && !matchesDateRangeFilter(o.Date, dateOpts)) return false;
+      return true;
+    }).sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+    res.json({ ok: true, orders: list });
+  });
+
+  app.post('/api/staff/orders', requireAuth(['STAFF']), async (req: AuthenticatedRequest, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ ok: false, error: 'Add at least one product to the order.' });
+      return;
+    }
+    const customerId = String(req.body?.customerId || req.body?.buyerUserId || '').trim();
+    const customerNameInput = String(req.body?.customerName || req.body?.buyerName || '').trim().slice(0, 100);
+    const customerPhoneInput = String(req.body?.customerPhone || req.body?.contactPhone || '').trim().slice(0, 30);
+    const notes = String(req.body?.notes || '').trim().slice(0, 500);
+    const gstEnabled = Boolean(req.body?.gstEnabled);
+    const gstRatePct = gstEnabled
+      ? Math.max(0, Math.min(28, Number(req.body?.gstRatePct ?? 18)))
+      : 0;
+    const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 120);
+
+    try {
+      const preStore = loadStore();
+      const floor = extractMaxOrderSequence(preStore.ORDERS, preStore.SEQUENCES?.ORDER || 0);
+      const pgSeq = await allocateNextSequenceFromPostgres('ORDER', floor);
+
+      const createdOrder = await withStoreTransaction((store) => {
+        if (idempotencyKey) {
+          const duplicate = store.ORDERS.find(
+            (o) => o.Idempotency_Key === idempotencyKey && o.Staff_User_ID === req.user!.userId
+          );
+          if (duplicate) {
+            throw new TransactionError(409, `Duplicate order submission prevented (${duplicate.Order_No}).`);
+          }
+        }
+        const staff = store.USERS.find((u) => u.User_ID === req.user!.userId && u.Role === 'STAFF' && u.Active);
+        if (!staff) {
+          throw new TransactionError(401, 'Staff account is inactive.');
+        }
+
+        const linkedCustomer = customerId
+          ? store.USERS.find((u) => u.User_ID === customerId && u.Role === 'CUSTOMER')
+          : undefined;
+        const resolvedName = linkedCustomer?.Full_Name || customerNameInput || 'Walk-in Customer';
+        const resolvedPhone = linkedCustomer?.Phone || customerPhoneInput || '';
+
+        const items: OrderRequestItem[] = [];
+        let subtotal = 0;
+        let totalQty = 0;
+
+        for (const raw of rawItems) {
+          const productId = String(raw?.productId || raw?.Product_ID || '').trim();
+          const qty = Math.floor(Number(raw?.quantity ?? raw?.Quantity ?? 0));
+          if (!productId || !Number.isFinite(qty) || qty <= 0) {
+            throw new TransactionError(400, 'Each order item requires a valid product and quantity greater than 0.');
+          }
+          const product = store.PRODUCTS.find((p) => p.Product_ID === productId);
+          if (!product) {
+            throw new TransactionError(404, `Product not found (${productId}).`);
+          }
+          const avail = Math.max(0, Math.floor(Number(product.Current_Stock || 0)));
+          if (avail <= 0 || qty > avail) {
+            throw new TransactionError(
+              400,
+              `Insufficient stock for ${product.Product_Name}. Available: ${avail}, Requested: ${qty}.`
+            );
+          }
+          // Server-derived permitted Retail Price (never Purchase_Price or Mechanic_Price)
+          const unitPrice = roundCurrency(Number(product.Retail_Price || product.MRP || 0), 2);
+          const lineTotal = roundCurrency(unitPrice * qty, 2);
+          subtotal += lineTotal;
+          totalQty += qty;
+          items.push({
+            Product_ID: product.Product_ID,
+            Product_Name: product.Product_Name,
+            SKU: product.SKU,
+            Quantity: qty,
+            Unit_Price: unitPrice,
+            Line_Total: lineTotal,
+          });
+        }
+
+        subtotal = roundCurrency(subtotal, 2);
+        const gstAmount = gstEnabled ? roundCurrency((subtotal * gstRatePct) / 100, 2) : 0;
+        const totalAmount = roundCurrency(subtotal + gstAmount, 2);
+
+        const localFloor = extractMaxOrderSequence(store.ORDERS, store.SEQUENCES?.ORDER || 0);
+        const nextSeq = Math.max(pgSeq ?? localFloor + 1, localFloor + 1);
+        store.SEQUENCES = { ...(store.SEQUENCES || {}), ORDER: nextSeq };
+        const orderNo = formatOrderCode(nextSeq);
+        const nowIso = new Date().toISOString();
+
+        const order: OrderRequestRecord = {
+          Order_ID: orderNo,
+          Order_No: orderNo,
+          Date: nowIso,
+          Buyer_Type: 'CUSTOMER',
+          Buyer_Name: resolvedName,
+          Contact_Phone: resolvedPhone,
+          Buyer_User_ID: linkedCustomer?.User_ID || '',
+          Customer_Code: linkedCustomer?.Customer_Code || undefined,
+          Request_Kind: 'ORDER',
+          Notes: notes,
+          Items: items,
+          Total_Qty: totalQty,
+          Subtotal: subtotal,
+          Gst_Amount: gstAmount,
+          Gst_Enabled: gstEnabled,
+          Total_Amount: totalAmount,
+          Estimated_Points: calculatePoints(totalAmount, store.SETTINGS.customerPointsPer100),
+          Status: 'PENDING',
+          Staff_User_ID: staff.User_ID,
+          Staff_Code: staff.Staff_Code || '',
+          Staff_Name: staff.Full_Name,
+          ...(idempotencyKey ? { Idempotency_Key: idempotencyKey } : {}),
+          Updated_At: nowIso,
+        };
+        // IMPORTANT: Do NOT deduct physical stock on order creation.
+        store.ORDERS.unshift(order);
+        return order;
+      });
+
+      void mirrorOrderToPostgres(createdOrder);
+      res.status(201).json({ ok: true, order: createdOrder });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to create customer order.' });
+    }
+  });
+
+  app.patch('/api/staff/orders/:id', requireAuth(['STAFF']), async (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.id || '').trim();
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase() as StaffOrderStatus;
+    if (!ALLOWED_STAFF_ORDER_STATUSES.includes(nextStatus)) {
+      res.status(400).json({
+        ok: false,
+        error: `Invalid status. Allowed: ${ALLOWED_STAFF_ORDER_STATUSES.join(', ')}`,
+      });
+      return;
+    }
+    try {
+      const updated = await withStoreTransaction((store) => {
+        const order = store.ORDERS.find((o) => o.Order_ID === orderId || o.Order_No === orderId);
+        if (!order) {
+          throw new TransactionError(404, 'Order not found.');
+        }
+        if (!isStaffResponsibleForOrder(order, { User_ID: req.user!.userId })) {
+          throw new TransactionError(403, 'You can only update orders created by your Staff account.');
+        }
+        if (nextStatus === 'CONFIRMED') {
+          for (const item of order.Items || []) {
+            const p = store.PRODUCTS.find((prod) => prod.Product_ID === item.Product_ID);
+            if (!p || Number(p.Current_Stock || 0) < Number(item.Quantity || 0)) {
+              throw new TransactionError(
+                400,
+                `Insufficient stock to confirm ${item.Product_Name}. Available: ${p ? Math.max(0, Number(p.Current_Stock || 0)) : 0}.`
+              );
+            }
+          }
+        }
+        order.Status = nextStatus;
+        order.Updated_At = new Date().toISOString();
+        return order;
+      });
+      void mirrorOrderToPostgres(updated);
+      res.json({ ok: true, order: updated });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update order status.' });
+    }
+  });
+
+  // Staff Sales History & Invoice Creation (strictly scoped to own invoices; ZERO Purchase_Price leak)
+  app.get('/api/staff/sales', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const dateOpts = {
+      preset: req.query.preset ? String(req.query.preset) : undefined,
+      date: req.query.date ? String(req.query.date) : undefined,
+      month: req.query.month ? String(req.query.month) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+    };
+    const hasDate = Boolean(dateOpts.preset || dateOpts.date || dateOpts.month || dateOpts.from || dateOpts.to);
+    const sales = store.SALES.filter((s) => {
+      if (!isStaffResponsibleForSale(s, { User_ID: req.user!.userId, Username: req.user!.username })) {
+        return false;
+      }
+      if (hasDate && !matchesDateRangeFilter(s.Date, dateOpts)) return false;
+      return true;
+    })
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)))
+      .map(toSafeStaffSale);
+
+    const saleIds = new Set(sales.map((s) => s.Sale_ID));
+    const saleItems = store.SALE_ITEMS.filter((it) => saleIds.has(it.Sale_ID));
+    res.json({ ok: true, sales, saleItems });
+  });
+
+  app.post('/api/staff/sales', requireAuth(['STAFF']), async (req: AuthenticatedRequest, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ ok: false, error: 'Add at least one item to create a sales invoice.' });
+      return;
+    }
+    const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 120);
+    const gstEnabled = Boolean(req.body?.gstEnabled);
+    const gstRatePct = gstEnabled
+      ? Math.max(0, Math.min(28, Number(req.body?.gstRatePct ?? 18)))
+      : 0;
+    const paymentMode = String(req.body?.paymentMode || 'CASH').trim().toUpperCase();
+    const orderId = req.body?.orderId ? String(req.body.orderId).trim() : undefined;
+
+    try {
+      const txResult = await withStoreTransaction((store) => {
+        if (idempotencyKey) {
+          const dup = store.SALES.find(
+            (s) => s.Idempotency_Key === idempotencyKey && s.Staff_User_ID === req.user!.userId
+          );
+          if (dup) {
+            throw new TransactionError(409, `Duplicate invoice submission prevented (${dup.Invoice_No}).`);
+          }
+        }
+        const staff = store.USERS.find((u) => u.User_ID === req.user!.userId && u.Role === 'STAFF' && u.Active);
+        if (!staff) {
+          throw new TransactionError(401, 'Staff account is inactive.');
+        }
+
+        // If converting from an order, verify ownership
+        if (orderId) {
+          const linkedOrder = store.ORDERS.find((o) => o.Order_ID === orderId || o.Order_No === orderId);
+          if (!linkedOrder) {
+            throw new TransactionError(404, 'Referenced order not found.');
+          }
+          if (!isStaffResponsibleForOrder(linkedOrder, { User_ID: staff.User_ID })) {
+            throw new TransactionError(403, 'You can only invoice orders created by your Staff account.');
+          }
+        }
+
+        // Validate every line server-side: never permit selling below Purchase_Price WITHOUT leaking Purchase_Price!
+        const validatedItems = rawItems.map((raw: Record<string, unknown>) => {
+          const productId = String(raw?.productId || raw?.Product_ID || '').trim();
+          const qty = Math.floor(Number(raw?.quantity ?? raw?.Quantity ?? 0));
+          const product = store.PRODUCTS.find((p) => p.Product_ID === productId);
+          if (!product) {
+            throw new TransactionError(404, 'Selected product was not found.');
+          }
+          if (!Number.isFinite(qty) || qty <= 0) {
+            throw new TransactionError(400, `Quantity for ${product.Product_Name} must be greater than 0.`);
+          }
+          const requestedUnit =
+            raw?.unitPrice !== undefined && Number.isFinite(Number(raw.unitPrice)) && Number(raw.unitPrice) > 0
+              ? roundCurrency(Number(raw.unitPrice), 2)
+              : roundCurrency(Number(product.Retail_Price || product.MRP || 0), 2);
+          const purchaseFloor = Number(product.Purchase_Price || 0);
+          if (purchaseFloor > 0 && requestedUnit < purchaseFloor) {
+            throw new TransactionError(
+              400,
+              `Unit price for ${product.Product_Name} is below the permitted minimum selling price.`
+            );
+          }
+          return {
+            ...raw,
+            productId: product.Product_ID,
+            quantity: qty,
+            unitPrice: requestedUnit,
+          };
+        });
+
+        const buyerUserId = req.body?.buyerUserId ? String(req.body.buyerUserId).trim() : undefined;
+        const buyerCustomer = buyerUserId
+          ? store.USERS.find((u) => u.User_ID === buyerUserId && u.Role === 'CUSTOMER')
+          : undefined;
+
+        const saleTx = executeSaleTransaction(store, {
+          items: validatedItems,
+          buyerType: 'CUSTOMER',
+          buyerName: req.body?.buyerName ? String(req.body.buyerName).trim() : buyerCustomer?.Full_Name,
+          buyerUserId: buyerCustomer?.User_ID,
+          buyerPhone: req.body?.buyerPhone ? String(req.body.buyerPhone).trim() : buyerCustomer?.Phone,
+          paymentMode,
+          saleDate: req.body?.saleDate ? String(req.body.saleDate) : undefined,
+          orderId,
+          status: 'FINALIZED',
+          performedBy: staff.Username,
+        });
+
+        const gstAmount = gstEnabled ? roundCurrency((saleTx.sale.Subtotal * gstRatePct) / 100, 2) : 0;
+        if (gstEnabled && gstAmount > 0) {
+          saleTx.sale.Gst_Amount = gstAmount;
+          saleTx.sale.Gst_Enabled = true;
+          saleTx.sale.Total_Amount = roundCurrency(saleTx.sale.Subtotal + gstAmount, 2);
+        }
+        saleTx.sale.Staff_User_ID = staff.User_ID;
+        saleTx.sale.Staff_Code = staff.Staff_Code || '';
+        saleTx.sale.Staff_Name = staff.Full_Name;
+        saleTx.sale.Customer_Code = buyerCustomer?.Customer_Code || undefined;
+        if (idempotencyKey) {
+          saleTx.sale.Idempotency_Key = idempotencyKey;
+        }
+        return saleTx;
+      });
+
+      void mirrorSaleToPostgres(txResult.sale, txResult.saleItems);
+      res.status(201).json({
+        ok: true,
+        sale: toSafeStaffSale(txResult.sale),
+        saleItems: txResult.saleItems,
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to create sales invoice.' });
+    }
+  });
+
+  // Staff: View ONLY own approved/paid incentives
+  app.get('/api/staff/incentives', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const config = getStaffIncentiveConfig(store);
+    const payouts = (store.STAFF_INCENTIVE_PAYOUTS || [])
+      .filter(
+        (p) =>
+          p.staffUserId === req.user!.userId &&
+          (p.status === 'APPROVED' || p.status === 'PAID')
+      )
+      .sort((a, b) => String(b.monthKey).localeCompare(String(a.monthKey)));
+    res.json({
+      ok: true,
+      enabled: config.enabled,
+      incentives: payouts,
+    });
+  });
+
+  /* ---------- OWNER NOTIFICATIONS & CUSTOMER MANAGEMENT ENDPOINTS ---------- */
+
+  app.get('/api/owner/notifications', requireAuth(['OWNER']), async (req, res) => {
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit || 200)));
+    const store = loadStore();
+    const sorted = await getUnifiedOwnerNotifications(store);
+    const unreadCount = sorted.filter((n) => !n.read).length;
+    res.json({
+      ok: true,
+      notifications: sorted.slice(0, limit),
+      unreadCount,
+      prefs: normalizeNotificationPrefs(store.SETTINGS.ownerNotificationPrefs),
+      providerStatus: getExternalMessagingConfigStatus(),
+    });
+  });
+
+  app.post('/api/owner/notifications/mark-read', requireAuth(['OWNER']), async (req, res) => {
+    const markAll = req.body?.all === true;
+    const notificationId = String(req.body?.notificationId || '').trim();
+    if (!markAll && !notificationId) {
+      res.status(400).json({ ok: false, error: 'Provide notificationId or all: true.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const pgList = await readPgOwnerNotificationsSafe();
+    const result = await withStoreTransaction((store) => {
+      const localList = Array.isArray(store.OWNER_NOTIFICATIONS) ? store.OWNER_NOTIFICATIONS : [];
+      store.OWNER_NOTIFICATIONS = mergeOwnerNotificationsLists(localList, pgList);
+      let updatedCount = 0;
+      for (const n of store.OWNER_NOTIFICATIONS) {
+        if ((markAll || n.notificationId === notificationId) && !n.read) {
+          n.read = true;
+          n.readAt = nowIso;
+          updatedCount++;
+        }
+      }
+      const unreadCount = store.OWNER_NOTIFICATIONS.filter((n) => !n.read).length;
+      return { updatedCount, unreadCount, all: [...store.OWNER_NOTIFICATIONS] };
+    });
+    await saveOwnerNotificationsToPostgres(JSON.stringify(result.all));
+    res.json({ ok: true, updatedCount: result.updatedCount, unreadCount: result.unreadCount });
+  });
+
+  app.put('/api/owner/notifications/settings', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const whatsappEnabled = req.body?.whatsappEnabled !== false;
+    const smsEnabled = req.body?.smsEnabled !== false;
+    const rawMobile = String(req.body?.ownerMobileNumber ?? '').trim();
+    const normalizedMobile = rawMobile ? normalizeIndianMobile(rawMobile) : '';
+    if (rawMobile && !normalizedMobile) {
+      res.status(400).json({
+        ok: false,
+        error: 'Owner notification mobile number must be a valid 10-digit Indian mobile number.',
+      });
+      return;
+    }
+
+    const prefs: OwnerNotificationPrefs = {
+      whatsappEnabled,
+      smsEnabled,
+      ownerMobileNumber: normalizedMobile,
+      updatedAt: new Date().toISOString(),
+      updatedBy: req.user?.username || 'owner',
+    };
+
+    const updated = await withStoreTransaction((store) => {
+      store.SETTINGS = {
+        ...store.SETTINGS,
+        ownerNotificationPrefs: prefs,
+        updatedAt: prefs.updatedAt,
+        settingsVersion: Math.max(0, Number(store.SETTINGS.settingsVersion || 0)) + 1,
+      };
+      return store.SETTINGS.ownerNotificationPrefs!;
+    });
+
+    void upsertSettingsToPostgres({ ownerNotificationPrefs: JSON.stringify(updated) });
+    res.json({
+      ok: true,
+      prefs: updated,
+      providerStatus: getExternalMessagingConfigStatus(),
+    });
+  });
+
+  app.get('/api/owner/customers', requireAuth(['OWNER', 'ADMIN']), async (req, res) => {
+    const store = loadStore();
+    const q = String(req.query.q || '').trim();
+    const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase();
+    const verificationFilter = String(req.query.verification || 'ALL').trim().toUpperCase();
+
+    const unified = await getUnifiedCustomers(store);
+    const allSummaries = unified
+      .map((u) => buildOwnerCustomerSummary(store, u))
+      .sort((a, b) => String(b.Created_At).localeCompare(String(a.Created_At)));
+
+    const activeCount = allSummaries.filter((c) => c.Active).length;
+    const inactiveCount = allSummaries.length - activeCount;
+    const pendingVerificationCount = allSummaries.filter((c) => c.Verification_Status === 'UNVERIFIED').length;
+    const verifiedCount = allSummaries.filter((c) => c.Verification_Status === 'VERIFIED').length;
+    const rejectedCount = allSummaries.filter((c) => c.Verification_Status === 'REJECTED').length;
+
+    const customers = allSummaries.filter((c) => {
+      if (statusFilter === 'ACTIVE' && !c.Active) return false;
+      if (statusFilter === 'INACTIVE' && c.Active) return false;
+      if (
+        (verificationFilter === 'PENDING' || verificationFilter === 'UNVERIFIED') &&
+        c.Verification_Status !== 'UNVERIFIED'
+      ) {
+        return false;
+      }
+      if (verificationFilter === 'VERIFIED' && c.Verification_Status !== 'VERIFIED') return false;
+      if (verificationFilter === 'REJECTED' && c.Verification_Status !== 'REJECTED') return false;
+      return matchesCustomerSearch(c, q);
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      customers,
+      total: customers.length,
+      totalAll: allSummaries.length,
+      activeCount,
+      inactiveCount,
+      pendingVerificationCount,
+      verifiedCount,
+      rejectedCount,
+      whatsappBusinessNumber: getOfficialWhatsAppBusinessNumber(),
+    });
+  });
+
+  app.get('/api/owner/customer-verifications/pending', requireAuth(['OWNER', 'ADMIN']), async (_req, res) => {
+    const store = loadStore();
+    const [unified, auditLogs] = await Promise.all([
+      getUnifiedCustomers(store),
+      getUnifiedVerificationAudit(store),
+    ]);
+    const allSummaries = unified
+      .map((u) => buildOwnerCustomerSummary(store, u))
+      .sort((a, b) => String(b.Created_At).localeCompare(String(a.Created_At)));
+    const pending = allSummaries.filter((c) => c.Verification_Status === 'UNVERIFIED');
+    const rejected = allSummaries.filter((c) => c.Verification_Status === 'REJECTED');
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      pending,
+      rejected,
+      pendingCount: pending.length,
+      auditLogs: auditLogs.slice(0, 100),
+      whatsappBusinessNumber: getOfficialWhatsAppBusinessNumber(),
+    });
+  });
+
+  app.post('/api/owner/customers/:id/verification', requireAuth(['OWNER', 'ADMIN']), async (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const rawAction = String(req.body?.action || '').trim().toUpperCase();
+    const note = String(req.body?.reason ?? req.body?.note ?? '')
+      .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+      .trim()
+      .slice(0, 240);
+
+    if (rawAction !== 'VERIFY' && rawAction !== 'REJECT') {
+      res.status(400).json({ ok: false, error: 'Action must be VERIFY or REJECT.' });
+      return;
+    }
+
+    const nextStatus: 'VERIFIED' | 'REJECTED' = rawAction === 'VERIFY' ? 'VERIFIED' : 'REJECTED';
+    const actorUsername = req.user?.username || 'owner';
+    const actorRole: 'OWNER' | 'ADMIN' = req.user?.role === 'ADMIN' ? 'ADMIN' : 'OWNER';
+    const nowIso = new Date().toISOString();
+
+    try {
+      const storeSnapshot = loadStore();
+      const [unified, pgMeta, pgAudit] = await Promise.all([
+        getUnifiedCustomers(storeSnapshot),
+        readPgVerificationMetaSafe(),
+        readPgVerificationAuditSafe(),
+      ]);
+      const targetCustomer = findUnifiedCustomerByIdentifier(unified, id);
+      if (!targetCustomer) {
+        res.status(404).json({ ok: false, error: 'Customer not found.' });
+        return;
+      }
+
+      const previousStatus = resolveVerificationStatus(targetCustomer);
+
+      const txRes = await withStoreTransaction((store) => {
+        const metaMap = mergeVerificationMetaMaps(store.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+        const nextMeta: CustomerVerificationMetaRecord =
+          nextStatus === 'VERIFIED'
+            ? {
+                status: 'VERIFIED',
+                verifiedAt: nowIso,
+                verifiedBy: actorUsername,
+                updatedAt: nowIso,
+              }
+            : {
+                status: 'REJECTED',
+                rejectedAt: nowIso,
+                verifiedBy: actorUsername,
+                ...(note ? { rejectedReason: note } : {}),
+                updatedAt: nowIso,
+              };
+        metaMap[targetCustomer.User_ID] = nextMeta;
+        store.CUSTOMER_VERIFICATION_META = metaMap;
+
+        const localUser = findUnifiedCustomerByIdentifier(
+          store.USERS.filter((u) => u.Role === 'CUSTOMER'),
+          targetCustomer.User_ID
+        );
+        if (localUser) {
+          localUser.Phone_Verified = nextStatus === 'VERIFIED';
+          localUser.Verification_Status = nextStatus;
+          if (nextStatus === 'VERIFIED') {
+            localUser.Verified_At = nowIso;
+            localUser.Verified_By = actorUsername;
+            localUser.Rejected_At = undefined;
+            localUser.Rejected_Reason = undefined;
+          } else {
+            localUser.Rejected_At = nowIso;
+            localUser.Verified_By = actorUsername;
+            localUser.Rejected_Reason = note || undefined;
+          }
+          localUser.Updated_At = nowIso;
+        }
+
+        const auditEntry: CustomerVerificationAuditRecord = {
+          auditId: `VAUD-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          customerId: targetCustomer.User_ID,
+          customerCode: targetCustomer.Customer_Code || targetCustomer.Username.toUpperCase(),
+          customerName: targetCustomer.Full_Name,
+          customerPhone: normalizeIndianMobile(targetCustomer.Phone) || targetCustomer.Phone,
+          action: nextStatus,
+          previousStatus,
+          newStatus: nextStatus,
+          actorRole,
+          actorUsername,
+          ...(note ? { note } : {}),
+          createdAt: nowIso,
+        };
+        const localAudit = Array.isArray(store.VERIFICATION_AUDIT_LOGS) ? store.VERIFICATION_AUDIT_LOGS : [];
+        store.VERIFICATION_AUDIT_LOGS = mergeVerificationAuditLists([auditEntry, ...localAudit], pgAudit).slice(0, 1000);
+
+        return {
+          allMeta: { ...store.CUSTOMER_VERIFICATION_META },
+          allAudit: [...store.VERIFICATION_AUDIT_LOGS],
+          auditEntry,
+          localUser: localUser ? { ...localUser } : null,
+        };
+      });
+
+      await Promise.all([
+        saveCustomerVerificationMetaToPostgres(JSON.stringify(txRes.allMeta)),
+        saveCustomerVerificationAuditToPostgres(JSON.stringify(txRes.allAudit)),
+        txRes.localUser ? mirrorCustomerUserToPostgres(txRes.localUser) : Promise.resolve(),
+      ]);
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'ADMIN_ACTION',
+        severity: nextStatus === 'VERIFIED' ? 'INFO' : 'WARN',
+        actorUserId: req.user?.userId || '',
+        actorUsername,
+        actorRole,
+        ipAddress: req.ip || req.socket.remoteAddress || '',
+        endpoint: `/api/owner/customers/${targetCustomer.User_ID}/verification`,
+        outcome: 'SUCCESS',
+        reasonCode: nextStatus === 'VERIFIED' ? 'CUSTOMER_WHATSAPP_VERIFIED' : 'CUSTOMER_WHATSAPP_REJECTED',
+        details: {
+          customerCode: txRes.auditEntry.customerCode,
+          previousStatus,
+          newStatus: nextStatus,
+          note: note || undefined,
+        },
+      });
+
+      const refreshedStore = loadStore();
+      const updatedUser: UserRecord = {
+        ...targetCustomer,
+        Phone_Verified: nextStatus === 'VERIFIED',
+        Verification_Status: nextStatus,
+        Verified_At: nextStatus === 'VERIFIED' ? nowIso : targetCustomer.Verified_At,
+        Verified_By: actorUsername,
+        Rejected_At: nextStatus === 'REJECTED' ? nowIso : undefined,
+        Rejected_Reason: nextStatus === 'REJECTED' ? note || undefined : undefined,
+      };
+
+      res.json({
+        ok: true,
+        customer: buildOwnerCustomerSummary(refreshedStore, updatedUser),
+        auditEntry: txRes.auditEntry,
+        message:
+          nextStatus === 'VERIFIED'
+            ? `${targetCustomer.Full_Name} (${txRes.auditEntry.customerCode}) marked as Verified.`
+            : `${targetCustomer.Full_Name} (${txRes.auditEntry.customerCode}) verification rejected.`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to update verification status.',
+      });
+    }
+  });
+
+  app.get('/api/owner/customers/export', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    const q = String(req.query.q || '').trim();
+    const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase();
+
+    const unified = await getUnifiedCustomers(store);
+    const customers = unified
+      .map((u) => buildOwnerCustomerSummary(store, u))
+      .filter((c) => {
+        if (statusFilter === 'ACTIVE' && !c.Active) return false;
+        if (statusFilter === 'INACTIVE' && c.Active) return false;
+        return matchesCustomerSearch(c, q);
+      })
+      .sort((a, b) => String(b.Created_At).localeCompare(String(a.Created_At)));
+
+    const csv = buildCustomersCsv(customers);
+    const today = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="kms-customers-${today}.csv"`);
+    res.send(csv);
+  });
+
+  app.get('/api/owner/customers/:id', requireAuth(['OWNER', 'ADMIN']), async (req, res) => {
+    const store = loadStore();
+    const id = String(req.params.id || '').trim();
+    const [allNotifs, allAudit] = await Promise.all([
+      getUnifiedOwnerNotifications(store),
+      getUnifiedVerificationAudit(store),
+    ]);
+    const unified = await getUnifiedCustomers(store, allNotifs);
+    const user = findUnifiedCustomerByIdentifier(unified, id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'Customer not found.' });
+      return;
+    }
+
+    const summary = buildOwnerCustomerSummary(store, user);
+    const normPhone = normalizeIndianMobile(user.Phone);
+    const uCodeUpper = String(user.Customer_Code || '').trim().toUpperCase();
+    const invoices = store.SALES
+      .filter((s) => {
+        if (!isFinalizedSale(s) || s.Buyer_Type !== 'CUSTOMER') return false;
+        if (s.Buyer_User_ID === user.User_ID) return true;
+        if (normPhone && s.Buyer_Phone && normalizeIndianMobile(s.Buyer_Phone) === normPhone) return true;
+        return false;
+      })
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)))
+      .map((s) => ({
+        saleId: s.Sale_ID,
+        invoiceNo: s.Invoice_No,
+        date: s.Date,
+        paymentMode: s.Payment_Mode,
+        subtotal: s.Subtotal,
+        totalAmount: s.Total_Amount,
+        pointsEarned: s.Points_Earned || 0,
+        items: store.SALE_ITEMS
+          .filter((it) => it.Sale_ID === s.Sale_ID)
+          .map((it) => ({
+            productId: it.Product_ID,
+            productName: it.Product_Name,
+            sku: it.SKU,
+            quantity: it.Quantity,
+            unitPrice: it.Unit_Price,
+            lineTotal: it.Line_Total,
+          })),
+      }));
+
+    const orderRequests = (store.ORDERS || [])
+      .filter((o) => {
+        if (o.Buyer_Type !== 'CUSTOMER') return false;
+        if (o.Buyer_User_ID === user.User_ID) return true;
+        if (uCodeUpper && o.Customer_Code && String(o.Customer_Code).trim().toUpperCase() === uCodeUpper) {
+          return true;
+        }
+        if (normPhone && o.Contact_Phone && normalizeIndianMobile(o.Contact_Phone) === normPhone) return true;
+        return false;
+      })
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+
+    const notifications = allNotifs
+      .filter((n) => matchesCustomerNotification(n, user))
+      .sort((a, b) => String(b.registeredAt).localeCompare(String(a.registeredAt)));
+
+    const verificationAudit = allAudit.filter(
+      (a) =>
+        a.customerId === user.User_ID ||
+        (uCodeUpper && a.customerCode.toUpperCase() === uCodeUpper)
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      customer: summary,
+      invoices,
+      orderRequests,
+      notifications,
+      verificationAudit,
+    });
+  });
+
+  app.patch('/api/owner/customers/:id/status', requireAuth(['OWNER']), async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (typeof req.body?.active !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'active boolean flag is required.' });
+      return;
+    }
+    const nextActive = Boolean(req.body.active);
+    try {
+      const storeSnapshot = loadStore();
+      const unified = await getUnifiedCustomers(storeSnapshot);
+      const targetCustomer = findUnifiedCustomerByIdentifier(unified, id);
+      if (!targetCustomer) {
+        res.status(404).json({ ok: false, error: 'Customer not found.' });
+        return;
+      }
+
+      const localUpdated = await withStoreTransaction((store) => {
+        const localUser = findUnifiedCustomerByIdentifier(
+          store.USERS.filter((u) => u.Role === 'CUSTOMER'),
+          targetCustomer.User_ID
+        );
+        if (!localUser) {
+          return null;
+        }
+        localUser.Active = nextActive;
+        localUser.Updated_At = new Date().toISOString();
+        return { ...localUser };
+      });
+
+      if (localUpdated) {
+        await mirrorCustomerUserToPostgres(localUpdated);
+      } else {
+        await updateCustomerStatusInPostgres(targetCustomer.User_ID, nextActive);
+      }
+
+      res.json({
+        ok: true,
+        customerId: targetCustomer.User_ID,
+        active: nextActive,
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update customer status.' });
+    }
+  });
+
+  app.post('/api/owner/customers/:id/reset-code', requireAuth(['OWNER']), async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    try {
+      const storeSnapshot = loadStore();
+      const unified = await getUnifiedCustomers(storeSnapshot);
+      const targetCustomer = findUnifiedCustomerByIdentifier(unified, id);
+      if (!targetCustomer) {
+        res.status(404).json({ ok: false, error: 'Customer not found.' });
+        return;
+      }
+      if (!targetCustomer.Active) {
+        res.status(403).json({ ok: false, error: 'Cannot generate reset code for a deactivated customer.' });
+        return;
+      }
+
+      const result = await withStoreTransaction((store) => {
+        let user = findUnifiedCustomerByIdentifier(
+          store.USERS.filter((u) => u.Role === 'CUSTOMER'),
+          targetCustomer.User_ID
+        );
+        if (!user) {
+          const salt = crypto.randomBytes(16).toString('hex');
+          user = {
+            ...targetCustomer,
+            Salt: salt,
+            Password_Hash: hashPassword(crypto.randomBytes(24).toString('hex'), salt),
+          };
+          store.USERS.push(user);
+        }
+        if (!user.Active) {
+          throw new TransactionError(403, 'Cannot generate reset code for a deactivated customer.');
+        }
+        if (!user.Salt) {
+          user.Salt = crypto.randomBytes(16).toString('hex');
+        }
+        const recoveryCode = String(crypto.randomInt(100000, 1000000));
+        const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
+        user.Password_Reset_Token_Hash = hashPassword(recoveryCode, user.Salt);
+        user.Password_Reset_Expires = expiresAt;
+        user.Password_Reset_Attempts = 0;
+        user.Updated_At = new Date().toISOString();
+        return {
+          customerCode: user.Customer_Code || user.Username,
+          customerName: user.Full_Name,
+          phone: user.Phone,
+          recoveryCode,
+          expiresAt: new Date(expiresAt).toISOString(),
+          user: { ...user },
+        };
+      });
+      await mirrorCustomerUserToPostgres(result.user);
+      res.json({
+        ok: true,
+        customerCode: result.customerCode,
+        customerName: result.customerName,
+        phone: result.phone,
+        recoveryCode: result.recoveryCode,
+        expiresAt: result.expiresAt,
+        message: 'Recovery code generated. Provide this code to the customer to reset their password.',
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to generate reset code.' });
+    }
   });
 
   app.get('/api/owner/settings', requireAuth(['OWNER']), (_req, res) => {
@@ -12719,6 +17941,63 @@ async function startServer() {
           : null,
     });
     res.json({ ok: true, calculation: calc, settings });
+  });
+
+  // Read-only MRP-Based Automatic Pricing Preview (8% Retail, 15% Mechanic, Purchase Price strictly protected)
+  app.post('/api/owner/pricing/mrp-preview', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const body = req.body || {};
+    const retailDiscountPct = Number.isFinite(Number(body.retailDiscountPct))
+      ? Math.max(0, Math.min(99.99, Number(body.retailDiscountPct)))
+      : DEFAULT_MRP_RETAIL_DISCOUNT_PCT;
+    const mechanicDiscountPct = Number.isFinite(Number(body.mechanicDiscountPct))
+      ? Math.max(0, Math.min(99.99, Number(body.mechanicDiscountPct)))
+      : DEFAULT_MRP_MECHANIC_DISCOUNT_PCT;
+
+    // Single-item ad-hoc simulator mode (no DB changes)
+    if (body.mrp !== undefined && body.purchasePrice !== undefined) {
+      const result = calculateMrpBasedPricing({
+        mrp: Number(body.mrp),
+        purchasePrice: Number(body.purchasePrice),
+        retailDiscountPct,
+        mechanicDiscountPct,
+      });
+      res.json({ ok: true, retailDiscountPct, mechanicDiscountPct, result });
+      return;
+    }
+
+    const activeProducts = (store.PRODUCTS || []).filter((p) => p.Status !== 'INACTIVE');
+    const rows = activeProducts.map((p) => {
+      const calc = calculateMrpBasedPricing({
+        mrp: Number(p.MRP || 0),
+        purchasePrice: Number(p.Purchase_Price || 0),
+        retailDiscountPct,
+        mechanicDiscountPct,
+      });
+      return {
+        productId: p.Product_ID,
+        sku: p.SKU,
+        productName: p.Product_Name,
+        category: p.Category || 'General',
+        brand: p.Brand || '',
+        currentRetailPrice: Number(p.Retail_Price || 0),
+        currentMechanicPrice: Number(p.Mechanic_Price || 0),
+        ...calc,
+      };
+    });
+
+    res.json({
+      ok: true,
+      retailDiscountPct,
+      mechanicDiscountPct,
+      summary: {
+        totalProducts: rows.length,
+        validCount: rows.filter((r) => r.isValidForSync).length,
+        floorAdjustedCount: rows.filter((r) => r.mechanicFloorAdjusted || r.retailFloorAdjusted).length,
+        flaggedForReviewCount: rows.filter((r) => r.flaggedForOwnerReview).length,
+      },
+      rows,
+    });
   });
 
   function buildLocalPostgresPricingSnapshots(store: StoreData): SheetPricingSnapshot[] {

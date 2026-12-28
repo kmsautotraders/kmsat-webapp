@@ -1,6 +1,6 @@
 /**
  * KMS AUTO TRADERS — Two Wheeler Spare Parts Stock Management System
- * Google Apps Script Secure Backend (Code.gs v4.1)
+ * Google Apps Script Secure Backend (Code.gs v4.2)
  *
  * Architecture:
  * - Google Sheets acts as the private database (never shared publicly).
@@ -15,6 +15,8 @@
  */
 
 var API_VERSION = '4.2';
+var STORAGE_HARDENING = 'FLUSH_READBACK_LOCK_V1';
+var WRITE_LOCK_TIMEOUT_MS = 25000;
 var SAFE_EXECUTION_BUDGET_MS = 35000;
 var PRODUCTS_CACHE_TTL_SEC = 120;
 var PRODUCTS_CACHE_MAX_CHUNK_BYTES = 80000;
@@ -65,7 +67,8 @@ var HEADERS = {
     'Order_ID', 'Date', 'Customer_Name', 'Customer_Phone', 'Vehicle_Model',
     'Items_Summary', 'Total_Amount', 'Status', 'Notes', 'Entered_By',
     'Order_No', 'Buyer_Type', 'Buyer_User_ID', 'Customer_Code',
-    'Request_Kind', 'Search_Query', 'Estimated_Points', 'Items_JSON'
+    'Request_Kind', 'Search_Query', 'Estimated_Points', 'Items_JSON',
+    'Staff_User_ID', 'Staff_Code', 'Staff_Name', 'Idempotency_Key', 'Updated_At'
   ],
   SETTINGS: ['Key', 'Value']
 };
@@ -110,7 +113,9 @@ var READ_ONLY_POST_ACTIONS = {
   getOrders: true,
   getCustomerLedger: true,
   getMechanicLedger: true,
-  productImage: true
+  productImage: true,
+  storageAudit: true,
+  verifyStorage: true
 };
 
 var CANONICAL_USER_HEADER_ALIASES = {
@@ -1009,6 +1014,24 @@ function doGet(e) {
     if (action === 'getOrders') {
       return sendJson(handleGetOrders(getToken));
     }
+    if (action === 'getUsers') {
+      return sendJson(handleGetUsers(getToken));
+    }
+    if (action === 'getPurchases') {
+      return sendJson(handleGetPurchases(getToken));
+    }
+    if (action === 'getSales') {
+      return sendJson(handleGetSales(getToken));
+    }
+    if (action === 'getStockMovements') {
+      return sendJson(handleGetStockMovements(getToken));
+    }
+    if (action === 'getSettings') {
+      return sendJson(handleGetSettings(getToken));
+    }
+    if (action === 'storageAudit' || action === 'verifyStorage') {
+      return sendJson(handleStorageAudit(getToken));
+    }
     if (action === 'search') {
       if (typeof handleApiProducts === 'function') {
         return sendJson(handleApiProducts(String(params.q || params.query || ''), params));
@@ -1072,12 +1095,29 @@ function doPost(e) {
       }));
     }
 
-    // Read-only actions bypass ScriptLock so concurrent Android/Web reads never wait up to 15s
+    // Read-only actions bypass ScriptLock so concurrent Android/Web reads never wait
     if (!READ_ONLY_POST_ACTIONS[action]) {
       if (typeof LockService !== 'undefined' && LockService && typeof LockService.getScriptLock === 'function') {
         lock = LockService.getScriptLock();
-        lock.waitLock(15000);
-        lockAcquired = true;
+        try {
+          if (typeof lock.tryLock === 'function') {
+            lockAcquired = Boolean(lock.tryLock(WRITE_LOCK_TIMEOUT_MS));
+          } else {
+            lock.waitLock(WRITE_LOCK_TIMEOUT_MS);
+            lockAcquired = true;
+          }
+        } catch (lockErr) {
+          lockAcquired = false;
+        }
+        if (!lockAcquired) {
+          return jsonResponse(attachTimingMeta_({
+            ok: false,
+            success: false,
+            verified: false,
+            errorCode: 'LOCK_TIMEOUT',
+            error: 'Another write is currently updating Google Sheets. Please retry in a few seconds.'
+          }));
+        }
       }
     }
 
@@ -1106,6 +1146,8 @@ function doPost(e) {
         return jsonResponse(handleCheckOwnerPasswordStatus(body));
       case 'setupMissingOwnerPassword':
         return jsonResponse(handleSetupMissingOwnerPassword(body));
+      case 'resetOwnerPassword':
+        return jsonResponse(handleResetOwnerPassword(body, token));
       case 'claimOwner':
         return jsonResponse(handleClaimOwner(body));
       case 'login':
@@ -1196,6 +1238,9 @@ function doPost(e) {
         return jsonResponse(handleGetOrders(token));
       case 'updateOrderStatus':
         return jsonResponse(handleUpdateOrderStatus(token, body));
+      case 'storageAudit':
+      case 'verifyStorage':
+        return jsonResponse(handleStorageAudit(token));
       default:
         return jsonResponse(attachTimingMeta_({ ok: false, success: false, error: 'Invalid API action: ' + action }));
     }
@@ -1229,7 +1274,23 @@ function hashPassword(password, salt) {
   return Utilities.base64Encode(digest);
 }
 
+function getOwnerTokenVersion_() {
+  try {
+    var val = Number(PropertiesService.getScriptProperties().getProperty('OWNER_TOKEN_VERSION') || '0');
+    return isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function bumpOwnerTokenVersion_() {
+  var next = getOwnerTokenVersion_() + 1;
+  PropertiesService.getScriptProperties().setProperty('OWNER_TOKEN_VERSION', String(next));
+  return next;
+}
+
 function signToken(user) {
+  var roleUpper = String(user.Role || '').trim().toUpperCase();
   var payload = {
     userId: user.User_ID,
     username: user.Username,
@@ -1237,6 +1298,9 @@ function signToken(user) {
     role: user.Role,
     exp: Date.now() + 1000 * 60 * 60 * 24 * 7 // 7 days
   };
+  if (roleUpper === 'OWNER') {
+    payload.tv = getOwnerTokenVersion_();
+  }
   var payloadB64 = Utilities.base64EncodeWebSafe(JSON.stringify(payload));
   var sigBytes = Utilities.computeHmacSha256Signature(payloadB64, getSecret());
   var sigB64 = Utilities.base64EncodeWebSafe(sigBytes);
@@ -1262,10 +1326,13 @@ function isSheetUserActive_(activeVal) {
 }
 
 function verifyToken(token, allowedRoles) {
-  if (!token || token.indexOf('.') === -1) {
+  if (!token || typeof token !== 'string' || token.indexOf('.') === -1) {
     throw new Error('Authentication required');
   }
   var parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new Error('Invalid session token');
+  }
   var payloadB64 = parts[0];
   var sigB64 = parts[1];
   var expectedBytes = Utilities.computeHmacSha256Signature(payloadB64, getSecret());
@@ -1281,6 +1348,13 @@ function verifyToken(token, allowedRoles) {
   var tokenRole = String(payload.role || '').trim().toUpperCase();
   if (allowedRoles && allowedRoles.indexOf(tokenRole) === -1) {
     throw new Error('Access denied for role: ' + tokenRole);
+  }
+  if (tokenRole === 'OWNER') {
+    var activeOwnerVer = getOwnerTokenVersion_();
+    var tokenVer = Number(payload.tv || 0);
+    if (activeOwnerVer > 0 && tokenVer !== activeOwnerVer) {
+      throw new Error('Session expired after password reset. Please login again.');
+    }
   }
   return payload;
 }
@@ -1378,6 +1452,8 @@ function handleDiagnostics() {
       'health',
       'ping',
       'diagnostics',
+      'storageAudit',
+      'verifyStorage',
       'authStatus',
       'login',
       'mechanicLogin',
@@ -1391,10 +1467,169 @@ function handleDiagnostics() {
       'getCustomerProducts',
       'getMechanicProducts',
       'getOwnerProducts',
-      'getOwnerDashboard'
+      'getOwnerDashboard',
+      'getPurchases',
+      'getSales',
+      'getOrders',
+      'getUsers',
+      'getSettings',
+      'getStockMovements'
     ],
+    storageHardening: STORAGE_HARDENING,
     timestamp: new Date().toISOString()
   }, mon);
+}
+
+function handleStorageAudit(token) {
+  var mon = createExecMonitor_('storageAudit');
+  var isOwnerAuthed = false;
+  if (token) {
+    try {
+      verifyToken(token, ['OWNER']);
+      isOwnerAuthed = true;
+    } catch (_) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        errorCode: 'AUTH_REQUIRED',
+        error: 'Valid OWNER session token is required for full storage audit.'
+      }, mon);
+    }
+  }
+
+  var ss = getSpreadsheet_();
+  var requiredSheets = Object.keys(SHEETS);
+  var sheetsPresent = [];
+  var missingSheets = [];
+  var sheetStats = {};
+
+  if (ss && typeof ss.getSheets === 'function') {
+    var all = ss.getSheets();
+    for (var i = 0; i < all.length; i++) {
+      var sName = String(all[i].getName() || '');
+      sheetsPresent.push(sName);
+    }
+  }
+
+  for (var r = 0; r < requiredSheets.length; r++) {
+    var key = SHEETS[requiredSheets[r]];
+    var foundSheet = findSheetCaseInsensitive_(ss, key);
+    if (!foundSheet) {
+      missingSheets.push(key);
+      if (isOwnerAuthed) {
+        sheetStats[key] = { exists: false, rowCount: 0, headers: [] };
+      }
+      continue;
+    }
+    if (isOwnerAuthed) {
+      var lastRow = foundSheet.getLastRow();
+      var lastCol = foundSheet.getLastColumn();
+      var headers = [];
+      if (lastRow > 0 && lastCol > 0) {
+        headers = foundSheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+          return String(h || '').trim();
+        });
+      }
+      sheetStats[key] = {
+        exists: true,
+        sheetName: String(foundSheet.getName() || key),
+        rowCount: Math.max(0, lastRow - 1),
+        columnCount: lastCol,
+        headers: headers
+      };
+    }
+  }
+
+  var out = {
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    storageHardening: STORAGE_HARDENING,
+    spreadsheetConnected: Boolean(ss),
+    spreadsheetIdMasked: getMaskedSpreadsheetId_(ss),
+    sheetsPresent: sheetsPresent,
+    missingSheets: missingSheets,
+    authenticated: isOwnerAuthed,
+    timestamp: new Date().toISOString()
+  };
+  if (isOwnerAuthed) {
+    out.sheets = sheetStats;
+  }
+  return attachTimingMeta_(out, mon);
+}
+
+function generateUniqueId_(prefix) {
+  var rand = '';
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities && typeof Utilities.getUuid === 'function') {
+      rand = String(Utilities.getUuid()).replace(/-/g, '').slice(0, 8).toUpperCase();
+    }
+  } catch (_) {}
+  if (!rand) {
+    rand = Math.random().toString(36).slice(2, 10).toUpperCase();
+  }
+  return String(prefix || 'REC') + '-' + Date.now() + '-' + rand;
+}
+
+function flushSheetWrites_() {
+  try {
+    if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp && typeof SpreadsheetApp.flush === 'function') {
+      SpreadsheetApp.flush();
+    }
+  } catch (_) {}
+}
+
+function flushAndVerifyRowById_(sheetName, idColName, expectedId, expectedFields) {
+  flushSheetWrites_();
+  invalidateSheetCache_(sheetName);
+  var bundle = readSheetDataBundle_(sheetName, { bypassCache: true });
+  var targetId = String(expectedId || '').trim();
+  if (!targetId) {
+    return { ok: false, errorCode: 'MISSING_RECORD_ID', error: 'Cannot verify write without a record ID.' };
+  }
+  var matched = null;
+  for (var i = bundle.objects.length - 1; i >= 0; i--) {
+    var row = bundle.objects[i];
+    if (String(row[idColName] || '').trim() === targetId) {
+      matched = row;
+      break;
+    }
+  }
+  if (!matched) {
+    return {
+      ok: false,
+      errorCode: 'READBACK_VERIFICATION_FAILED',
+      error: 'Saved record (' + targetId + ') was not found in ' + sheetName + ' after flush.'
+    };
+  }
+  if (expectedFields && typeof expectedFields === 'object') {
+    var keys = Object.keys(expectedFields);
+    for (var k = 0; k < keys.length; k++) {
+      var field = keys[k];
+      var expVal = expectedFields[field];
+      if (expVal === undefined) continue;
+      var actVal = matched[field];
+      if (typeof expVal === 'number' && isFinite(expVal)) {
+        var actNum = parseSheetNumericValue_(actVal);
+        if (actNum === null || Math.abs(actNum - expVal) >= 0.01) {
+          return {
+            ok: false,
+            errorCode: 'READBACK_VERIFICATION_FAILED',
+            error: 'Verification mismatch on ' + sheetName + '.' + field + ' for ' + targetId + '.'
+          };
+        }
+      } else {
+        if (String(actVal === undefined || actVal === null ? '' : actVal).trim() !== String(expVal).trim()) {
+          return {
+            ok: false,
+            errorCode: 'READBACK_VERIFICATION_FAILED',
+            error: 'Verification mismatch on ' + sheetName + '.' + field + ' for ' + targetId + '.'
+          };
+        }
+      }
+    }
+  }
+  return { ok: true, rowNumber: matched._rowNumber, verifiedRow: matched };
 }
 
 function handleAuthStatus() {
@@ -1645,10 +1880,19 @@ function handleLogin(body) {
       }, mon);
     }
     var failReason = missingAuthFields ? 'MISSING_PASSWORD_HASH' : 'INVALID_PASSWORD';
+    var firstStoredHash = candidates.length > 0 ? cleanInvisibleAndTrim_(candidates[0].Password_Hash) : '';
+    var diagHashFormat = !firstStoredHash
+      ? 'EMPTY'
+      : (firstStoredHash.length === 44 && firstStoredHash.slice(-1) === '=')
+        ? 'SHA256_ITERATED_BASE64'
+        : /^[0-9a-f]{128}$/i.test(firstStoredHash)
+          ? 'SCRYPT_HEX_INCOMPATIBLE'
+          : 'UNKNOWN';
     logAuthDiagnostic_('warn', {
       action: 'login',
       outcome: 'REJECTED',
       reasonCode: failReason,
+      hashFormat: diagHashFormat,
       identifierKind: identifierKind,
       expectedRole: expectedRole,
       usersSheetFound: true,
@@ -1661,9 +1905,12 @@ function handleLogin(body) {
       ok: false,
       success: false,
       reasonCode: failReason,
+      hashFormat: diagHashFormat,
       error: missingAuthFields
         ? 'Invalid username or password. Note: matching USERS row is missing Password_Hash or Salt.'
-        : 'Invalid username or password.'
+        : diagHashFormat === 'SCRYPT_HEX_INCOMPATIBLE'
+          ? 'Invalid username or password. Stored Password_Hash is a 128-char hex scrypt hash (Node.js ERP format), incompatible with Apps Script SHA-256 Base64.'
+          : 'Invalid username or password.'
     }, mon);
   }
 
@@ -1773,8 +2020,10 @@ function handleVerifySession(token, body) {
 /* -------------------- ONE-TIME MISSING OWNER PASSWORD SETUP -------------------- */
 
 function findOwnerRowsForRecovery_(usernameInput) {
-  var needle = String(usernameInput || '').trim().toLowerCase();
-  var needleDigits = needle.replace(/\D/g, '');
+  var rawInput = cleanInvisibleAndTrim_(usernameInput);
+  var needle = rawInput.toLowerCase();
+  var isPhoneInput = isPhoneLookupInput_(rawInput);
+  var needlePhoneDigits = isPhoneInput ? normalizePhoneDigits_(rawInput) : '';
   var bundle = readSheetDataBundle_(SHEETS.USERS, { bypassCache: true });
   var headers = bundle.headers || [];
   var saltCol = findHeaderColNumber_(headers, 'Salt');
@@ -1784,11 +2033,11 @@ function findOwnerRowsForRecovery_(usernameInput) {
 
   for (var i = 0; i < rows.length; i++) {
     var u = rows[i];
-    var role = String(u.Role || '').trim().toUpperCase();
-    var uName = String(u.Username || '').trim().toLowerCase();
-    var uPhoneDigits = String(u.Phone || '').replace(/\D/g, '');
+    var role = cleanInvisibleAndTrim_(u.Role).toUpperCase();
+    var uName = normalizeUserIdentifier_(u.Username);
+    var uPhoneDigits = normalizePhoneDigits_(u.Phone);
     var idMatches = Boolean(needle && uName === needle) ||
-      Boolean(needleDigits.length >= 7 && uPhoneDigits.length >= 7 && uPhoneDigits.slice(-10) === needleDigits.slice(-10));
+      Boolean(needlePhoneDigits.length === 10 && uPhoneDigits.length === 10 && uPhoneDigits === needlePhoneDigits);
     if (idMatches) {
       matches.push({ row: u, role: role });
     }
@@ -1865,11 +2114,19 @@ function handleCheckOwnerPasswordStatus(body) {
 
   var target = ownerMatches[0].row;
   var active = isSheetUserActive_(target.Active);
-  var saltVal = String(target.Salt || '').trim();
-  var hashVal = String(target.Password_Hash || '').trim();
+  var saltVal = cleanInvisibleAndTrim_(target.Salt);
+  var hashVal = cleanInvisibleAndTrim_(target.Password_Hash);
   var saltPopulated = saltVal.length > 0;
   var hashPopulated = hashVal.length > 0;
   var hashIsV42Base64 = hashVal.length === 44 && hashVal.slice(-1) === '=';
+  var hashIsScryptHex = /^[0-9a-f]{128}$/i.test(hashVal);
+  var hashFormat = !hashPopulated
+    ? 'EMPTY'
+    : hashIsV42Base64
+      ? 'SHA256_ITERATED_BASE64'
+      : hashIsScryptHex
+        ? 'SCRYPT_HEX_INCOMPATIBLE'
+        : 'UNKNOWN';
   var setupEligible = active && (!saltPopulated || !hashPopulated);
 
   return attachTimingMeta_({
@@ -1877,18 +2134,23 @@ function handleCheckOwnerPasswordStatus(body) {
     success: true,
     version: API_VERSION,
     found: true,
-    username: String(target.Username || '').trim().toLowerCase(),
+    username: normalizeUserIdentifier_(target.Username),
     role: 'OWNER',
     active: active,
     saltPopulated: saltPopulated,
     hashPopulated: hashPopulated,
     hashFormatValid: hashIsV42Base64,
+    hashFormat: hashFormat,
     setupEligible: setupEligible,
     message: !active
       ? 'OWNER row is inactive (Active must be TRUE in USERS sheet).'
       : setupEligible
         ? 'Eligible for one-time missing password setup (Salt and/or Password_Hash is empty).'
-        : 'Salt and Password_Hash are already populated. One-time setup is locked to protect existing credentials.'
+        : hashIsScryptHex
+          ? 'Salt and Password_Hash are populated, but Password_Hash is a 128-char hex scrypt hash (Node.js ERP format) which does not match Apps Script SHA-256 Base64 (44 chars). Existing credentials were not modified.'
+          : !hashIsV42Base64
+            ? 'Salt and Password_Hash are populated, but Password_Hash does not match Apps Script 44-char SHA-256 Base64 format. Existing credentials were not modified.'
+            : 'Salt and Password_Hash are already populated. One-time setup is locked to protect existing credentials.'
   }, mon);
 }
 
@@ -2063,6 +2325,338 @@ function setupMissingOwnerPasswordFromEditor() {
       : String(result.error || 'Setup failed.'),
     ui.ButtonSet.OK
   );
+}
+
+/**
+ * Core internal helper for the separate Owner Password Reset workflow.
+ * Preserves User_ID, Username, Full_Name, Phone, Role, Active, and all other rows/tabs.
+ * Updates ONLY Salt and Password_Hash cells, verifies read-back against hashPassword(),
+ * invalidates all prior OWNER session tokens via OWNER_TOKEN_VERSION, and never logs secrets.
+ */
+function executeOwnerPasswordReset_(usernameInput, newPassword, authSource) {
+  var mon = createExecMonitor_('resetOwnerPassword');
+  var cleanTarget = String(usernameInput || '').trim();
+  var nextPw = String(newPassword || '');
+
+  if (!cleanTarget) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Existing OWNER Username (or 10-digit Phone) is required.'
+    }, mon);
+  }
+  if (nextPw.length < 8) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'New password must be at least 8 characters long.'
+    }, mon);
+  }
+
+  var lookup = findOwnerRowsForRecovery_(cleanTarget);
+  if (lookup.saltCol <= 0 || lookup.hashCol <= 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'USERS sheet is missing required Salt or Password_Hash column headers.'
+    }, mon);
+  }
+
+  var ownerMatches = lookup.matches.filter(function (m) { return m.role === 'OWNER'; });
+  if (lookup.matches.length === 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Existing OWNER row not found. No duplicate OWNER account will be created.'
+    }, mon);
+  }
+  if (ownerMatches.length === 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Access denied: matched account is not an OWNER row.'
+    }, mon);
+  }
+  if (ownerMatches.length > 1) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'Multiple matching OWNER rows found. Resolve duplicates in USERS sheet first.'
+    }, mon);
+  }
+
+  var target = ownerMatches[0].row;
+  if (!isSheetUserActive_(target.Active)) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      error: 'This OWNER account is inactive (Active must be TRUE in USERS sheet).'
+    }, mon);
+  }
+
+  var rowNum = target._rowNumber;
+  var newSalt = Utilities.getUuid();
+  var newHash = hashPassword(nextPw, newSalt);
+
+  // Update ONLY Salt and Password_Hash cells of the existing OWNER row
+  lookup.sheet.getRange(rowNum, lookup.saltCol, 1, 1).setValue(newSalt);
+  lookup.sheet.getRange(rowNum, lookup.hashCol, 1, 1).setValue(newHash);
+  flushSheetWrites_();
+  invalidateSheetCache_(SHEETS.USERS);
+
+  // Read-back verification (never exposes Salt, Password_Hash, or password)
+  var readSalt = String(lookup.sheet.getRange(rowNum, lookup.saltCol, 1, 1).getValues()[0][0] || '').trim();
+  var readHash = String(lookup.sheet.getRange(rowNum, lookup.hashCol, 1, 1).getValues()[0][0] || '').trim();
+  var saltPopulated = readSalt.length > 0;
+  var hashPopulated = readHash.length === 44 && readHash.slice(-1) === '=';
+  var hashMatches = saltPopulated && hashPopulated && constantTimeEqual_(hashPassword(nextPw, readSalt), readHash);
+
+  if (!hashMatches) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      saltPopulated: saltPopulated,
+      hashPopulated: hashPopulated,
+      errorCode: 'READBACK_VERIFICATION_FAILED',
+      error: 'Password reset write could not be verified on read-back.'
+    }, mon);
+  }
+
+  // Invalidate ALL previously issued Google Sheets OWNER session tokens immediately
+  bumpOwnerTokenVersion_();
+
+  var resolvedUsername = String(target.Username || '').trim().toLowerCase();
+  logAuthDiagnostic_('info', {
+    action: 'resetOwnerPassword',
+    outcome: 'SUCCESS',
+    reasonCode: 'OK',
+    authSource: String(authSource || 'UNKNOWN'),
+    role: 'OWNER',
+    sessionsInvalidated: true
+  });
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    version: API_VERSION,
+    verified: true,
+    passwordReset: true,
+    oldSessionsInvalidated: true,
+    requiresRelogin: true,
+    saltPopulated: true,
+    hashPopulated: true,
+    username: resolvedUsername,
+    role: 'OWNER',
+    message: 'Owner password reset and read-back verified. All prior Google Sheets Owner sessions have been invalidated. Please sign in again with your new password.'
+  }, mon);
+}
+
+/**
+ * Separate authenticated API endpoint for resetting an existing OWNER password.
+ * NEVER touches One-Time Setup rules (which remain locked when Salt & Password_Hash are populated).
+ * Fails closed unless authorized by either:
+ *   1) A valid OWNER session token, OR
+ *   2) A constant-time match against Script Property OWNER_RESET_SECRET.
+ */
+function handleResetOwnerPassword(body, token) {
+  var mon = createExecMonitor_('resetOwnerPassword');
+  var confirmAuthorized = Boolean(body && body.confirmAuthorized === true);
+  if (!confirmAuthorized) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      errorCode: 'CONFIRMATION_REQUIRED',
+      error: 'Explicit Owner authorization (confirmAuthorized: true) is required before resetting the password.'
+    }, mon);
+  }
+
+  var authSource = '';
+  if (token) {
+    try {
+      verifyToken(token, ['OWNER']);
+      authSource = 'OWNER_TOKEN';
+    } catch (_) {
+      authSource = '';
+    }
+  }
+
+  if (!authSource) {
+    var configuredSecret = String(PropertiesService.getScriptProperties().getProperty('OWNER_RESET_SECRET') || '').trim();
+    var providedSecret = String((body && body.resetSecret) || '').trim();
+    if (!configuredSecret) {
+      logAuthDiagnostic_('warn', {
+        action: 'resetOwnerPassword',
+        outcome: 'REJECTED',
+        reasonCode: 'RESET_SECRET_NOT_CONFIGURED'
+      });
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        errorCode: 'RESET_SECRET_NOT_CONFIGURED',
+        error: 'Remote Owner Password Reset is locked until OWNER_RESET_SECRET is configured in Apps Script Project Settings (Script Properties) and APPS_SCRIPT_OWNER_RESET_SECRET on the server. Alternatively, run resetOwnerPasswordFromEditor() directly in Google Sheets -> Extensions -> Apps Script.'
+      }, mon);
+    }
+    if (!providedSecret || !constantTimeEqual_(providedSecret, configuredSecret)) {
+      logAuthDiagnostic_('warn', {
+        action: 'resetOwnerPassword',
+        outcome: 'REJECTED',
+        reasonCode: 'RESET_AUTH_INVALID'
+      });
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        errorCode: 'RESET_AUTH_INVALID',
+        error: 'Unauthorized Owner password reset request.'
+      }, mon);
+    }
+    authSource = 'SERVER_RESET_SECRET';
+  }
+
+  var usernameInput = String((body && body.username) || '').trim();
+  var newPassword = String((body && (body.newPassword !== undefined ? body.newPassword : body.password)) || '');
+  return executeOwnerPasswordReset_(usernameInput, newPassword, authSource);
+}
+
+/**
+ * UI-free Owner Password Reset helper runnable directly from the Apps Script Editor (Run button)
+ * without SpreadsheetApp.getUi().
+ *
+ * Set these 4 temporary properties in Apps Script -> Project Settings -> Script Properties:
+ *   - OWNER_RESET_USERNAME          (e.g. kmsautotraders)
+ *   - OWNER_RESET_NEW_PASSWORD      (minimum 8 characters)
+ *   - OWNER_RESET_CONFIRM_PASSWORD  (must match OWNER_RESET_NEW_PASSWORD)
+ *   - OWNER_RESET_CONFIRM           (must equal: RESET OWNER PASSWORD)
+ *
+ * Then select resetOwnerPasswordFromEditor and click Run.
+ * All temporary password/confirmation properties are automatically deleted in finally.
+ * Updates ONLY Salt and Password_Hash on the existing active OWNER row, uses LockService,
+ * flushes and verifies read-back against hashPassword(), invalidates prior OWNER tokens,
+ * and returns/logs ONLY a safe status object (never passwords, salts, or hashes).
+ */
+function resetOwnerPasswordFromEditor() {
+  var props = PropertiesService.getScriptProperties();
+  var targetUser = String(props.getProperty('OWNER_RESET_USERNAME') || '').trim();
+  var newPw = String(props.getProperty('OWNER_RESET_NEW_PASSWORD') || '');
+  var confirmPw = String(props.getProperty('OWNER_RESET_CONFIRM_PASSWORD') || '');
+  var confirmPhrase = String(props.getProperty('OWNER_RESET_CONFIRM') || '').trim();
+
+  var scrubTempSecretProps = function (includeUsername) {
+    try { props.deleteProperty('OWNER_RESET_NEW_PASSWORD'); } catch (_) {}
+    try { props.deleteProperty('OWNER_RESET_CONFIRM_PASSWORD'); } catch (_) {}
+    try { props.deleteProperty('OWNER_RESET_CONFIRM'); } catch (_) {}
+    if (includeUsername) {
+      try { props.deleteProperty('OWNER_RESET_USERNAME'); } catch (_) {}
+    }
+  };
+
+  var finish = function (payload) {
+    try { Logger.log(JSON.stringify(payload)); } catch (_) {}
+    return payload;
+  };
+
+  if (!targetUser || !newPw || !confirmPw || !confirmPhrase) {
+    return finish({
+      ok: false,
+      success: false,
+      errorCode: 'MISSING_EDITOR_INPUTS',
+      error: 'Set OWNER_RESET_USERNAME, OWNER_RESET_NEW_PASSWORD, OWNER_RESET_CONFIRM_PASSWORD, and OWNER_RESET_CONFIRM ("RESET OWNER PASSWORD") in Project Settings -> Script Properties before clicking Run.'
+    });
+  }
+
+  if (confirmPhrase !== 'RESET OWNER PASSWORD') {
+    scrubTempSecretProps(false);
+    return finish({
+      ok: false,
+      success: false,
+      errorCode: 'CONFIRMATION_REQUIRED',
+      error: 'OWNER_RESET_CONFIRM must equal "RESET OWNER PASSWORD". Password was not changed and temporary properties were cleared.'
+    });
+  }
+
+  if (newPw.length < 8) {
+    scrubTempSecretProps(false);
+    return finish({
+      ok: false,
+      success: false,
+      errorCode: 'WEAK_PASSWORD',
+      error: 'New password must be at least 8 characters long. Password was not changed and temporary properties were cleared.'
+    });
+  }
+
+  if (!constantTimeEqual_(confirmPw, newPw)) {
+    scrubTempSecretProps(false);
+    return finish({
+      ok: false,
+      success: false,
+      errorCode: 'PASSWORD_MISMATCH',
+      error: 'OWNER_RESET_CONFIRM_PASSWORD does not match OWNER_RESET_NEW_PASSWORD. Password was not changed and temporary properties were cleared.'
+    });
+  }
+
+  var lock = null;
+  var lockAcquired = false;
+  var resetSucceeded = false;
+  try {
+    if (typeof LockService !== 'undefined' && LockService && typeof LockService.getScriptLock === 'function') {
+      lock = LockService.getScriptLock();
+      try {
+        if (typeof lock.tryLock === 'function') {
+          lockAcquired = Boolean(lock.tryLock(WRITE_LOCK_TIMEOUT_MS));
+        } else {
+          lock.waitLock(WRITE_LOCK_TIMEOUT_MS);
+          lockAcquired = true;
+        }
+      } catch (_) {
+        lockAcquired = false;
+      }
+      if (!lockAcquired) {
+        return finish({
+          ok: false,
+          success: false,
+          verified: false,
+          errorCode: 'LOCK_TIMEOUT',
+          error: 'Could not acquire ScriptLock. Another write is in progress; please retry in a few seconds.'
+        });
+      }
+    }
+
+    var result = executeOwnerPasswordReset_(targetUser, newPw, 'APPS_SCRIPT_EDITOR');
+    resetSucceeded = Boolean(result && result.ok === true && result.verified === true);
+    if (!resetSucceeded) {
+      return finish({
+        ok: false,
+        success: false,
+        verified: false,
+        errorCode: (result && result.errorCode) || 'RESET_FAILED',
+        error: (result && result.error) || 'Owner password reset failed verification.'
+      });
+    }
+
+    return finish({
+      ok: true,
+      success: true,
+      verified: true,
+      passwordReset: true,
+      oldSessionsInvalidated: true,
+      requiresRelogin: true,
+      role: 'OWNER',
+      message: 'Owner password reset and read-back verified. Prior Google Sheets OWNER tokens are invalidated and temporary Script Properties have been cleared. Sign in again via the app with your new password.'
+    });
+  } catch (err) {
+    return finish({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: 'RESET_EXCEPTION',
+      error: err && err.message ? String(err.message) : 'Unexpected error during Owner password reset.'
+    });
+  } finally {
+    scrubTempSecretProps(resetSucceeded);
+    if (lock && lockAcquired) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
+  }
 }
 
 /* -------------------- ROLE-FILTERED & v3.x READ ENDPOINTS -------------------- */
@@ -2731,11 +3325,24 @@ function handleSaveProduct(token, body) {
     var rowValues = buildRowFromHeaders(headers, existingVals, updated);
     sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowValues]);
     getExecutionContext_().sheetWrites++;
-    invalidateSheetCache_(SHEETS.PRODUCTS);
+    var updateVerify = flushAndVerifyRowById_(SHEETS.PRODUCTS, 'Product_ID', updated.Product_ID, {
+      SKU: updated.SKU,
+      Current_Stock: updated.Current_Stock,
+      Retail_Price: updated.Retail_Price
+    });
+    if (!updateVerify.ok) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        verified: false,
+        errorCode: updateVerify.errorCode,
+        error: updateVerify.error
+      }, mon);
+    }
 
     if (currentStock !== beforeStock) {
       appendRowObject(SHEETS.STOCK_MOVEMENTS, {
-        Movement_ID: 'MOV-' + Date.now(),
+        Movement_ID: generateUniqueId_('MOV'),
         Date: new Date().toISOString(),
         Product_ID: updated.Product_ID,
         Product_Name: updated.Product_Name,
@@ -2748,12 +3355,20 @@ function handleSaveProduct(token, body) {
         Notes: 'Updated product stock via saveProduct',
         Performed_By: user.username
       });
+      flushSheetWrites_();
     }
-    return attachTimingMeta_({ ok: true, action: 'updated', product: formatOwnerProductRecord_(updated) }, mon);
+    return attachTimingMeta_({
+      ok: true,
+      success: true,
+      verified: true,
+      action: 'updated',
+      savedAt: new Date().toISOString(),
+      product: formatOwnerProductRecord_(updated)
+    }, mon);
   }
 
   // Create new product
-  productId = productId || ('PRD-' + Date.now());
+  productId = productId || generateUniqueId_('PRD');
   var rawInitStock = pickProductField_(p, ['Current_Stock', 'currentStock', 'current_stock', 'Opening_Stock']);
   var initialStock = Math.max(0, Math.floor(parseSheetNumericValue_(rawInitStock) || 0));
   var rawNewMinStock = parseSheetNumericValue_(pickProductField_(p, ['Minimum_Stock', 'minimumStock', 'minimum_stock']));
@@ -2776,11 +3391,23 @@ function handleSaveProduct(token, body) {
   var newRowValues = buildRowFromHeaders(headers, null, created);
   sheet.appendRow(newRowValues);
   getExecutionContext_().sheetWrites++;
-  invalidateSheetCache_(SHEETS.PRODUCTS);
+  var createVerify = flushAndVerifyRowById_(SHEETS.PRODUCTS, 'Product_ID', productId, {
+    SKU: created.SKU,
+    Current_Stock: created.Current_Stock
+  });
+  if (!createVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: createVerify.errorCode,
+      error: createVerify.error
+    }, mon);
+  }
 
   if (initialStock > 0) {
     appendRowObject(SHEETS.STOCK_MOVEMENTS, {
-      Movement_ID: 'MOV-' + Date.now(),
+      Movement_ID: generateUniqueId_('MOV'),
       Date: new Date().toISOString(),
       Product_ID: productId,
       Product_Name: name,
@@ -2793,8 +3420,16 @@ function handleSaveProduct(token, body) {
       Notes: 'Initial current stock on product creation',
       Performed_By: user.username
     });
+    flushSheetWrites_();
   }
-  return attachTimingMeta_({ ok: true, action: 'created', product: formatOwnerProductRecord_(created) }, mon);
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    action: 'created',
+    savedAt: new Date().toISOString(),
+    product: formatOwnerProductRecord_(created)
+  }, mon);
 }
 
 /**
@@ -2861,11 +3496,24 @@ function handleUpdateStock(token, body) {
   // Single batch row write instead of multiple cell setValue() calls
   sheet.getRange(rowNum, 1, 1, headers.length).setValues([rowCopy]);
   getExecutionContext_().sheetWrites++;
-  invalidateSheetCache_(SHEETS.PRODUCTS);
+  var stockVerify = flushAndVerifyRowById_(SHEETS.PRODUCTS, 'Product_ID', String(found.Product_ID || ''), {
+    Current_Stock: nextStock
+  });
+  if (!stockVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: stockVerify.errorCode,
+      error: stockVerify.error
+    }, mon);
+  }
 
+  var movId = generateUniqueId_('MOV');
+  var movTime = new Date().toISOString();
   appendRowObject(SHEETS.STOCK_MOVEMENTS, {
-    Movement_ID: 'MOV-' + Date.now(),
-    Date: new Date().toISOString(),
+    Movement_ID: movId,
+    Date: movTime,
     Product_ID: String(found.Product_ID || ''),
     Product_Name: String(found.Product_Name || found.Product_ID || ''),
     SKU: String(found.SKU || ''),
@@ -2877,13 +3525,18 @@ function handleUpdateStock(token, body) {
     Notes: String(body.notes || 'Authenticated stock update').trim(),
     Performed_By: user.username
   });
+  flushSheetWrites_();
 
   return attachTimingMeta_({
     ok: true,
+    success: true,
+    verified: true,
+    savedAt: movTime,
     sku: String(found.SKU || ''),
     productId: String(found.Product_ID || ''),
     stockBefore: beforeStock,
-    currentStock: nextStock
+    currentStock: nextStock,
+    movementId: movId
   }, mon);
 }
 
@@ -2901,8 +3554,32 @@ function handleDeleteProduct(token, body) {
     if ((productId && rowPid === productId) || (sku && rowSku === sku)) {
       sheet.deleteRow(rows[i]._rowNumber);
       getExecutionContext_().sheetWrites++;
+      flushSheetWrites_();
       invalidateSheetCache_(SHEETS.PRODUCTS);
-      return attachTimingMeta_({ ok: true }, mon);
+      var afterRows = readSheetObjects(SHEETS.PRODUCTS, { bypassCache: true });
+      var stillExists = false;
+      for (var k = 0; k < afterRows.length; k++) {
+        if (rowPid && String(afterRows[k].Product_ID || '').trim() === rowPid) {
+          stillExists = true;
+          break;
+        }
+      }
+      if (stillExists) {
+        return attachTimingMeta_({
+          ok: false,
+          success: false,
+          verified: false,
+          errorCode: 'READBACK_VERIFICATION_FAILED',
+          error: 'Product row still exists after delete attempt.'
+        }, mon);
+      }
+      return attachTimingMeta_({
+        ok: true,
+        success: true,
+        verified: true,
+        deletedProductId: rowPid,
+        savedAt: new Date().toISOString()
+      }, mon);
     }
   }
   return attachTimingMeta_({ ok: false, error: 'Product not found.' }, mon);
@@ -2934,7 +3611,7 @@ function handleRecordPurchase(token, body) {
 
   var before = Number(prod.Current_Stock || 0);
   var after = before + qty;
-  var purchaseId = 'PUR-' + Date.now();
+  var purchaseId = generateUniqueId_('PUR');
   var nowIso = new Date().toISOString();
 
   var rowCopy = (grid[prod._rowNumber - 1] || []).slice();
@@ -2970,7 +3647,7 @@ function handleRecordPurchase(token, body) {
   appendRowObject(SHEETS.PURCHASES, purchaseRecord);
 
   appendRowObject(SHEETS.STOCK_MOVEMENTS, {
-    Movement_ID: 'MOV-' + Date.now(),
+    Movement_ID: generateUniqueId_('MOV'),
     Date: nowIso,
     Product_ID: productId,
     Product_Name: prod.Product_Name || prod.Product_ID,
@@ -2984,7 +3661,31 @@ function handleRecordPurchase(token, body) {
     Performed_By: user.username
   });
 
-  return attachTimingMeta_({ ok: true, purchase: purchaseRecord, newStock: after }, mon);
+  var purVerify = flushAndVerifyRowById_(SHEETS.PURCHASES, 'Purchase_ID', purchaseId, {
+    Product_ID: productId,
+    Quantity: qty
+  });
+  var prodVerify = flushAndVerifyRowById_(SHEETS.PRODUCTS, 'Product_ID', productId, {
+    Current_Stock: after
+  });
+  if (!purVerify.ok || !prodVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: (!purVerify.ok ? purVerify.errorCode : prodVerify.errorCode),
+      error: (!purVerify.ok ? purVerify.error : prodVerify.error)
+    }, mon);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    savedAt: nowIso,
+    purchase: purchaseRecord,
+    newStock: after
+  }, mon);
 }
 
 function handleRecordSale(token, body) {
@@ -3049,7 +3750,7 @@ function handleRecordSale(token, body) {
     });
   }
 
-  var saleId = 'SAL-' + Date.now();
+  var saleId = generateUniqueId_('SAL');
   var invoiceNo = String(body.invoiceNo || ('INV-' + String(Date.now()).slice(-6))).trim();
   var nowIso = new Date().toISOString();
 
@@ -3080,7 +3781,7 @@ function handleRecordSale(token, body) {
       dirtyStockRowNums.push(line.rowNumber);
     }
     saleItemRecords.push({
-      Item_ID: 'SIT-' + Date.now() + '-' + k,
+      Item_ID: generateUniqueId_('SIT'),
       Sale_ID: saleId,
       Product_ID: line.prod.Product_ID,
       Product_Name: line.prod.Product_Name || line.prod.Product_ID,
@@ -3090,7 +3791,7 @@ function handleRecordSale(token, body) {
       Line_Total: line.lineTotal
     });
     movementRecords.push({
-      Movement_ID: 'MOV-' + Date.now() + '-' + k,
+      Movement_ID: generateUniqueId_('MOV'),
       Date: nowIso,
       Product_ID: line.prod.Product_ID,
       Product_Name: line.prod.Product_Name || line.prod.Product_ID,
@@ -3112,7 +3813,28 @@ function handleRecordSale(token, body) {
   appendRowsBulk_(SHEETS.SALE_ITEMS, saleItemRecords);
   appendRowsBulk_(SHEETS.STOCK_MOVEMENTS, movementRecords);
 
-  return attachTimingMeta_({ ok: true, sale: saleRecord }, mon);
+  var saleVerify = flushAndVerifyRowById_(SHEETS.SALES, 'Sale_ID', saleId, {
+    Invoice_No: invoiceNo,
+    Total_Amount: subtotal
+  });
+  if (!saleVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: saleVerify.errorCode,
+      error: saleVerify.error
+    }, mon);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    savedAt: nowIso,
+    sale: saleRecord,
+    saleItems: saleItemRecords
+  }, mon);
 }
 
 function handleGetPurchases(token) {
@@ -3144,16 +3866,17 @@ function handleSaveOrder(token, body) {
   var authUser = null;
   if (token) {
     try {
-      authUser = verifyToken(token, ['OWNER', 'MECHANIC', 'CUSTOMER']);
+      authUser = verifyToken(token, ['OWNER', 'STAFF', 'MECHANIC', 'CUSTOMER']);
     } catch (_) {
       authUser = null;
     }
   }
 
   var nowMs = Date.now();
-  var orderId = String(src.Order_ID || src.orderId || ('ORD-' + nowMs)).trim();
+  var nowIso = new Date(nowMs).toISOString();
+  var orderId = String(src.Order_ID || src.orderId || generateUniqueId_('ORD')).trim();
   var orderNo = String(src.Order_No || src.orderNo || ('KMS-ORD-' + String(nowMs).slice(-6))).trim();
-  var dateStr = String(src.Date || src.date || new Date(nowMs).toISOString()).trim();
+  var dateStr = String(src.Date || src.date || nowIso).trim();
   var buyerName = String(
     src.Buyer_Name || src.buyerName || src.Customer_Name || src.customerName ||
     (authUser && authUser.fullName) || (buyerType === 'MECHANIC' ? 'Mechanic' : '')
@@ -3166,6 +3889,7 @@ function handleSaveOrder(token, body) {
   var notes = String(src.Notes || src.notes || '').trim();
   var searchQuery = String(src.Search_Query || src.searchQuery || '').trim();
   var vehicleModel = String(src.Vehicle_Model || src.vehicleModel || '').trim();
+  var idempotencyKey = String(src.Idempotency_Key || src.idempotencyKey || '').trim();
   var rawItems = Array.isArray(src.Items || src.items) ? (src.Items || src.items) : [];
 
   var cleanItems = [];
@@ -3195,16 +3919,18 @@ function handleSaveOrder(token, body) {
   var totalAmount = Number(src.Total_Amount !== undefined ? src.Total_Amount : (src.totalAmount !== undefined ? src.totalAmount : calcTotal)) || 0;
   var estimatedPoints = Math.max(0, Math.floor(Number(src.Estimated_Points !== undefined ? src.Estimated_Points : (src.estimatedPoints || 0)) || 0));
   var requestKind = String(src.Request_Kind || src.requestKind || (cleanItems.length > 0 ? 'ORDER' : 'SEARCH_ENQUIRY')).trim().toUpperCase();
+  var allowedOrderStatuses = ['NEW', 'PENDING', 'CONFIRMED', 'PROCESSING', 'READY_FOR_DELIVERY', 'COMPLETED', 'CANCELLED'];
   var status = String(src.Status || src.status || 'NEW').trim().toUpperCase();
-  if (['NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].indexOf(status) === -1) status = 'NEW';
+  if (allowedOrderStatuses.indexOf(status) === -1) status = 'NEW';
   var itemsSummary = String(src.Items_Summary || src.itemsSummary || summaryParts.join(', ') || searchQuery || notes || 'Enquiry').trim();
 
   var existingOrders = readSheetObjects(SHEETS.ORDERS, { bypassCache: true });
   for (var eIdx = 0; eIdx < existingOrders.length; eIdx++) {
     var ex = existingOrders[eIdx];
     if ((orderId && String(ex.Order_ID || '').trim() === orderId) ||
-        (orderNo && String(ex.Order_No || '').trim() === orderNo)) {
-      return attachTimingMeta_({ ok: true, deduplicated: true, orderId: ex.Order_ID, orderNo: ex.Order_No || orderNo }, mon);
+        (orderNo && String(ex.Order_No || '').trim() === orderNo) ||
+        (idempotencyKey && String(ex.Idempotency_Key || '').trim() === idempotencyKey)) {
+      return attachTimingMeta_({ ok: true, success: true, verified: true, deduplicated: true, orderId: ex.Order_ID, orderNo: ex.Order_No || orderNo }, mon);
     }
   }
 
@@ -3226,17 +3952,49 @@ function handleSaveOrder(token, body) {
     Request_Kind: requestKind,
     Search_Query: searchQuery,
     Estimated_Points: estimatedPoints,
-    Items_JSON: JSON.stringify(cleanItems)
+    Items_JSON: JSON.stringify(cleanItems),
+    Staff_User_ID: String(src.Staff_User_ID || src.staffUserId || (authUser && authUser.role === 'STAFF' ? authUser.userId : '')).trim(),
+    Staff_Code: String(src.Staff_Code || src.staffCode || '').trim(),
+    Staff_Name: String(src.Staff_Name || src.staffName || '').trim(),
+    Idempotency_Key: idempotencyKey,
+    Updated_At: nowIso
   };
 
   appendRowObject(SHEETS.ORDERS, rowObj);
-  return attachTimingMeta_({ ok: true, orderId: orderId, orderNo: orderNo, status: status }, mon);
+  var orderVerify = flushAndVerifyRowById_(SHEETS.ORDERS, 'Order_ID', orderId, {
+    Order_No: orderNo,
+    Status: status
+  });
+  if (!orderVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: orderVerify.errorCode,
+      error: orderVerify.error
+    }, mon);
+  }
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    savedAt: nowIso,
+    orderId: orderId,
+    orderNo: orderNo,
+    status: status
+  }, mon);
 }
 
 function handleGetOrders(token) {
   var mon = createExecMonitor_('handleGetOrders');
-  verifyToken(token, ['OWNER']);
+  var user = verifyToken(token, ['OWNER', 'STAFF']);
+  var isStaff = String(user.role || '').toUpperCase() === 'STAFF';
   var rawOrders = readSheetObjects(SHEETS.ORDERS, { bypassCache: true }).reverse();
+  if (isStaff) {
+    rawOrders = rawOrders.filter(function (r) {
+      return String(r.Staff_User_ID || '').trim() === String(user.userId || '').trim();
+    });
+  }
   var orders = rawOrders.map(function (r) {
     var items = [];
     var rawJson = String(r.Items_JSON || '').trim();
@@ -3266,36 +4024,68 @@ function handleGetOrders(token) {
       Items: items,
       Total_Amount: Number(r.Total_Amount || 0) || 0,
       Estimated_Points: Math.max(0, Math.floor(Number(r.Estimated_Points || 0) || 0)),
-      Status: String(r.Status || 'NEW').trim().toUpperCase()
+      Status: String(r.Status || 'NEW').trim().toUpperCase(),
+      Staff_User_ID: String(r.Staff_User_ID || '').trim(),
+      Staff_Code: String(r.Staff_Code || '').trim(),
+      Staff_Name: String(r.Staff_Name || '').trim(),
+      Updated_At: String(r.Updated_At || '').trim()
     };
   });
-  return attachTimingMeta_({ ok: true, orders: orders }, mon);
+  return attachTimingMeta_({ ok: true, success: true, orders: orders }, mon);
 }
 
 function handleUpdateOrderStatus(token, body) {
   var mon = createExecMonitor_('handleUpdateOrderStatus');
-  verifyToken(token, ['OWNER']);
+  var user = verifyToken(token, ['OWNER', 'STAFF']);
+  var isStaff = String(user.role || '').toUpperCase() === 'STAFF';
   var targetId = String((body && (body.orderId || body.Order_ID || body.orderNo || body.Order_No)) || '').trim();
   var nextStatus = String((body && (body.status || body.Status)) || '').trim().toUpperCase();
+  var allowedStatuses = ['NEW', 'PENDING', 'CONFIRMED', 'PROCESSING', 'READY_FOR_DELIVERY', 'COMPLETED', 'CANCELLED'];
   if (!targetId) {
     return attachTimingMeta_({ ok: false, error: 'Order ID is required.' }, mon);
   }
-  if (['NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].indexOf(nextStatus) === -1) {
-    return attachTimingMeta_({ ok: false, error: 'Invalid order status.' }, mon);
+  if (allowedStatuses.indexOf(nextStatus) === -1) {
+    return attachTimingMeta_({ ok: false, error: 'Invalid order status: ' + nextStatus }, mon);
   }
 
   var bundle = readSheetDataBundle_(SHEETS.ORDERS, { bypassCache: true });
   var statusCol = findHeaderColNumber_(bundle.headers, 'Status');
+  var updatedCol = findHeaderColNumber_(bundle.headers, 'Updated_At');
   if (statusCol <= 0) {
     return attachTimingMeta_({ ok: false, error: 'Status column missing in ORDERS sheet.' }, mon);
   }
   for (var i = 0; i < bundle.objects.length; i++) {
     var row = bundle.objects[i];
     if (String(row.Order_ID || '').trim() === targetId || String(row.Order_No || '').trim() === targetId) {
+      if (isStaff && String(row.Staff_User_ID || '').trim() !== String(user.userId || '').trim()) {
+        return attachTimingMeta_({ ok: false, error: 'Access denied: Staff can only update own orders.' }, mon);
+      }
+      var nowIso = new Date().toISOString();
       bundle.sheet.getRange(row._rowNumber, statusCol).setValue(nextStatus);
+      if (updatedCol > 0) {
+        bundle.sheet.getRange(row._rowNumber, updatedCol).setValue(nowIso);
+      }
       getExecutionContext_().sheetWrites++;
-      invalidateSheetCache_(SHEETS.ORDERS);
-      return attachTimingMeta_({ ok: true, orderId: String(row.Order_ID || targetId), status: nextStatus }, mon);
+      var verify = flushAndVerifyRowById_(SHEETS.ORDERS, 'Order_ID', String(row.Order_ID || targetId), {
+        Status: nextStatus
+      });
+      if (!verify.ok) {
+        return attachTimingMeta_({
+          ok: false,
+          success: false,
+          verified: false,
+          errorCode: verify.errorCode,
+          error: verify.error
+        }, mon);
+      }
+      return attachTimingMeta_({
+        ok: true,
+        success: true,
+        verified: true,
+        orderId: String(row.Order_ID || targetId),
+        status: nextStatus,
+        savedAt: nowIso
+      }, mon);
     }
   }
   return attachTimingMeta_({ ok: false, error: 'Order not found in Google Sheets ORDERS.' }, mon);
@@ -3389,55 +4179,150 @@ function handleSaveUser(token, body) {
   verifyToken(token, ['OWNER']);
   var username = String(body.username || '').trim().toLowerCase();
   var fullName = String(body.fullName || '').trim();
-  var phone = String(body.phone || '').trim();
+  var phone = normalizePhoneDigits_(body.phone || '') || String(body.phone || '').trim();
   var password = String(body.password || '');
-  var role = String(body.role || 'MECHANIC').toUpperCase();
+  var roleRaw = String(body.role || 'MECHANIC').toUpperCase();
+  var role = roleRaw === 'OWNER' ? 'OWNER' : roleRaw === 'STAFF' ? 'STAFF' : roleRaw === 'CUSTOMER' ? 'CUSTOMER' : 'MECHANIC';
   if (!username || !fullName || password.length < 4) {
     return attachTimingMeta_({ ok: false, error: 'Username, Full Name, and Password (min 4 chars) required.' }, mon);
   }
-  var existing = readSheetObjects(SHEETS.USERS);
+  var existing = readSheetObjects(SHEETS.USERS, { bypassCache: true });
   for (var i = 0; i < existing.length; i++) {
-    if (String(existing[i].Username).toLowerCase() === username) {
+    if (normalizeUserIdentifier_(existing[i].Username) === username) {
       return attachTimingMeta_({ ok: false, error: 'Username already exists.' }, mon);
+    }
+    var exPhone = normalizePhoneDigits_(existing[i].Phone);
+    if (phone && phone.length === 10 && exPhone === phone) {
+      return attachTimingMeta_({ ok: false, error: 'Mobile number is already registered to another user.' }, mon);
     }
   }
   var salt = Utilities.getUuid();
   var hash = hashPassword(password, salt);
+  var nowIso = new Date().toISOString();
+  var userId = String(body.userId || body.User_ID || generateUniqueId_('USR')).trim();
   var userObj = {
-    User_ID: 'USR-' + Date.now(),
+    User_ID: userId,
     Username: username,
     Full_Name: fullName,
     Phone: phone,
-    Role: role === 'OWNER' ? 'OWNER' : role === 'STAFF' ? 'STAFF' : 'MECHANIC',
+    Role: role,
     Password_Hash: hash,
     Salt: salt,
     Active: 'TRUE',
-    Created_At: new Date().toISOString()
+    Created_At: nowIso
   };
   appendRowObject(SHEETS.USERS, userObj);
-  return attachTimingMeta_({ ok: true }, mon);
+  var userVerify = flushAndVerifyRowById_(SHEETS.USERS, 'User_ID', userId, {
+    Username: username,
+    Role: role
+  });
+  if (!userVerify.ok) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: userVerify.errorCode,
+      error: userVerify.error
+    }, mon);
+  }
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    savedAt: nowIso,
+    user: {
+      User_ID: userId,
+      Username: username,
+      Full_Name: fullName,
+      Phone: phone,
+      Role: role,
+      Active: 'TRUE',
+      Created_At: nowIso
+    }
+  }, mon);
 }
 
 function handleGetSettings(token) {
   var mon = createExecMonitor_('handleGetSettings');
   verifyToken(token, ['OWNER']);
-  return attachTimingMeta_({ ok: true, settings: readSheetObjects(SHEETS.SETTINGS) }, mon);
+  return attachTimingMeta_({ ok: true, settings: readSheetObjects(SHEETS.SETTINGS, { bypassCache: true }) }, mon);
 }
 
 function handleSaveSettings(token, body) {
   var mon = createExecMonitor_('handleSaveSettings');
   verifyToken(token, ['OWNER']);
-  var entries = body.settings || [];
-  var sheet = ensureSheet(SHEETS.SETTINGS);
-  sheet.clearContents();
-  sheet.getRange(1, 1, 1, 2).setValues([HEADERS.SETTINGS]);
-  if (entries.length) {
-    var rows = entries.map(function (item) { return [item.Key, item.Value]; });
-    sheet.getRange(2, 1, rows.length, 2).setValues(rows);
+  var entries = Array.isArray(body && body.settings) ? body.settings : [];
+  if (entries.length === 0) {
+    return attachTimingMeta_({ ok: false, error: 'At least one setting entry is required. Existing settings were not modified.' }, mon);
   }
-  getExecutionContext_().sheetWrites++;
+  // Safe upsert by Key — NEVER calls clearContents() so existing settings are never wiped.
+  var bundle = readSheetDataBundle_(SHEETS.SETTINGS, { bypassCache: true });
+  var sheet = bundle.sheet;
+  var headers = bundle.headers;
+  var grid = bundle.grid;
+  var keyCol = findHeaderColNumber_(headers, 'Key');
+  var valCol = findHeaderColNumber_(headers, 'Value');
+  if (keyCol <= 0 || valCol <= 0) {
+    return attachTimingMeta_({ ok: false, error: 'SETTINGS sheet is missing Key or Value header columns.' }, mon);
+  }
+
+  var rowByKey = {};
+  for (var i = 0; i < bundle.objects.length; i++) {
+    var kStr = String(bundle.objects[i].Key || '').trim();
+    if (kStr) rowByKey[kStr] = bundle.objects[i]._rowNumber;
+  }
+
+  var dirtyRows = [];
+  var newRows = [];
+  var savedKeys = [];
+  for (var e = 0; e < entries.length; e++) {
+    var item = entries[e] || {};
+    var k = String(item.Key !== undefined ? item.Key : (item.key || '')).trim();
+    if (!k) continue;
+    var v = item.Value !== undefined ? item.Value : (item.value !== undefined ? item.value : '');
+    savedKeys.push({ Key: k, Value: String(v) });
+    if (rowByKey[k]) {
+      var rNum = rowByKey[k];
+      if (!grid[rNum - 1]) grid[rNum - 1] = [];
+      grid[rNum - 1][valCol - 1] = String(v);
+      dirtyRows.push(rNum);
+    } else {
+      newRows.push({ Key: k, Value: String(v) });
+    }
+  }
+
+  if (dirtyRows.length > 0) {
+    writeSingleColumnSpanFromGrid_(sheet, valCol, grid, dirtyRows);
+  }
+  if (newRows.length > 0) {
+    appendRowsBulk_(SHEETS.SETTINGS, newRows);
+  }
+  flushSheetWrites_();
   invalidateSheetCache_(SHEETS.SETTINGS);
-  return attachTimingMeta_({ ok: true }, mon);
+
+  var verifyBundle = readSheetDataBundle_(SHEETS.SETTINGS, { bypassCache: true });
+  var verifyMap = {};
+  for (var vi = 0; vi < verifyBundle.objects.length; vi++) {
+    verifyMap[String(verifyBundle.objects[vi].Key || '').trim()] = String(verifyBundle.objects[vi].Value !== undefined ? verifyBundle.objects[vi].Value : '');
+  }
+  for (var sk = 0; sk < savedKeys.length; sk++) {
+    if (verifyMap[savedKeys[sk].Key] !== savedKeys[sk].Value) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        verified: false,
+        errorCode: 'READBACK_VERIFICATION_FAILED',
+        error: 'Verification mismatch for setting "' + savedKeys[sk].Key + '".'
+      }, mon);
+    }
+  }
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    updated: savedKeys.length,
+    savedAt: new Date().toISOString()
+  }, mon);
 }
 
 /* -------------------- BATCH SHEET READ/WRITE HELPERS -------------------- */
@@ -3778,19 +4663,33 @@ function handleUploadProductImage(token, body) {
   if (targetRow && sheet && imageCol > 0) {
     sheet.getRange(targetRow._rowNumber, imageCol).setValue(imageUrl);
     getExecutionContext_().sheetWrites++;
-    invalidateSheetCache_(SHEETS.PRODUCTS);
+    var imgVerify = flushAndVerifyRowById_(SHEETS.PRODUCTS, 'Product_ID', productId, {
+      Image_URL: imageUrl
+    });
+    if (!imgVerify.ok) {
+      return attachTimingMeta_({
+        ok: false,
+        success: false,
+        verified: false,
+        errorCode: imgVerify.errorCode,
+        error: imgVerify.error
+      }, mon);
+    }
     sheetUpdated = true;
   }
 
   return attachTimingMeta_({
     ok: true,
+    success: true,
+    verified: !targetRow || sheetUpdated,
     imageUrl: imageUrl,
     fileId: fileId,
     folderId: folder.getId(),
     folderName: 'KMS_PRODUCT_IMAGES',
     fileName: fileName,
     productId: productId,
-    sheetUpdated: sheetUpdated
+    sheetUpdated: sheetUpdated,
+    savedAt: new Date().toISOString()
   }, mon);
 }
 
@@ -5092,7 +5991,37 @@ function handleSyncSalesBatch(token, body) {
     appendRowsBulk_(SHEETS.SALE_ITEMS, newItemObjects);
   }
 
-  return attachTimingMeta_({ ok: true, syncedSales: syncedSales }, mon);
+  flushSheetWrites_();
+  invalidateSheetCache_(SHEETS.SALES);
+  invalidateSheetCache_(SHEETS.SALE_ITEMS);
+
+  var verifiedSales = readSheetObjects(SHEETS.SALES, { bypassCache: true });
+  var verifiedSaleIds = {};
+  for (var vs = 0; vs < verifiedSales.length; vs++) {
+    verifiedSaleIds[String(verifiedSales[vs].Sale_ID || '').trim()] = true;
+  }
+  var missingIds = [];
+  for (var ck = 0; ck < incomingSales.length; ck++) {
+    var cid = String(incomingSales[ck].Sale_ID || '').trim();
+    if (cid && !verifiedSaleIds[cid]) missingIds.push(cid);
+  }
+  if (missingIds.length > 0) {
+    return attachTimingMeta_({
+      ok: false,
+      success: false,
+      verified: false,
+      errorCode: 'READBACK_VERIFICATION_FAILED',
+      error: 'Missing synced Sale_ID(s) on read-back: ' + missingIds.slice(0, 5).join(', ')
+    }, mon);
+  }
+
+  return attachTimingMeta_({
+    ok: true,
+    success: true,
+    verified: true,
+    syncedSales: syncedSales,
+    savedAt: new Date().toISOString()
+  }, mon);
 }
 
 function jsonResponse(data) {

@@ -1,9 +1,15 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   products,
   settings,
   users,
+  orders,
+  sales,
+  saleItems,
+  idSequences,
+  staffIncentiveSettings,
+  staffIncentiveApprovals,
   visitorLeads,
   leadConsentAudit,
   customerEnquiries,
@@ -192,7 +198,302 @@ export async function upsertSettingsToPostgres(entries: Record<string, string | 
   }
 }
 
+export async function saveHomeOffersSettingToPostgres(serializedConfig: string): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  await db
+    .insert(settings)
+    .values({ key: 'homeOffers', value: serializedConfig, updatedAt: new Date() })
+    .onConflictDoUpdate({
+      target: settings.key,
+      set: { value: serializedConfig, updatedAt: new Date() },
+    });
+}
+
+export async function readSettingFromPostgres(key: string): Promise<string | null> {
+  if (!hasPostgresEnv() || !key) return null;
+  try {
+    const rows = await db
+      .select({ value: settings.value })
+      .from(settings)
+      .where(eq(settings.key, key))
+      .limit(1);
+    return rows[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function readHomeOffersSettingFromPostgres(): Promise<string | null> {
+  return readSettingFromPostgres('homeOffers');
+}
+
+export async function mirrorCustomerUserToPostgres(user: LegacyUserInput & {
+  Email?: string;
+  Created_At?: string;
+}): Promise<void> {
+  if (!hasPostgresEnv() || !user.User_ID) return;
+  const safeUsername = String(user.Username || user.User_ID).trim();
+  const now = new Date();
+  try {
+    const existingRows = await db
+      .select({
+        id: users.id,
+        userId: users.userId,
+        username: users.username,
+        role: users.role,
+      })
+      .from(users)
+      .where(or(eq(users.userId, user.User_ID), eq(users.username, safeUsername)));
+
+    const byUserId = existingRows.find((r) => r.userId === user.User_ID);
+    const byUsername = existingRows.find((r) => r.username === safeUsername);
+
+    if (byUserId) {
+      if (byUsername && byUsername.id !== byUserId.id && byUsername.role === 'CUSTOMER') {
+        await db.delete(users).where(eq(users.id, byUsername.id));
+      }
+      await db
+        .update(users)
+        .set({
+          ...(byUsername && byUsername.id !== byUserId.id && byUsername.role !== 'CUSTOMER'
+            ? {}
+            : { username: safeUsername }),
+          fullName: user.Full_Name,
+          role: user.Role,
+          email: user.Email || '',
+          phone: user.Phone || '',
+          customerCode: user.Customer_Code || null,
+          vehicleModel: user.Vehicle_Model || null,
+          active: user.Active !== false,
+          updatedAt: now,
+        })
+        .where(eq(users.id, byUserId.id));
+      return;
+    }
+
+    if (byUsername) {
+      await db
+        .update(users)
+        .set({
+          userId: user.User_ID,
+          fullName: user.Full_Name,
+          role: user.Role,
+          email: user.Email || '',
+          phone: user.Phone || '',
+          customerCode: user.Customer_Code || null,
+          vehicleModel: user.Vehicle_Model || null,
+          active: user.Active !== false,
+          updatedAt: now,
+        })
+        .where(eq(users.id, byUsername.id));
+      return;
+    }
+
+    await db
+      .insert(users)
+      .values({
+        userId: user.User_ID,
+        username: safeUsername,
+        fullName: user.Full_Name,
+        role: user.Role,
+        email: user.Email || '',
+        phone: user.Phone || '',
+        customerCode: user.Customer_Code || null,
+        vehicleModel: user.Vehicle_Model || null,
+        active: user.Active !== false,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: users.userId,
+        set: {
+          fullName: user.Full_Name,
+          email: user.Email || '',
+          phone: user.Phone || '',
+          customerCode: user.Customer_Code || null,
+          vehicleModel: user.Vehicle_Model || null,
+          active: user.Active !== false,
+          updatedAt: now,
+        },
+      });
+  } catch (error) {
+    const causeMsg =
+      error instanceof Error && error.cause instanceof Error ? ` (${error.cause.message})` : '';
+    console.error(
+      `Mirror customer user to PostgreSQL skipped: ${error instanceof Error ? error.message : error}${causeMsg}`
+    );
+  }
+}
+
+export interface PostgresCustomerUserRow {
+  userId: string;
+  username: string;
+  fullName: string;
+  role: string;
+  email: string;
+  phone: string;
+  customerCode: string | null;
+  vehicleModel: string | null;
+  active: boolean;
+  createdAt: Date | null;
+  updatedAt: Date | null;
+}
+
+export async function listCustomerUsersFromPostgres(): Promise<PostgresCustomerUserRow[]> {
+  if (!hasPostgresEnv()) return [];
+  try {
+    const rows = await db
+      .select({
+        userId: users.userId,
+        username: users.username,
+        fullName: users.fullName,
+        role: users.role,
+        email: users.email,
+        phone: users.phone,
+        customerCode: users.customerCode,
+        vehicleModel: users.vehicleModel,
+        active: users.active,
+        createdAt: users.createdAt,
+        updatedAt: users.updatedAt,
+      })
+      .from(users)
+      .where(eq(users.role, 'CUSTOMER'))
+      .orderBy(desc(users.updatedAt));
+    return rows.map((r) => ({
+      userId: r.userId,
+      username: r.username,
+      fullName: r.fullName,
+      role: r.role,
+      email: r.email || '',
+      phone: r.phone || '',
+      customerCode: r.customerCode ?? null,
+      vehicleModel: r.vehicleModel ?? null,
+      active: r.active !== false,
+      createdAt: r.createdAt ?? null,
+      updatedAt: r.updatedAt ?? null,
+    }));
+  } catch (error) {
+    console.error(
+      `List customer users from PostgreSQL skipped: ${error instanceof Error ? error.message : error}`
+    );
+    return [];
+  }
+}
+
+export async function updateCustomerStatusInPostgres(
+  userId: string,
+  active: boolean
+): Promise<boolean> {
+  if (!hasPostgresEnv() || !userId) return false;
+  try {
+    const updated = await db
+      .update(users)
+      .set({ active, updatedAt: new Date() })
+      .where(eq(users.userId, userId))
+      .returning({ userId: users.userId });
+    return updated.length > 0;
+  } catch (error) {
+    console.error(
+      `Update customer status in PostgreSQL skipped: ${error instanceof Error ? error.message : error}`
+    );
+    return false;
+  }
+}
+
+export async function saveOwnerNotificationsToPostgres(serialized: string): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(settings)
+      .values({ key: 'ownerNotifications', value: serialized, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: settings.key,
+        set: { value: serialized, updatedAt: new Date() },
+      });
+  } catch (error) {
+    console.error('Save owner notifications to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function readOwnerNotificationsFromPostgres(): Promise<string | null> {
+  if (!hasPostgresEnv()) return null;
+  try {
+    const rows = await db
+      .select({ value: settings.value })
+      .from(settings)
+      .where(eq(settings.key, 'ownerNotifications'))
+      .limit(1);
+    return rows[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCustomerVerificationMetaToPostgres(serialized: string): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(settings)
+      .values({ key: 'customerVerificationMeta', value: serialized, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: settings.key,
+        set: { value: serialized, updatedAt: new Date() },
+      });
+  } catch (error) {
+    console.error(
+      'Save customer verification metadata to PostgreSQL skipped:',
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
+export async function readCustomerVerificationMetaFromPostgres(): Promise<string | null> {
+  if (!hasPostgresEnv()) return null;
+  try {
+    const rows = await db
+      .select({ value: settings.value })
+      .from(settings)
+      .where(eq(settings.key, 'customerVerificationMeta'))
+      .limit(1);
+    return rows[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCustomerVerificationAuditToPostgres(serialized: string): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(settings)
+      .values({ key: 'customerVerificationAuditLogs', value: serialized, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: settings.key,
+        set: { value: serialized, updatedAt: new Date() },
+      });
+  } catch (error) {
+    console.error(
+      'Save customer verification audit logs to PostgreSQL skipped:',
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
+export async function readCustomerVerificationAuditFromPostgres(): Promise<string | null> {
+  if (!hasPostgresEnv()) return null;
+  try {
+    const rows = await db
+      .select({ value: settings.value })
+      .from(settings)
+      .where(eq(settings.key, 'customerVerificationAuditLogs'))
+      .limit(1);
+    return rows[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function hasPostgresEnv(): boolean {
+  if (process.env['SKIP_DB_SYNC'] === '1') return false;
   return Boolean(process.env['SQL_HOST'] && process.env['SQL_DB_NAME'] && process.env['SQL_USER']);
 }
 
@@ -1017,6 +1318,446 @@ export async function listBackupLogs(limit = 50): Promise<
     }));
   } catch {
     return [];
+  }
+}
+
+/* ---------- STAFF MANAGEMENT, ATOMIC SEQUENCES, ORDERS, SALES & INCENTIVES ---------- */
+
+export async function allocateNextSequenceFromPostgres(
+  sequenceKey: 'STAFF' | 'ORDER',
+  floorValue = 0
+): Promise<number | null> {
+  if (!hasPostgresEnv()) return null;
+  const safeFloor = Math.max(0, Math.floor(floorValue || 0));
+  try {
+    const inserted = await db
+      .insert(idSequences)
+      .values({
+        sequenceKey,
+        currentValue: safeFloor + 1,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: idSequences.sequenceKey,
+        set: {
+          currentValue: sql`GREATEST(${idSequences.currentValue}, ${safeFloor}) + 1`,
+          updatedAt: new Date(),
+        },
+      })
+      .returning({ currentValue: idSequences.currentValue });
+    const val = Number(inserted[0]?.currentValue);
+    return Number.isFinite(val) && val > 0 ? val : null;
+  } catch (error) {
+    console.error(
+      `Atomic sequence allocation skipped (${sequenceKey}):`,
+      error instanceof Error ? error.message : error
+    );
+    return null;
+  }
+}
+
+export interface PostgresStaffUserInput {
+  User_ID: string;
+  Staff_Code: string;
+  Username: string;
+  Full_Name: string;
+  Phone: string;
+  Email?: string;
+  Address?: string;
+  Joining_Date?: string;
+  Designation?: string;
+  Password_Hash: string;
+  Salt: string;
+  Active: boolean;
+  Last_Login_At?: string;
+  Updated_By?: string;
+}
+
+export interface PostgresStaffUserRow {
+  userId: string;
+  staffCode: string | null;
+  username: string;
+  fullName: string;
+  role: string;
+  email: string | null;
+  phone: string | null;
+  address: string | null;
+  joiningDate: string | null;
+  designation: string | null;
+  passwordHash: string | null;
+  salt: string | null;
+  active: boolean;
+  lastLoginAt: string | null;
+  updatedBy: string | null;
+  createdAt: Date | null;
+  updatedAt: Date | null;
+}
+
+export async function mirrorStaffUserToPostgres(user: PostgresStaffUserInput): Promise<void> {
+  if (!hasPostgresEnv() || !user.User_ID) return;
+  const now = new Date();
+  try {
+    await db
+      .insert(users)
+      .values({
+        userId: user.User_ID,
+        username: user.Username,
+        fullName: user.Full_Name,
+        role: 'STAFF',
+        email: user.Email || '',
+        phone: user.Phone || '',
+        staffCode: user.Staff_Code,
+        address: user.Address || '',
+        joiningDate: user.Joining_Date || null,
+        designation: user.Designation || '',
+        passwordHash: user.Password_Hash,
+        salt: user.Salt,
+        lastLoginAt: user.Last_Login_At || null,
+        updatedBy: user.Updated_By || null,
+        active: user.Active !== false,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: users.userId,
+        set: {
+          username: user.Username,
+          fullName: user.Full_Name,
+          role: 'STAFF',
+          email: user.Email || '',
+          phone: user.Phone || '',
+          staffCode: user.Staff_Code,
+          address: user.Address || '',
+          joiningDate: user.Joining_Date || null,
+          designation: user.Designation || '',
+          passwordHash: user.Password_Hash,
+          salt: user.Salt,
+          lastLoginAt: user.Last_Login_At || null,
+          updatedBy: user.Updated_By || null,
+          active: user.Active !== false,
+          updatedAt: now,
+        },
+      });
+  } catch (error) {
+    console.error('Mirror staff user to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function listStaffUsersFromPostgres(): Promise<PostgresStaffUserRow[]> {
+  if (!hasPostgresEnv()) return [];
+  try {
+    return await db
+      .select({
+        userId: users.userId,
+        staffCode: users.staffCode,
+        username: users.username,
+        fullName: users.fullName,
+        role: users.role,
+        email: users.email,
+        phone: users.phone,
+        address: users.address,
+        joiningDate: users.joiningDate,
+        designation: users.designation,
+        passwordHash: users.passwordHash,
+        salt: users.salt,
+        active: users.active,
+        lastLoginAt: users.lastLoginAt,
+        updatedBy: users.updatedBy,
+        createdAt: users.createdAt,
+        updatedAt: users.updatedAt,
+      })
+      .from(users)
+      .where(eq(users.role, 'STAFF'))
+      .orderBy(desc(users.createdAt));
+  } catch (error) {
+    console.error('List staff users from PostgreSQL skipped:', error instanceof Error ? error.message : error);
+    return [];
+  }
+}
+
+export async function updateStaffUserStatusInPostgres(
+  userId: string,
+  active: boolean,
+  updatedBy?: string
+): Promise<void> {
+  if (!hasPostgresEnv() || !userId) return;
+  try {
+    await db
+      .update(users)
+      .set({ active, updatedBy: updatedBy || null, updatedAt: new Date() })
+      .where(eq(users.userId, userId));
+  } catch (error) {
+    console.error('Update staff status in PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function updateStaffPasswordInPostgres(
+  userId: string,
+  passwordHash: string,
+  salt: string,
+  updatedBy?: string
+): Promise<void> {
+  if (!hasPostgresEnv() || !userId) return;
+  try {
+    await db
+      .update(users)
+      .set({ passwordHash, salt, updatedBy: updatedBy || null, updatedAt: new Date() })
+      .where(eq(users.userId, userId));
+  } catch (error) {
+    console.error('Update staff password in PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function mirrorOrderToPostgres(order: {
+  Order_ID: string;
+  Order_No: string;
+  Date: string;
+  Buyer_Type: string;
+  Buyer_Name: string;
+  Contact_Phone: string;
+  Buyer_User_ID: string;
+  Customer_Code?: string;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Status: string;
+  Total_Qty?: number;
+  Subtotal?: number;
+  Gst_Amount?: number;
+  Gst_Enabled?: boolean;
+  Total_Amount: number;
+  Notes: string;
+  Items: unknown;
+  Idempotency_Key?: string;
+}): Promise<void> {
+  if (!hasPostgresEnv() || !order.Order_ID) return;
+  try {
+    await db
+      .insert(orders)
+      .values({
+        orderId: order.Order_ID,
+        orderNo: order.Order_No,
+        date: order.Date,
+        sourceRole: order.Staff_User_ID ? 'STAFF' : order.Buyer_Type,
+        customerName: order.Buyer_Name,
+        contactPhone: order.Contact_Phone,
+        customerCode: order.Customer_Code || null,
+        buyerUserId: order.Buyer_User_ID || null,
+        staffUserId: order.Staff_User_ID || null,
+        staffCode: order.Staff_Code || null,
+        staffName: order.Staff_Name || null,
+        status: order.Status,
+        totalQuantity: Math.max(0, Math.floor(Number(order.Total_Qty || 0))),
+        subtotalAmount: String(Number(order.Subtotal ?? order.Total_Amount ?? 0).toFixed(2)),
+        gstAmount: String(Number(order.Gst_Amount || 0).toFixed(2)),
+        gstEnabled: Boolean(order.Gst_Enabled),
+        totalAmount: String(Number(order.Total_Amount || 0).toFixed(2)),
+        notes: order.Notes || '',
+        items: order.Items ?? [],
+        idempotencyKey: order.Idempotency_Key || null,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: orders.orderId,
+        set: {
+          status: order.Status,
+          notes: order.Notes || '',
+          staffUserId: order.Staff_User_ID || null,
+          staffCode: order.Staff_Code || null,
+          staffName: order.Staff_Name || null,
+          updatedAt: new Date(),
+        },
+      });
+  } catch (error) {
+    console.error('Mirror order to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function mirrorSaleToPostgres(
+  sale: {
+    Sale_ID: string;
+    Invoice_No: string;
+    Date: string;
+    Buyer_Name: string;
+    Buyer_Phone?: string;
+    Customer_Code?: string;
+    Buyer_Type: string;
+    Payment_Mode: string;
+    Gst_Enabled?: boolean;
+    Subtotal: number;
+    Gst_Amount?: number;
+    Total_Amount: number;
+    Status?: string;
+    Points_Earned?: number;
+    Entered_By: string;
+    Staff_User_ID?: string;
+    Staff_Code?: string;
+    Staff_Name?: string;
+    Idempotency_Key?: string;
+  },
+  items: Array<{
+    Item_ID: string;
+    Sale_ID: string;
+    Product_ID: string;
+    Product_Name: string;
+    SKU: string;
+    Quantity: number;
+    Unit_Price: number;
+    Line_Total: number;
+    Serial_Numbers?: string[];
+  }>
+): Promise<void> {
+  if (!hasPostgresEnv() || !sale.Sale_ID) return;
+  try {
+    await db
+      .insert(sales)
+      .values({
+        saleId: sale.Sale_ID,
+        invoiceNumber: sale.Invoice_No,
+        date: sale.Date,
+        customerName: sale.Buyer_Name,
+        customerPhone: sale.Buyer_Phone || '',
+        customerCode: sale.Customer_Code || null,
+        buyerType: sale.Buyer_Type,
+        paymentMode: sale.Payment_Mode,
+        isGstInvoice: Boolean(sale.Gst_Enabled || Number(sale.Gst_Amount || 0) > 0),
+        subtotalAmount: String(Number(sale.Subtotal || 0).toFixed(2)),
+        gstAmount: String(Number(sale.Gst_Amount || 0).toFixed(2)),
+        totalAmount: String(Number(sale.Total_Amount || 0).toFixed(2)),
+        paidAmount: sale.Payment_Mode === 'CREDIT' ? '0.00' : String(Number(sale.Total_Amount || 0).toFixed(2)),
+        outstandingBalance: sale.Payment_Mode === 'CREDIT' ? String(Number(sale.Total_Amount || 0).toFixed(2)) : '0.00',
+        status: sale.Status || 'FINALIZED',
+        pointsEarned: String(Number(sale.Points_Earned || 0).toFixed(2)),
+        createdBy: sale.Entered_By || '',
+        staffUserId: sale.Staff_User_ID || null,
+        staffCode: sale.Staff_Code || null,
+        staffName: sale.Staff_Name || null,
+        idempotencyKey: sale.Idempotency_Key || null,
+        rawRecord: sale,
+      })
+      .onConflictDoUpdate({
+        target: sales.saleId,
+        set: {
+          status: sale.Status || 'FINALIZED',
+          rawRecord: sale,
+        },
+      });
+    for (const item of items) {
+      await db
+        .insert(saleItems)
+        .values({
+          saleItemId: item.Item_ID,
+          saleId: item.Sale_ID,
+          productId: item.Product_ID,
+          productName: item.Product_Name,
+          sku: item.SKU || '',
+          quantity: Math.max(0, Math.floor(Number(item.Quantity || 0))),
+          unitPrice: String(Number(item.Unit_Price || 0).toFixed(2)),
+          lineTotal: String(Number(item.Line_Total || 0).toFixed(2)),
+          serialNumbers: item.Serial_Numbers || null,
+        })
+        .onConflictDoNothing();
+    }
+  } catch (error) {
+    console.error('Mirror sale to PostgreSQL skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function mirrorStaffIncentiveConfigToPostgres(cfg: {
+  enabled: boolean;
+  fixedPerInvoice: number;
+  salesPercent: number;
+  monthlySalesTarget: number;
+  targetAchievementBonus: number;
+  updatedBy?: string;
+}): Promise<void> {
+  if (!hasPostgresEnv()) return;
+  try {
+    await db
+      .insert(staffIncentiveSettings)
+      .values({
+        id: 'DEFAULT',
+        enabled: Boolean(cfg.enabled),
+        fixedPerInvoice: String(Number(cfg.fixedPerInvoice || 0).toFixed(2)),
+        salesPercent: String(Number(cfg.salesPercent || 0).toFixed(2)),
+        monthlySalesTarget: String(Number(cfg.monthlySalesTarget || 0).toFixed(2)),
+        targetAchievementBonus: String(Number(cfg.targetAchievementBonus || 0).toFixed(2)),
+        updatedBy: cfg.updatedBy || '',
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: staffIncentiveSettings.id,
+        set: {
+          enabled: Boolean(cfg.enabled),
+          fixedPerInvoice: String(Number(cfg.fixedPerInvoice || 0).toFixed(2)),
+          salesPercent: String(Number(cfg.salesPercent || 0).toFixed(2)),
+          monthlySalesTarget: String(Number(cfg.monthlySalesTarget || 0).toFixed(2)),
+          targetAchievementBonus: String(Number(cfg.targetAchievementBonus || 0).toFixed(2)),
+          updatedBy: cfg.updatedBy || '',
+          updatedAt: new Date(),
+        },
+      });
+  } catch (error) {
+    console.error('Mirror staff incentive config skipped:', error instanceof Error ? error.message : error);
+  }
+}
+
+export async function mirrorStaffIncentiveApprovalToPostgres(rec: {
+  approvalId: string;
+  monthKey: string;
+  staffUserId: string;
+  staffCode: string;
+  staffName: string;
+  invoiceCount: number;
+  totalSales: number;
+  fixedAmount: number;
+  percentAmount: number;
+  targetBonusAmount: number;
+  totalIncentiveAmount: number;
+  status: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  notes?: string;
+}): Promise<void> {
+  if (!hasPostgresEnv() || !rec.approvalId) return;
+  try {
+    await db
+      .insert(staffIncentiveApprovals)
+      .values({
+        approvalId: rec.approvalId,
+        monthKey: rec.monthKey,
+        staffUserId: rec.staffUserId,
+        staffCode: rec.staffCode,
+        staffName: rec.staffName,
+        invoiceCount: rec.invoiceCount,
+        totalSales: String(Number(rec.totalSales || 0).toFixed(2)),
+        fixedAmount: String(Number(rec.fixedAmount || 0).toFixed(2)),
+        percentAmount: String(Number(rec.percentAmount || 0).toFixed(2)),
+        targetBonusAmount: String(Number(rec.targetBonusAmount || 0).toFixed(2)),
+        totalIncentiveAmount: String(Number(rec.totalIncentiveAmount || 0).toFixed(2)),
+        status: rec.status,
+        approvedBy: rec.approvedBy || '',
+        approvedAt: rec.approvedAt || null,
+        notes: rec.notes || '',
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: staffIncentiveApprovals.approvalId,
+        set: {
+          status: rec.status,
+          invoiceCount: rec.invoiceCount,
+          totalSales: String(Number(rec.totalSales || 0).toFixed(2)),
+          fixedAmount: String(Number(rec.fixedAmount || 0).toFixed(2)),
+          percentAmount: String(Number(rec.percentAmount || 0).toFixed(2)),
+          targetBonusAmount: String(Number(rec.targetBonusAmount || 0).toFixed(2)),
+          totalIncentiveAmount: String(Number(rec.totalIncentiveAmount || 0).toFixed(2)),
+          approvedBy: rec.approvedBy || '',
+          approvedAt: rec.approvedAt || null,
+          notes: rec.notes || '',
+          updatedAt: new Date(),
+        },
+      });
+  } catch (error) {
+    console.error('Mirror staff incentive approval skipped:', error instanceof Error ? error.message : error);
   }
 }
 

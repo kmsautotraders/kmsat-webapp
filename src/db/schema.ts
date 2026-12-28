@@ -15,11 +15,19 @@ export const users = pgTable('users', {
   userId: text('user_id').notNull().unique(),
   username: text('username').notNull().unique(),
   fullName: text('full_name').notNull(),
-  role: text('role').notNull(), // OWNER | MECHANIC | CUSTOMER
+  role: text('role').notNull(), // OWNER | ADMIN | STAFF | MECHANIC | CUSTOMER
   email: text('email').default(''),
   phone: text('phone').default(''),
   customerCode: text('customer_code'),
+  staffCode: text('staff_code'),
   vehicleModel: text('vehicle_model'),
+  address: text('address').default(''),
+  joiningDate: text('joining_date'),
+  designation: text('designation').default(''),
+  passwordHash: text('password_hash'),
+  salt: text('salt'),
+  lastLoginAt: text('last_login_at'),
+  updatedBy: text('updated_by'),
   active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
@@ -82,6 +90,10 @@ export const sales = pgTable('sales', {
   pointsEarned: numeric('points_earned', { precision: 12, scale: 2 }).notNull().default('0'),
   pointsRedeemed: numeric('points_redeemed', { precision: 12, scale: 2 }).notNull().default('0'),
   createdBy: text('created_by').default(''),
+  staffUserId: text('staff_user_id'),
+  staffCode: text('staff_code'),
+  staffName: text('staff_name'),
+  idempotencyKey: text('idempotency_key'),
   rawRecord: jsonb('raw_record'),
   createdAt: timestamp('created_at').defaultNow(),
 });
@@ -144,15 +156,26 @@ export const batterySerialAudit = pgTable('battery_serial_audit', {
 
 export const orders = pgTable('orders', {
   orderId: text('order_id').primaryKey(),
+  orderNo: text('order_no'),
   date: text('date').notNull(),
   sourceRole: text('source_role').notNull(),
   customerName: text('customer_name').default(''),
   contactPhone: text('contact_phone').default(''),
   customerCode: text('customer_code'),
+  buyerUserId: text('buyer_user_id'),
+  staffUserId: text('staff_user_id'),
+  staffCode: text('staff_code'),
+  staffName: text('staff_name'),
   status: text('status').notNull().default('NEW'),
+  totalQuantity: integer('total_quantity').default(0),
+  subtotalAmount: numeric('subtotal_amount', { precision: 12, scale: 2 }).default('0'),
+  gstAmount: numeric('gst_amount', { precision: 12, scale: 2 }).default('0'),
+  gstEnabled: boolean('gst_enabled').default(false),
   totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   notes: text('notes').default(''),
   items: jsonb('items'),
+  idempotencyKey: text('idempotency_key'),
+  updatedAt: timestamp('updated_at').defaultNow(),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -462,4 +485,38 @@ export const backupLogs = pgTable('backup_logs', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const idSequences = pgTable('id_sequences', {
+  sequenceKey: text('sequence_key').primaryKey(),
+  currentValue: integer('current_value').notNull().default(0),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
 
+export const staffIncentiveSettings = pgTable('staff_incentive_settings', {
+  id: text('id').primaryKey(),
+  enabled: boolean('enabled').notNull().default(false),
+  fixedPerInvoice: numeric('fixed_per_invoice', { precision: 12, scale: 2 }).notNull().default('0'),
+  salesPercent: numeric('sales_percent', { precision: 6, scale: 2 }).notNull().default('0'),
+  monthlySalesTarget: numeric('monthly_sales_target', { precision: 12, scale: 2 }).notNull().default('0'),
+  targetAchievementBonus: numeric('target_achievement_bonus', { precision: 12, scale: 2 }).notNull().default('0'),
+  updatedBy: text('updated_by').default(''),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const staffIncentiveApprovals = pgTable('staff_incentive_approvals', {
+  approvalId: text('approval_id').primaryKey(),
+  monthKey: text('month_key').notNull(),
+  staffUserId: text('staff_user_id').notNull(),
+  staffCode: text('staff_code').notNull(),
+  staffName: text('staff_name').notNull(),
+  invoiceCount: integer('invoice_count').notNull().default(0),
+  totalSales: numeric('total_sales', { precision: 12, scale: 2 }).notNull().default('0'),
+  fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  percentAmount: numeric('percent_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  targetBonusAmount: numeric('target_bonus_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  totalIncentiveAmount: numeric('total_incentive_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  status: text('status').notNull().default('PENDING'), // PENDING | APPROVED | REJECTED | PAID
+  approvedBy: text('approved_by').default(''),
+  approvedAt: text('approved_at'),
+  notes: text('notes').default(''),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});

@@ -34,11 +34,13 @@ import {
   Search,
   ShieldCheck,
   ShoppingCart,
+  Tag,
   Trash2,
   TrendingUp,
   Truck,
   Upload,
   UserCheck,
+  UserPlus,
   Users,
   Wallet,
   X,
@@ -57,6 +59,7 @@ import type {
   MechanicWalletSnapshot,
   OrderRequestRecord,
   OverviewChartsResponse,
+  OwnerNotificationsResponse,
   OwnerProduct,
   PointsRules,
   PointsSummary,
@@ -95,9 +98,13 @@ import {
 } from './erp';
 import { broadcastPriceApproval } from '../utils/pricingSync';
 import { MechanicPriceImportModal } from './MechanicPriceImportModal';
+import { OwnerCustomersPanel } from './OwnerCustomersPanel';
+import { OwnerHomeOffersPanel } from './OwnerHomeOffersPanel';
 import { OwnerLoyaltyPanel } from './OwnerLoyaltyPanel';
+import { OwnerStaffPanel } from './OwnerStaffPanel';
 import { PrintableSaleInvoiceModal } from './PrintableSaleInvoiceModal';
 import { ProductThumb } from './ProductThumb';
+import { PublicHomeVisibilityPanel } from './PublicHomeVisibilityPanel';
 import { PWAInstallBanner } from './PWAInstallButton';
 import { VisitorAnalyticsPanel } from './VisitorAnalyticsPanel';
 
@@ -118,11 +125,15 @@ type OwnerTab =
   | 'reports'
   | 'accounting'
   | 'analytics'
+  | 'home-offers'
+  | 'customers'
   | 'staff'
   | 'users';
 
 export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [tab, setTab] = useState<OwnerTab>('overview');
+  const [ownerNotificationsData, setOwnerNotificationsData] = useState<OwnerNotificationsResponse | null>(null);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [globalSearchQuery, setGlobalSearchQuery] = useState('');
@@ -548,16 +559,34 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     [fetchJson, loadProducts, loadSheetsAuthStatus]
   );
 
+  const refreshNotificationsOnly = useCallback(async () => {
+    try {
+      const res = await fetch('/api/owner/notifications?limit=200', {
+        headers: authHeaders(),
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403) {
+        return;
+      }
+      const data = (await res.json()) as OwnerNotificationsResponse;
+      if (data?.ok) {
+        setOwnerNotificationsData(data);
+      }
+    } catch {
+      // Silent background poll
+    }
+  }, [authHeaders]);
+
   const loadAll = useCallback(async () => {
     loadedSecondaryTabsRef.current.clear();
     const currentTab = activeTabRef.current;
-    await loadDashboardSummary();
-    if (currentTab !== 'overview' && currentTab !== 'orders' && currentTab !== 'analytics') {
+    await Promise.all([loadDashboardSummary(), refreshNotificationsOnly()]);
+    if (currentTab !== 'overview' && currentTab !== 'orders' && currentTab !== 'analytics' && currentTab !== 'customers') {
       await loadTabSecondaryData(currentTab, true);
     } else if (hasLoadedProductsRef.current) {
       void loadProducts({ refresh: true });
     }
-  }, [loadDashboardSummary, loadTabSecondaryData, loadProducts]);
+  }, [loadDashboardSummary, refreshNotificationsOnly, loadTabSecondaryData, loadProducts]);
 
   const refreshOrdersOnly = useCallback(async () => {
     try {
@@ -577,11 +606,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }, [authHeaders, onLogout]);
 
   useEffect(() => {
-    void Promise.all([loadDashboardSummary(), loadSheetsAuthStatus()]);
-  }, [loadDashboardSummary, loadSheetsAuthStatus]);
+    void Promise.all([loadDashboardSummary(), loadSheetsAuthStatus(), refreshNotificationsOnly()]);
+  }, [loadDashboardSummary, loadSheetsAuthStatus, refreshNotificationsOnly]);
 
   useEffect(() => {
-    if (tab !== 'overview' && tab !== 'orders' && tab !== 'analytics') {
+    if (tab !== 'overview' && tab !== 'orders' && tab !== 'analytics' && tab !== 'customers') {
       void loadTabSecondaryData(tab);
     }
   }, [tab, loadTabSecondaryData]);
@@ -589,18 +618,20 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        refreshOrdersOnly();
+        void refreshOrdersOnly();
+        void refreshNotificationsOnly();
       }
     }, 10000);
     const onFocus = () => {
-      refreshOrdersOnly();
+      void refreshOrdersOnly();
+      void refreshNotificationsOnly();
     };
     window.addEventListener('focus', onFocus);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [refreshOrdersOnly]);
+  }, [refreshOrdersOnly, refreshNotificationsOnly]);
 
   const refreshSettingsFromServer = useCallback(async () => {
     try {
@@ -731,6 +762,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [recoveryAuthorized, setRecoveryAuthorized] = useState(false);
   const [recoverySubmitting, setRecoverySubmitting] = useState(false);
   const [recoveryFeedback, setRecoveryFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [ownerResetOpen, setOwnerResetOpen] = useState(false);
+  const [ownerResetUsername, setOwnerResetUsername] = useState(session.username || 'kmsautotraders');
+  const [ownerResetCurrentPortalPw, setOwnerResetCurrentPortalPw] = useState('');
+  const [ownerResetNewPw, setOwnerResetNewPw] = useState('');
+  const [ownerResetConfirmPw, setOwnerResetConfirmPw] = useState('');
+  const [ownerResetPhrase, setOwnerResetPhrase] = useState('');
+  const [ownerResetAuthorized, setOwnerResetAuthorized] = useState(false);
+  const [ownerResetSubmitting, setOwnerResetSubmitting] = useState(false);
+  const [ownerResetFeedback, setOwnerResetFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -1216,7 +1259,13 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         body: JSON.stringify(payload),
       });
       const text = await res.text();
-      let data: { ok?: boolean; error?: string; pricingVersion?: number; lastPriceUpdatedAt?: string };
+      let data: {
+        ok?: boolean;
+        error?: string;
+        pricingVersion?: number;
+        lastPriceUpdatedAt?: string;
+        pricingWarnings?: string[];
+      };
       try {
         data = JSON.parse(text);
       } catch {
@@ -1232,7 +1281,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           'owner_product_edit'
         );
       }
-      setBanner({ type: 'ok', text: editingId ? 'Product updated.' : 'New spare part added.' });
+      if (Array.isArray(data.pricingWarnings) && data.pricingWarnings.length > 0) {
+        setBanner({ type: 'ok', text: `Product updated. Warning: ${data.pricingWarnings.join(' ')}` });
+      } else {
+        setBanner({ type: 'ok', text: editingId ? 'Product updated.' : 'New spare part added.' });
+      }
       resetProductForm();
       loadAll();
     } catch (err) {
@@ -2580,8 +2633,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
-  /* ---- CUSTOMER & MECHANIC USER FORM ---- */
-  const [uRole, setURole] = useState<'CUSTOMER' | 'MECHANIC'>('CUSTOMER');
+  /* ---- CUSTOMER, MECHANIC & STAFF USER FORM ---- */
+  const [uRole, setURole] = useState<'CUSTOMER' | 'MECHANIC' | 'STAFF'>('CUSTOMER');
   const [uCustomerCode, setUCustomerCode] = useState('');
   const [nextCustomerCode, setNextCustomerCode] = useState('KMS-C-1001');
   const [uUsername, setUUsername] = useState('');
@@ -3264,6 +3317,126 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     }
   }
 
+  async function handleResetOwnerSheetPassword() {
+    if (!ownerResetUsername.trim()) {
+      setOwnerResetFeedback({
+        type: 'err',
+        text: 'Enter the existing OWNER Username (or 10-digit Phone) from the Google Sheet USERS tab.',
+      });
+      return;
+    }
+    if (!ownerResetCurrentPortalPw) {
+      setOwnerResetFeedback({
+        type: 'err',
+        text: 'Enter your current KMS app Owner/Admin password to authorize the reset.',
+      });
+      return;
+    }
+    if (ownerResetNewPw.length < 8) {
+      setOwnerResetFeedback({
+        type: 'err',
+        text: 'New password must be at least 8 characters long.',
+      });
+      return;
+    }
+    if (ownerResetConfirmPw !== ownerResetNewPw) {
+      setOwnerResetFeedback({
+        type: 'err',
+        text: 'New password and confirmation password do not match.',
+      });
+      return;
+    }
+    if (!ownerResetAuthorized || ownerResetPhrase.trim() !== 'RESET OWNER PASSWORD') {
+      setOwnerResetFeedback({
+        type: 'err',
+        text: 'Check the authorization box and type RESET OWNER PASSWORD to confirm.',
+      });
+      return;
+    }
+    setOwnerResetSubmitting(true);
+    setOwnerResetFeedback(null);
+    const targetUser = ownerResetUsername.trim();
+    const currentPw = ownerResetCurrentPortalPw;
+    const newPw = ownerResetNewPw;
+    const confirmPw = ownerResetConfirmPw;
+    const phrase = ownerResetPhrase.trim();
+    try {
+      const res = await fetch('/api/owner/sheets-auth/reset-password', {
+        method: 'POST',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          appsScriptUrl: appsScriptUrl.trim() || undefined,
+          username: targetUser,
+          currentPortalPassword: currentPw,
+          newPassword: newPw,
+          confirmPassword: confirmPw,
+          confirmAuthorized: true,
+          confirmResetPhrase: phrase,
+        }),
+      });
+      const data = await safeJson<{
+        ok?: boolean;
+        verified?: boolean;
+        passwordReset?: boolean;
+        oldSessionsInvalidated?: boolean;
+        requiresRelogin?: boolean;
+        username?: string;
+        message?: string;
+        error?: string;
+      }>(res);
+      // Immediately clear all password inputs from memory
+      setOwnerResetCurrentPortalPw('');
+      setOwnerResetNewPw('');
+      setOwnerResetConfirmPw('');
+      setOwnerResetPhrase('');
+      setOwnerResetAuthorized(false);
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
+      if (!res.ok || !data.ok || !data.verified) {
+        setOwnerResetFeedback({
+          type: 'err',
+          text: data.error || 'Owner password reset failed verification.',
+        });
+        return;
+      }
+      // Require fresh Google Sheets login with the new password
+      setSheetPassword('');
+      if (data.username) {
+        setSheetUsername(data.username);
+      }
+      setSheetsAuthRequired(true);
+      setSheetsAuthStatus({
+        status: 'NOT_AUTHENTICATED',
+        connected: false,
+        expired: false,
+        username: '',
+        expiresAt: 0,
+        expiredAt: 0,
+      });
+      const msg =
+        data.message ||
+        'Owner password reset verified. All prior Google Sheets Owner sessions have been invalidated. Sign in above with your new password.';
+      setOwnerResetFeedback({ type: 'ok', text: msg });
+      setSheetsConnectionFeedback({ type: 'ok', text: msg });
+    } catch (err) {
+      setOwnerResetCurrentPortalPw('');
+      setOwnerResetNewPw('');
+      setOwnerResetConfirmPw('');
+      setOwnerResetPhrase('');
+      setOwnerResetAuthorized(false);
+      setOwnerResetFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to reset Google Sheet Owner password.',
+      });
+    } finally {
+      setOwnerResetSubmitting(false);
+    }
+  }
+
   async function handleSavePointsRules(e: FormEvent) {
     e.preventDefault();
     setBanner(null);
@@ -3336,6 +3509,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }, [auditData, auditFilter, auditQuery]);
 
   const newOrdersCount = orders.filter((o) => o.Status === 'NEW').length;
+  const unreadCustomerCount = ownerNotificationsData?.unreadCount ?? 0;
 
   const tabs: Array<SidebarNavItem<OwnerTab>> = useMemo(
     () => [
@@ -3355,14 +3529,49 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       { id: 'accounting', label: 'Day Book, P&L & Balance Sheet', icon: Scale },
       { id: 'reports', label: 'Reports & Stock', icon: History },
       { id: 'analytics', label: 'Visitor Analytics & Leads', icon: Activity },
+      { id: 'home-offers', label: 'Home Page Offers', icon: Tag },
+      {
+        id: 'customers',
+        label: 'Customer Management',
+        icon: UserPlus,
+        badgeCount: unreadCustomerCount,
+      },
       { id: 'staff', label: 'Staff & Incentives', icon: Award },
       { id: 'users', label: 'Users & Settings', icon: Users },
     ],
-    [newOrdersCount]
+    [newOrdersCount, unreadCustomerCount]
   );
 
   const notifications = useMemo<NotificationItem[]>(() => {
     const list: NotificationItem[] = [];
+    const unreadCustomerAlerts = (ownerNotificationsData?.notifications || []).filter((n) => !n.read);
+    for (const n of unreadCustomerAlerts.slice(0, 8)) {
+      const regWhen = (() => {
+        const d = new Date(n.registeredAt);
+        return Number.isNaN(d.getTime())
+          ? n.registeredAt
+          : d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+      })();
+      list.push({
+        id: `new-customer-${n.notificationId}`,
+        title: `New Customer: ${n.customerName}`,
+        detail: `${n.customerPhone} · ${n.customerCode} · Registered ${regWhen}`,
+        tone: 'success',
+        actionLabel: 'View Customer Profile',
+        onAction: () => {
+          setSelectedCustomerId(n.customerId);
+          setTab('customers');
+          fetch('/api/owner/notifications/mark-read', {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ notificationId: n.notificationId }),
+          })
+            .then(() => refreshNotificationsOnly())
+            .catch(() => {});
+        },
+      });
+    }
     if (newOrdersCount > 0) {
       list.push({
         id: 'new-orders',
@@ -3407,7 +3616,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       });
     }
     return list;
-  }, [newOrdersCount, summary?.lowStockCount, overviewCharts, sheetsAuthStatus?.expired, sheetsAuthRequired]);
+  }, [
+    ownerNotificationsData,
+    authHeaders,
+    refreshNotificationsOnly,
+    newOrdersCount,
+    summary?.lowStockCount,
+    overviewCharts,
+    sheetsAuthStatus?.expired,
+    sheetsAuthRequired,
+  ]);
 
   const globalSearchMatches = useMemo<GlobalSearchMatch[]>(() => {
     const q = globalSearchQuery.trim().toLowerCase();
@@ -6473,6 +6691,28 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           />
         )}
 
+        {/* 2F. OWNER CONTROLLED HOME PAGE SPECIAL OFFERS */}
+        {tab === 'home-offers' && (
+          <OwnerHomeOffersPanel
+            authHeaders={authHeaders}
+            onBanner={setBanner}
+            onUnauthorized={onLogout}
+          />
+        )}
+
+        {/* 2G. CUSTOMERS & REGISTRATION ALERTS */}
+        {tab === 'customers' && (
+          <OwnerCustomersPanel
+            authHeaders={authHeaders}
+            onBanner={setBanner}
+            onUnauthorized={onLogout}
+            selectedCustomerId={selectedCustomerId}
+            onSelectCustomerId={setSelectedCustomerId}
+            notificationsData={ownerNotificationsData}
+            onRefreshNotifications={refreshNotificationsOnly}
+          />
+        )}
+
         {/* 3. PURCHASES TAB */}
         {tab === 'purchases' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -8572,6 +8812,39 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               subtitle="Manage Regular Customer IDs, Mechanic logins, loyalty rules, and Google Sheets owner authentication."
               icon={<Users className="w-5 h-5" />}
             />
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-1.5 inline-grid grid-cols-3 gap-1.5 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={() => setURole('CUSTOMER')}
+                className={`min-h-[40px] px-4 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                  uRole === 'CUSTOMER' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                Regular Customer ID
+              </button>
+              <button
+                type="button"
+                onClick={() => setURole('MECHANIC')}
+                className={`min-h-[40px] px-4 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                  uRole === 'MECHANIC' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                Mechanic Login
+              </button>
+              <button
+                type="button"
+                onClick={() => setURole('STAFF')}
+                className={`min-h-[40px] px-4 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                  uRole === 'STAFF' ? 'bg-[#16A34A] text-white' : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                Staff Login
+              </button>
+            </div>
+
+            {uRole === 'STAFF' ? (
+              <OwnerStaffPanel authHeaders={authHeaders} onBanner={setBanner} />
+            ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <form
                 onSubmit={handleCreateUser}
@@ -8580,32 +8853,11 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 <div>
                   <h2 className="text-base font-extrabold text-[#1E293B] dark:text-white flex items-center gap-2">
                     <IdCard className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
-                    Create Regular Customer ID / Mechanic Login
+                    {uRole === 'CUSTOMER' ? 'Create Regular Customer ID' : 'Create Mechanic Login'}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
                     Issue a Regular Customer ID for repeat buyers or a Trade login for mechanics.
                   </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-zinc-950 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setURole('CUSTOMER')}
-                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                      uRole === 'CUSTOMER' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
-                    }`}
-                  >
-                    Regular Customer ID
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setURole('MECHANIC')}
-                    className={`min-h-[40px] rounded-lg text-xs font-bold cursor-pointer ${
-                      uRole === 'MECHANIC' ? 'bg-[#2563EB] text-white' : 'text-slate-600 dark:text-zinc-400'
-                    }`}
-                  >
-                    Mechanic Login
-                  </button>
                 </div>
 
               {uRole === 'CUSTOMER' ? (
@@ -8950,6 +9202,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 </button>
               </form>
 
+              <PublicHomeVisibilityPanel authHeaders={authHeaders} onBanner={setBanner} />
+
               <form
                 onSubmit={handleSaveSettings}
                 className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3"
@@ -9273,6 +9527,108 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                           </div>
                         )}
                       </div>
+
+                      <div className="pt-2 border-t border-dashed border-slate-200 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOwnerResetOpen((prev) => !prev);
+                            if (!ownerResetUsername && sheetUsername) setOwnerResetUsername(sheetUsername);
+                          }}
+                          className="text-[11px] font-bold text-red-700 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {ownerResetOpen
+                            ? 'Hide Reset Google Sheet Owner Password (Lost / Forgotten)'
+                            : 'Forgot Existing Google Sheet Owner Password? Open Separate Owner Password Reset'}
+                        </button>
+
+                        {ownerResetOpen && (
+                          <div className="mt-2.5 p-3.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50/50 dark:bg-red-950/20 space-y-3">
+                            <p className="text-[11px] text-slate-700 dark:text-zinc-300 leading-relaxed">
+                              Separate authorized reset for an existing active <span className="font-mono font-bold">OWNER</span> row whose <span className="font-mono">Salt</span> and <span className="font-mono">Password_Hash</span> are already populated (One-Time Setup stays locked). Updates <span className="font-bold">only</span> those two cells, preserves <span className="font-mono">User_ID</span>, <span className="font-mono">Username</span>, <span className="font-mono">Role</span>, and <span className="font-mono">Active</span>, invalidates all old Google Sheets Owner sessions, and requires signing in again with the new password.
+                            </p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <InputField
+                                label="Existing OWNER Username / 10-digit Phone"
+                                value={ownerResetUsername}
+                                onChange={setOwnerResetUsername}
+                                placeholder="kmsautotraders"
+                              />
+                              <InputField
+                                label="Current App Owner/Admin Password (Re-auth)"
+                                type="password"
+                                value={ownerResetCurrentPortalPw}
+                                onChange={setOwnerResetCurrentPortalPw}
+                                placeholder="Verify your current ERP login"
+                              />
+                              <InputField
+                                label="New Google Sheet Owner Password (min 8 chars)"
+                                type="password"
+                                value={ownerResetNewPw}
+                                onChange={setOwnerResetNewPw}
+                                placeholder="Minimum 8 characters"
+                              />
+                              <InputField
+                                label="Confirm New Password"
+                                type="password"
+                                value={ownerResetConfirmPw}
+                                onChange={setOwnerResetConfirmPw}
+                                placeholder="Re-enter new password"
+                              />
+                            </div>
+
+                            <InputField
+                              label="Type RESET OWNER PASSWORD to confirm"
+                              value={ownerResetPhrase}
+                              onChange={setOwnerResetPhrase}
+                              placeholder="RESET OWNER PASSWORD"
+                            />
+
+                            <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-zinc-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={ownerResetAuthorized}
+                                onChange={(e) => setOwnerResetAuthorized(e.target.checked)}
+                                className="mt-0.5 rounded border-slate-300"
+                              />
+                              <span>
+                                I explicitly authorize rotating <span className="font-bold">only</span> <span className="font-mono">Salt</span> and <span className="font-mono">Password_Hash</span> on existing <span className="font-mono">OWNER</span> row <span className="font-mono font-bold">@{ownerResetUsername.trim() || 'kmsautotraders'}</span> and invalidating all old Google Sheets Owner sessions.
+                              </span>
+                            </label>
+
+                            <button
+                              type="button"
+                              disabled={
+                                ownerResetSubmitting ||
+                                !ownerResetAuthorized ||
+                                ownerResetPhrase.trim() !== 'RESET OWNER PASSWORD' ||
+                                !ownerResetUsername.trim() ||
+                                !ownerResetCurrentPortalPw ||
+                                ownerResetNewPw.length < 8 ||
+                                ownerResetConfirmPw !== ownerResetNewPw
+                              }
+                              onClick={() => void handleResetOwnerSheetPassword()}
+                              className="min-h-[42px] px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              {ownerResetSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              {ownerResetSubmitting ? 'Resetting & Invalidating Sessions...' : 'Reset Owner Password'}
+                            </button>
+
+                            {ownerResetFeedback && (
+                              <div
+                                className={`p-2.5 rounded-lg border text-[11px] font-semibold ${
+                                  ownerResetFeedback.type === 'ok'
+                                    ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                                    : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+                                }`}
+                              >
+                                {ownerResetFeedback.text}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
                 </div>
@@ -9452,6 +9808,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </form>
             </div>
           </div>
+          )}
           </div>
         )}
         <MechanicPriceImportModal

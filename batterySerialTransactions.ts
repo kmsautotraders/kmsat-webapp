@@ -49,7 +49,7 @@ export interface TxUserRecord {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Active: boolean;
 }
@@ -100,6 +100,12 @@ export interface TxSaleRecord {
   Cancelled_At?: string;
   Cancelled_By?: string;
   Entered_By: string;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Customer_Code?: string;
+  Gst_Enabled?: boolean;
+  Idempotency_Key?: string;
 }
 
 export interface TxSaleItemRecord {
@@ -134,7 +140,7 @@ export interface TxStockMovementRecord {
 
 export interface TxOrderRecord {
   Order_ID: string;
-  Status: 'NEW' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+  Status: 'NEW' | 'PENDING' | 'CONFIRMED' | 'PROCESSING' | 'READY_FOR_DELIVERY' | 'COMPLETED' | 'CANCELLED';
 }
 
 export interface BatteryTxStoreShape {

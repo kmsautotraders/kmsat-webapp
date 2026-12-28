@@ -1,10 +1,14 @@
 export type AppScreen =
   | 'home'
   | 'customer'
+  | 'login-customer'
   | 'login-mechanic'
-  | 'login-owner'
+  | 'login-management'
+  | 'login-staff'
   | 'mechanic'
   | 'owner'
+  | 'admin'
+  | 'staff'
   | 'setup-code'
   | 'unsubscribe';
 
@@ -14,8 +18,9 @@ export interface UserSession {
   userId: string;
   username: string;
   fullName: string;
-  role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
+  role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   customerCode?: string;
+  staffCode?: string;
 }
 
 export interface CustomerProduct {
@@ -229,6 +234,11 @@ export interface SaleRecord {
   Cancelled_At?: string;
   Cancelled_By?: string;
   Entered_By: string;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Customer_Code?: string;
+  Gst_Enabled?: boolean;
 }
 
 export interface SaleItemRecord {
@@ -266,11 +276,16 @@ export interface SafeUser {
   Username: string;
   Full_Name: string;
   Phone: string;
-  Role: 'OWNER' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
+  Role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Vehicle_Model?: string;
+  Email?: string;
+  Address?: string;
+  Phone_Verified?: boolean;
+  Last_Login_At?: string;
   Active: boolean;
   Created_At: string;
+  Updated_At?: string;
 }
 
 export interface OrderRequestItem {
@@ -281,6 +296,15 @@ export interface OrderRequestItem {
   Unit_Price: number;
   Line_Total: number;
 }
+
+export type OrderStatus =
+  | 'NEW'
+  | 'PENDING'
+  | 'CONFIRMED'
+  | 'PROCESSING'
+  | 'READY_FOR_DELIVERY'
+  | 'COMPLETED'
+  | 'CANCELLED';
 
 export interface OrderRequestRecord {
   Order_ID: string;
@@ -295,9 +319,17 @@ export interface OrderRequestRecord {
   Search_Query?: string;
   Notes: string;
   Items: OrderRequestItem[];
+  Subtotal?: number;
+  Gst_Amount?: number;
+  Gst_Enabled?: boolean;
+  Total_Qty?: number;
   Total_Amount: number;
   Estimated_Points: number;
-  Status: 'NEW' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+  Status: OrderStatus;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Updated_At?: string;
 }
 
 export interface CustomerSearchLeadRecord {
@@ -1210,4 +1242,395 @@ export interface InvoiceLoyaltyPreview {
   crossedHigherSlab: boolean;
 }
 
+export type PublicHomeGroupKey =
+  | 'amaron_batteries'
+  | 'engine_oils'
+  | 'two_wheeler_tyres';
+
+export interface PublicHomeVisibilityConfig {
+  enabled: boolean;
+  hiddenGroups: PublicHomeGroupKey[];
+  hiddenCategories: string[];
+  hiddenBrands: string[];
+  maxItemsPerGroup: number;
+}
+
+export interface PublicAvailabilityProduct {
+  productName: string;
+  brand: string;
+  category: string;
+  displayGroup: PublicHomeGroupKey;
+  availabilityStatus: 'In Stock' | 'Low Stock' | 'Out of Stock';
+  imageUrl: string;
+}
+
+export interface PublicHomeAvailabilityGroup {
+  key: PublicHomeGroupKey;
+  productCount: number;
+  inStockCount: number;
+  lowStockCount: number;
+  outOfStockCount: number;
+  brands: string[];
+  categories: string[];
+}
+
+export interface PublicHomeAvailabilityResponse {
+  ok: boolean;
+  enabled: boolean;
+  groups: PublicHomeAvailabilityGroup[];
+  products: PublicAvailabilityProduct[];
+  availableCategories: string[];
+  availableBrands: string[];
+}
+
+export interface HomeOfferSlotItem {
+  slot: 1 | 2;
+  productId: string;
+  active: boolean;
+  offerTitle: string;
+  offerDescription: string;
+  offerBadge: string;
+  offerPrice: number | null;
+  discountText: string;
+  startDate: string;
+  expiryDate: string;
+}
+
+export type HomeOffersPublishStatus = 'DRAFT' | 'UNPUBLISHED' | 'PUBLISHED' | 'EXPIRED';
+
+export interface HomeOffersConfig {
+  enabled: boolean;
+  publishStatus?: HomeOffersPublishStatus;
+  offers: [HomeOfferSlotItem, HomeOfferSlotItem];
+  publishedAt?: string;
+  publishedBy?: string;
+  unpublishedAt?: string;
+  unpublishedBy?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface OwnerHomeOfferProductOption {
+  Product_ID: string;
+  Product_Name: string;
+  SKU: string;
+  Category: string;
+  Brand: string;
+  MRP: number;
+  Retail_Price: number;
+  Current_Stock: number;
+  Status: 'ACTIVE' | 'INACTIVE';
+  Image_URL: string;
+}
+
+export interface OwnerHomeOffersResponse {
+  ok: boolean;
+  todayIst: string;
+  status: HomeOffersPublishStatus;
+  config: HomeOffersConfig;
+  products: OwnerHomeOfferProductOption[];
+}
+
+export interface PublicHomeOfferCard {
+  slot: 1 | 2;
+  productName: string;
+  brand: string;
+  category: string;
+  imageUrl: string;
+  offerTitle: string;
+  offerDescription: string;
+  offerBadge: string;
+  offerPrice: number | null;
+  originalMrp?: number | null;
+  discountText: string;
+  startDate: string;
+  expiryDate: string;
+}
+
+export interface PublicHomeOffersResponse {
+  ok: boolean;
+  offers: PublicHomeOfferCard[];
+}
+
+export interface ExternalChannelDeliveryStatus {
+  enabled: boolean;
+  status: 'SENT' | 'NOT_CONFIGURED' | 'FAILED' | 'DISABLED';
+  providerMessageId?: string;
+  error?: string;
+  attemptedAt?: string;
+}
+
+export interface OwnerNotificationRecord {
+  notificationId: string;
+  type: 'NEW_CUSTOMER_REGISTRATION';
+  title: string;
+  message: string;
+  customerId: string;
+  customerCode: string;
+  customerName: string;
+  customerPhone: string;
+  customerEmail?: string;
+  registeredAt: string;
+  read: boolean;
+  readAt?: string;
+  externalDelivery: {
+    whatsapp: ExternalChannelDeliveryStatus;
+    sms: ExternalChannelDeliveryStatus;
+  };
+}
+
+export interface OwnerNotificationPrefs {
+  whatsappEnabled: boolean;
+  smsEnabled: boolean;
+  ownerMobileNumber: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface OwnerNotificationsResponse {
+  ok: boolean;
+  notifications: OwnerNotificationRecord[];
+  unreadCount: number;
+  prefs: OwnerNotificationPrefs;
+  providerStatus: {
+    whatsappConfigured: boolean;
+    whatsappOtpConfigured?: boolean;
+    whatsappOtpProvider?: 'META_CLOUD_API' | 'WHATSAPP_WEBHOOK' | null;
+    smsConfigured: boolean;
+    whatsappProvider: 'META_CLOUD_API' | null;
+    smsProvider: 'TWILIO' | 'WEBHOOK' | null;
+  };
+}
+
+export interface WhatsAppOtpLiveTestRecord {
+  status: 'NOT_TESTED' | 'PASSED' | 'FAILED';
+  testedAt?: string;
+  testedBy?: string;
+  provider?: 'META_CLOUD_API' | 'WHATSAPP_WEBHOOK' | null;
+  mobileMasked?: string;
+  providerMessageId?: string;
+  error?: string;
+}
+
+export interface WhatsAppOtpStatusResponse {
+  ok: boolean;
+  configured: boolean;
+  provider: 'META_CLOUD_API' | 'WHATSAPP_WEBHOOK' | null;
+  apiVersion: string;
+  templateLang: string;
+  authButtonEnabled: boolean;
+  runtimeEnv?: string;
+  missingVariables?: string[];
+  configError?: string | null;
+  envChecks: {
+    accessTokenSet: boolean;
+    phoneNumberIdSet: boolean;
+    otpTemplateNameSet: boolean;
+    webhookUrlSet: boolean;
+    webhookUrlValid?: boolean;
+  };
+  lastLiveTest: WhatsAppOtpLiveTestRecord;
+}
+
+export type CustomerVerificationStatus = 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+
+export interface CustomerVerificationAuditEntry {
+  auditId: string;
+  customerId: string;
+  customerCode: string;
+  customerName: string;
+  customerPhone: string;
+  action: 'REGISTERED_UNVERIFIED' | 'VERIFIED' | 'REJECTED';
+  previousStatus?: CustomerVerificationStatus;
+  newStatus: CustomerVerificationStatus;
+  actorRole: 'CUSTOMER' | 'OWNER' | 'ADMIN';
+  actorUsername: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface WhatsAppManualVerificationPayload {
+  businessNumber: string;
+  message: string;
+  whatsappUrl: string;
+  status: CustomerVerificationStatus;
+}
+
+export interface OwnerCustomerSummary {
+  User_ID: string;
+  Username: string;
+  Customer_Code: string;
+  Full_Name: string;
+  Phone: string;
+  Email: string;
+  Address: string;
+  Vehicle_Model: string;
+  Phone_Verified: boolean;
+  Verification_Status: CustomerVerificationStatus;
+  Verified_At?: string;
+  Verified_By?: string;
+  Rejected_At?: string;
+  Rejected_Reason?: string;
+  Active: boolean;
+  Created_At: string;
+  Last_Login_At: string;
+  ordersCount: number;
+  totalSpend: number;
+  pointsEarned: number;
+  orderRequestsCount: number;
+  lastPurchaseAt: string;
+}
+
+export interface OwnerCustomerInvoiceItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface OwnerCustomerInvoice {
+  saleId: string;
+  invoiceNo: string;
+  date: string;
+  paymentMode: string;
+  subtotal: number;
+  totalAmount: number;
+  pointsEarned: number;
+  items: OwnerCustomerInvoiceItem[];
+}
+
+export interface OwnerCustomerDetailResponse {
+  ok: boolean;
+  customer: OwnerCustomerSummary;
+  invoices: OwnerCustomerInvoice[];
+  orderRequests: OrderRequestRecord[];
+  notifications: OwnerNotificationRecord[];
+  verificationAudit?: CustomerVerificationAuditEntry[];
+}
+
+/* ---------- STAFF MANAGEMENT, STAFF LOGIN, SALES & ORDERS ---------- */
+
+export interface StaffProfile {
+  User_ID: string;
+  Staff_Code: string;
+  Username: string;
+  Full_Name: string;
+  Phone: string;
+  Email: string;
+  Address: string;
+  Joining_Date: string;
+  Designation: string;
+  Role: 'STAFF';
+  Active: boolean;
+  Created_At: string;
+  Updated_At?: string;
+  Last_Login_At?: string;
+  ordersCount?: number;
+  pendingOrdersCount?: number;
+  completedOrdersCount?: number;
+  invoicesCount?: number;
+  totalSales?: number;
+}
+
+export interface StaffProduct {
+  Product_ID: string;
+  Product_Name: string;
+  SKU: string;
+  Category: string;
+  Brand: string;
+  MRP: number;
+  Retail_Price: number;
+  Current_Stock: number;
+  Minimum_Stock: number;
+  Status: string;
+  Availability: string;
+  Image_URL: string;
+  Gst_Rate?: number;
+}
+
+export interface StaffCustomerOption {
+  User_ID: string;
+  Customer_Code: string;
+  Full_Name: string;
+  Phone: string;
+  Email?: string;
+  Address?: string;
+  Verification_Status: CustomerVerificationStatus;
+  Active: boolean;
+  Created_At: string;
+}
+
+export interface StaffDashboardKpis {
+  todaySales: number;
+  todayInvoiceCount: number;
+  todayOrders: number;
+  pendingOrders: number;
+  monthlySales: number;
+  monthlyOrderCount: number;
+  incentivesEnabled: boolean;
+  approvedIncentivesTotal: number;
+}
+
+export interface StaffPerformanceRow {
+  staffUserId: string;
+  staffCode: string;
+  staffName: string;
+  username: string;
+  active: boolean;
+  ordersCount: number;
+  pendingOrdersCount: number;
+  completedOrdersCount: number;
+  cancelledOrdersCount: number;
+  invoicesCount: number;
+  totalSales: number;
+}
+
+export interface StaffIncentiveConfig {
+  enabled: boolean;
+  fixedPerInvoice: number;
+  salesPercent: number;
+  monthlySalesTarget: number;
+  targetAchievementBonus: number;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface StaffIncentivePayoutRecord {
+  approvalId: string;
+  monthKey: string;
+  staffUserId: string;
+  staffCode: string;
+  staffName: string;
+  invoiceCount: number;
+  totalSales: number;
+  fixedAmount: number;
+  percentAmount: number;
+  targetBonusAmount: number;
+  totalIncentiveAmount: number;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'PAID';
+  approvedBy?: string;
+  approvedAt?: string;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface StaffIncentiveSummaryRow {
+  monthKey: string;
+  staffUserId: string;
+  staffCode: string;
+  staffName: string;
+  invoiceCount: number;
+  totalSales: number;
+  fixedAmount: number;
+  percentAmount: number;
+  targetAchieved: boolean;
+  targetBonusAmount: number;
+  totalIncentiveAmount: number;
+  approvalStatus: 'NOT_REQUESTED' | 'PENDING' | 'APPROVED' | 'REJECTED' | 'PAID';
+  approvalId?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+}
 

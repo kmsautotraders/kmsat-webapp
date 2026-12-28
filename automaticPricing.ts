@@ -14,6 +14,8 @@ export type PricingValidationCode =
   | 'PURCHASE_EXCEEDS_MRP'
   | 'RETAIL_EXCEEDS_MRP'
   | 'MECHANIC_EXCEEDS_MRP'
+  | 'SELLING_BELOW_PURCHASE'
+  | 'NO_PROFIT_FLOOR_ADJUSTED'
   | 'BELOW_MIN_MARGIN'
   | 'INVALID_PRODUCT_ID'
   | 'DUPLICATE_PRODUCT_ID'
@@ -430,6 +432,247 @@ export function isSyntheticProductId(pid: string): boolean {
   );
 }
 
+export const DEFAULT_MRP_RETAIL_DISCOUNT_PCT = 8;
+export const DEFAULT_MRP_MECHANIC_DISCOUNT_PCT = 15;
+export const NO_PROFIT_WARNING_MESSAGE =
+  'Selling price adjusted to Purchase Price. No profit available.';
+
+export interface MrpBasedPricingResult {
+  mrp: number;
+  purchasePrice: number;
+  rawMechanicPrice: number;
+  rawRetailPrice: number;
+  mechanicPrice: number;
+  retailPrice: number;
+  mechanicDiscountPctFromMrp: number;
+  retailDiscountPctFromMrp: number;
+  mechanicProfit: number;
+  mechanicProfitPct: number;
+  retailProfit: number;
+  retailProfitPct: number;
+  mechanicFloorAdjusted: boolean;
+  retailFloorAdjusted: boolean;
+  mechanicAtCostFloor: boolean;
+  retailAtCostFloor: boolean;
+  flaggedForOwnerReview: boolean;
+  isValidForSync: boolean;
+  warnings: string[];
+  issues: PricingValidationIssue[];
+}
+
+export function calculateMrpBasedPricing(opts: {
+  mrp: number;
+  purchasePrice: number;
+  retailDiscountPct?: number;
+  mechanicDiscountPct?: number;
+  manualRetailPrice?: number | null;
+  manualMechanicPrice?: number | null;
+  precision?: number;
+  roundOffMode?: PriceRoundOffMode;
+}): MrpBasedPricingResult {
+  const precision = Number.isFinite(Number(opts.precision))
+    ? Math.max(0, Math.min(4, Math.floor(Number(opts.precision))))
+    : 2;
+  const roundOffMode = sanitizeRoundOffMode(opts.roundOffMode);
+  const mrp = roundCurrency(Number(opts.mrp || 0), precision);
+  // CRITICAL: Purchase Price is NEVER recalculated, discounted, or lowered by MRP pricing rules.
+  const purchasePrice = roundCurrency(Number(opts.purchasePrice || 0), precision);
+  const retailDiscPct = Number.isFinite(Number(opts.retailDiscountPct))
+    ? Math.max(0, Math.min(99.99, Number(opts.retailDiscountPct)))
+    : DEFAULT_MRP_RETAIL_DISCOUNT_PCT;
+  const mechanicDiscPct = Number.isFinite(Number(opts.mechanicDiscountPct))
+    ? Math.max(0, Math.min(99.99, Number(opts.mechanicDiscountPct)))
+    : DEFAULT_MRP_MECHANIC_DISCOUNT_PCT;
+
+  const issues: PricingValidationIssue[] = [];
+  const warnings: string[] = [];
+
+  if (!Number.isFinite(purchasePrice) || purchasePrice <= 0) {
+    issues.push({
+      code: 'MISSING_PURCHASE_PRICE',
+      severity: 'error',
+      message: 'Purchase Price must be greater than ₹0.00.',
+    });
+  }
+  if (!Number.isFinite(mrp) || mrp <= 0) {
+    issues.push({
+      code: 'MISSING_MRP',
+      severity: 'error',
+      message: 'MRP must be greater than ₹0.00.',
+    });
+  }
+
+  // Flag MRP < Purchase Price for Owner review and block automatic selling price calculation
+  if (purchasePrice > 0 && mrp > 0 && mrp < purchasePrice - 0.0001) {
+    issues.push({
+      code: 'PURCHASE_EXCEEDS_MRP',
+      severity: 'error',
+      message:
+        'MRP is below Purchase Price. Purchase Price preserved unchanged and flagged for Owner review; automatic selling price calculation blocked.',
+    });
+    return {
+      mrp,
+      purchasePrice,
+      rawMechanicPrice: 0,
+      rawRetailPrice: 0,
+      mechanicPrice: 0,
+      retailPrice: 0,
+      mechanicDiscountPctFromMrp: 0,
+      retailDiscountPctFromMrp: 0,
+      mechanicProfit: 0,
+      mechanicProfitPct: 0,
+      retailProfit: 0,
+      retailProfitPct: 0,
+      mechanicFloorAdjusted: false,
+      retailFloorAdjusted: false,
+      mechanicAtCostFloor: false,
+      retailAtCostFloor: false,
+      flaggedForOwnerReview: true,
+      isValidForSync: false,
+      warnings,
+      issues,
+    };
+  }
+
+  if (purchasePrice <= 0 || mrp <= 0) {
+    return {
+      mrp,
+      purchasePrice,
+      rawMechanicPrice: 0,
+      rawRetailPrice: 0,
+      mechanicPrice: 0,
+      retailPrice: 0,
+      mechanicDiscountPctFromMrp: 0,
+      retailDiscountPctFromMrp: 0,
+      mechanicProfit: 0,
+      mechanicProfitPct: 0,
+      retailProfit: 0,
+      retailProfitPct: 0,
+      mechanicFloorAdjusted: false,
+      retailFloorAdjusted: false,
+      mechanicAtCostFloor: false,
+      retailAtCostFloor: false,
+      flaggedForOwnerReview: true,
+      isValidForSync: false,
+      warnings,
+      issues,
+    };
+  }
+
+  // Formulas: Mechanic = MRP * 0.85, Retail = MRP * 0.92 (exact 2 decimals when roundOffMode = NONE)
+  const calcMechBase = applyPriceRoundOff(
+    roundCurrency(mrp * (1 - mechanicDiscPct / 100), precision),
+    roundOffMode,
+    precision
+  ).finalPrice;
+  const calcRetailBase = applyPriceRoundOff(
+    roundCurrency(mrp * (1 - retailDiscPct / 100), precision),
+    roundOffMode,
+    precision
+  ).finalPrice;
+
+  const hasManualMech =
+    opts.manualMechanicPrice !== undefined &&
+    opts.manualMechanicPrice !== null &&
+    Number.isFinite(Number(opts.manualMechanicPrice));
+  const hasManualRetail =
+    opts.manualRetailPrice !== undefined &&
+    opts.manualRetailPrice !== null &&
+    Number.isFinite(Number(opts.manualRetailPrice));
+
+  let mechanicFloorAdjusted = false;
+  let retailFloorAdjusted = false;
+
+  const mechanicPrice = hasManualMech
+    ? roundCurrency(Number(opts.manualMechanicPrice), precision)
+    : (() => {
+        if (calcMechBase < purchasePrice - 0.0001) {
+          mechanicFloorAdjusted = true;
+          return purchasePrice;
+        }
+        return calcMechBase;
+      })();
+
+  const retailPrice = hasManualRetail
+    ? roundCurrency(Number(opts.manualRetailPrice), precision)
+    : (() => {
+        if (calcRetailBase < purchasePrice - 0.0001) {
+          retailFloorAdjusted = true;
+          return purchasePrice;
+        }
+        return calcRetailBase;
+      })();
+
+  if (mechanicFloorAdjusted || retailFloorAdjusted) {
+    warnings.push(NO_PROFIT_WARNING_MESSAGE);
+    issues.push({
+      code: 'NO_PROFIT_FLOOR_ADJUSTED',
+      severity: 'warning',
+      message: NO_PROFIT_WARNING_MESSAGE,
+    });
+  }
+
+  if (retailPrice > mrp + 0.0001) {
+    issues.push({
+      code: 'RETAIL_EXCEEDS_MRP',
+      severity: 'error',
+      message: 'Retail Price exceeds MRP.',
+    });
+  }
+  if (mechanicPrice > mrp + 0.0001) {
+    issues.push({
+      code: 'MECHANIC_EXCEEDS_MRP',
+      severity: 'error',
+      message: 'Mechanic Price exceeds MRP.',
+    });
+  }
+  if (retailPrice < purchasePrice - 0.0001) {
+    issues.push({
+      code: 'SELLING_BELOW_PURCHASE',
+      severity: 'error',
+      message: 'Retail Price must never be below Purchase Price.',
+    });
+  }
+  if (mechanicPrice < purchasePrice - 0.0001) {
+    issues.push({
+      code: 'SELLING_BELOW_PURCHASE',
+      severity: 'error',
+      message: 'Mechanic Price must never be below Purchase Price.',
+    });
+  }
+
+  const mechanicProfit = roundCurrency(mechanicPrice - purchasePrice, precision);
+  const retailProfit = roundCurrency(retailPrice - purchasePrice, precision);
+  const mechanicProfitPct = roundCurrency((mechanicProfit / purchasePrice) * 100, 2);
+  const retailProfitPct = roundCurrency((retailProfit / purchasePrice) * 100, 2);
+  const mechanicDiscountPctFromMrp = roundCurrency(((mrp - mechanicPrice) / mrp) * 100, 2);
+  const retailDiscountPctFromMrp = roundCurrency(((mrp - retailPrice) / mrp) * 100, 2);
+
+  const hasError = issues.some((i) => i.severity === 'error');
+  return {
+    mrp,
+    purchasePrice,
+    rawMechanicPrice: calcMechBase,
+    rawRetailPrice: calcRetailBase,
+    mechanicPrice,
+    retailPrice,
+    mechanicDiscountPctFromMrp,
+    retailDiscountPctFromMrp,
+    mechanicProfit,
+    mechanicProfitPct,
+    retailProfit,
+    retailProfitPct,
+    mechanicFloorAdjusted,
+    retailFloorAdjusted,
+    mechanicAtCostFloor: Math.abs(mechanicPrice - purchasePrice) < 0.005,
+    retailAtCostFloor: Math.abs(retailPrice - purchasePrice) < 0.005,
+    flaggedForOwnerReview: hasError,
+    isValidForSync: !hasError,
+    warnings,
+    issues,
+  };
+}
+
 export function validateProductPricing(input: {
   productId?: string;
   mrp: number;
@@ -437,6 +680,7 @@ export function validateProductPricing(input: {
   retailPrice: number;
   mechanicPrice: number;
   minMarginFloorPct?: number;
+  enforceMinimumPurchaseFloor?: boolean;
   duplicateProductId?: boolean;
   duplicateSku?: boolean;
 }): PricingValidationIssue[] {
@@ -524,6 +768,23 @@ export function validateProductPricing(input: {
         code: 'BELOW_MIN_MARGIN',
         severity: 'error',
         message: `Calculated price violates minimum ${floorPct}% margin floor (min ₹${minAllowed.toFixed(2)}).`,
+      });
+    }
+  }
+
+  if (input.enforceMinimumPurchaseFloor && Number.isFinite(purchase) && purchase > 0 && Number.isFinite(mrp) && mrp >= purchase - 0.0001) {
+    if (Number.isFinite(retail) && retail > 0 && retail < purchase - 0.005) {
+      issues.push({
+        code: 'SELLING_BELOW_PURCHASE',
+        severity: 'error',
+        message: 'Retail Price cannot be below Purchase Price.',
+      });
+    }
+    if (Number.isFinite(mechanic) && mechanic > 0 && mechanic < purchase - 0.005) {
+      issues.push({
+        code: 'SELLING_BELOW_PURCHASE',
+        severity: 'error',
+        message: 'Mechanic Price cannot be below Purchase Price.',
       });
     }
   }

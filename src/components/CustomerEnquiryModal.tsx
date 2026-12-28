@@ -7,14 +7,15 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 interface CustomerEnquiryModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialRequirement?: string;
 }
 
-export function CustomerEnquiryModal({ isOpen, onClose }: CustomerEnquiryModalProps) {
+export function CustomerEnquiryModal({ isOpen, onClose, initialRequirement }: CustomerEnquiryModalProps) {
   const [customerName, setCustomerName] = useState('');
   const [businessName, setBusinessName] = useState('');
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
-  const [requirement, setRequirement] = useState('');
+  const [requirement, setRequirement] = useState(initialRequirement || '');
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [success, setSuccess] = useState<string | null>(null);
@@ -22,12 +23,15 @@ export function CustomerEnquiryModal({ isOpen, onClose }: CustomerEnquiryModalPr
 
   useEffect(() => {
     if (!isOpen) return;
+    if (initialRequirement) {
+      setRequirement(initialRequirement);
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, initialRequirement]);
 
   if (!isOpen) return null;
 

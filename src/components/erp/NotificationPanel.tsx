@@ -1,4 +1,4 @@
-import { AlertTriangle, Bell, CheckCircle2, CreditCard, Inbox, KeyRound, X } from 'lucide-react';
+import { AlertTriangle, Bell, CheckCircle2, CreditCard, Inbox, KeyRound, UserPlus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 export interface NotificationItem {
@@ -39,6 +39,7 @@ export function NotificationPanel({ items }: NotificationPanelProps) {
   const count = items.length;
 
   function renderIcon(item: NotificationItem) {
+    if (item.id.includes('customer')) return <UserPlus className="w-4 h-4 shrink-0" />;
     if (item.id.includes('order')) return <Inbox className="w-4 h-4 shrink-0" />;
     if (item.id.includes('credit')) return <CreditCard className="w-4 h-4 shrink-0" />;
     if (item.id.includes('sheets')) return <KeyRound className="w-4 h-4 shrink-0" />;

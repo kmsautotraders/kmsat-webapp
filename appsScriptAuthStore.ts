@@ -266,7 +266,11 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
   const list = Array.isArray(opts.store.APPS_SCRIPT_SESSIONS) ? opts.store.APPS_SCRIPT_SESSIONS : [];
   const cleanUser = String(opts.username || '').trim().toLowerCase();
 
-  const tryDecrypt = (candidate: PersistedAppsScriptSession | undefined, enforceNotOwner = false) => {
+  const tryDecrypt = (
+    candidate: PersistedAppsScriptSession | undefined,
+    enforceNotOwner = false,
+    allowOwnerRole = false
+  ) => {
     if (!candidate || candidate.expired || !candidate.tokenCipher) return null;
     if (candidate.urlKey !== urlKey || Number(candidate.expiresAt) <= now) return null;
     const token = unsealAppsScriptToken(candidate.tokenCipher, opts.encryptionSecret);
@@ -282,7 +286,9 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
       return null;
     }
     if (opts.role === 'MECHANIC' && embeddedRole && embeddedRole !== 'MECHANIC') {
-      return null;
+      if (!(allowOwnerRole && candidate.role === 'OWNER' && embeddedRole === 'OWNER')) {
+        return null;
+      }
     }
     return {
       token,
@@ -330,7 +336,7 @@ export function readPersistedAppsScriptToken<T extends StoreWithAppsScriptSessio
     if (opts.allowOwnerFallback) {
       for (const s of list) {
         if (s.urlKey === urlKey && s.role === 'OWNER') {
-          const ok = tryDecrypt(s, false);
+          const ok = tryDecrypt(s, false, true);
           if (ok) return ok;
         }
       }

@@ -880,9 +880,14 @@ globalThis.fetch = async (input, init) => {
       while (prodGrid.length > 532) prodGrid.pop();
     }
 
-    // Test 9: Customer & Mechanic price isolation while Owner session is active!
-    const customerRes = await fetch(`${base2}/api/public/products`);
-    assertEqual(customerRes.status, 200, 'Test 9a: Customer public feed succeeds');
+    // Test 9: Public zero-price & spare-part exclusion + Customer & Mechanic price isolation while Owner session is active!
+    const publicRes = await fetch(`${base2}/api/public/products`);
+    assertEqual(publicRes.status, 200, 'Test 9a: Unauthenticated public feed succeeds');
+    const publicJson = (await publicRes.json()) as { products: Array<Record<string, unknown>> };
+    assertEqual(publicJson.products.length, 0, 'Unauthenticated public feed excludes Engine (Spare Parts) and prices');
+
+    const customerRes = await fetch(`${base2}/api/customer/products`, { headers: restartedHeaders });
+    assertEqual(customerRes.status, 200, 'Test 9b: Authenticated Customer catalog feed succeeds');
     const customerJson = (await customerRes.json()) as { products: Array<Record<string, unknown>> };
     assertEqual(customerJson.products.length, 531, 'Customer sees 531 active products');
     const c0 = customerJson.products[0];

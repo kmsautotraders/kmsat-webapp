@@ -96,6 +96,8 @@ import {
   executeCancelSaleTransaction,
   executeDeletePurchaseTransaction,
   executeDeleteSaleTransaction,
+  executeEditPurchaseTransaction,
+  executeEditSaleTransaction,
   executeFinalizeDraftSaleTransaction,
   executePurchaseTransaction,
   executeSaleTransaction,
@@ -142,20 +144,47 @@ import { createPool } from './src/db/index.ts';
 import {
   applyBackupRetention,
   createEncryptedPostgresBackup,
+  detectBackupKeySource,
+  getBackupOverdueHours,
+  getDuplicateSkuGroups,
+  getKeyFingerprint,
+  getTierDirName,
+  getTierRetentionLimits,
+  isValidBackupId,
+  listAllTierBackupManifests,
   listBackupManifests,
+  loadBackupKey,
+  markManifestVerified,
+  normalizeBackupTier,
+  readDecryptedBackupTables,
+  resolveTierBackupDir,
+  runPostgresIntegrityCheck,
+  TIER_RETENTION_LIMITS,
+  verifyAllHistoricalBackups,
   verifyEncryptedPostgresBackup,
+  type BackupTier,
 } from './erpBackupManager.ts';
 import {
   findExpenseByIdempotencyKey,
+  findLinkedHistoryForEntity,
+  getPostgresRecordCounts,
+  hasPostgresEnv,
+  hydrateStoreFromPostgres,
   listBackupLogs,
   listCustomerUsersFromPostgres,
   listExpensesFromPostgres,
+  listGstRecordsFromPostgres,
+  listPaymentsFromPostgres,
+  listRecycleBinFromPostgres,
   listSecurityAuditLogs,
+  mirrorBatteryAuditToPostgres,
+  mirrorBatterySerialToPostgres,
   mirrorBrandMarginToPostgres,
   mirrorCategoryMarginToPostgres,
   mirrorCustomerUserToPostgres,
   mirrorExpenseToPostgres,
   mirrorInvoiceDiscountToPostgres,
+  mirrorLeadConsentAuditToPostgres,
   mirrorLoyaltyConfigToPostgres,
   mirrorLoyaltyMonthlySummariesToPostgres,
   mirrorPriceBatchToPostgres,
@@ -163,8 +192,13 @@ import {
   mirrorPricingSettingsToPostgres,
   mirrorPricingVersionToPostgres,
   mirrorProductMarginToPostgres,
+  mirrorPurchaseToPostgres,
   mirrorRewardLedgerEntryToPostgres,
   mirrorRewardSettlementToPostgres,
+  mirrorStockMovementsToPostgres,
+  mirrorVisitorEventToPostgres,
+  mirrorVisitorLeadToPostgres,
+  permanentDeleteEntityInPostgres,
   readCustomerVerificationAuditFromPostgres,
   readCustomerVerificationMetaFromPostgres,
   readHomeOffersSettingFromPostgres,
@@ -172,13 +206,29 @@ import {
   readSettingFromPostgres,
   recordBackupLog,
   recordSecurityAuditLog,
+  registerPostgresWriteFailureHook,
+  restoreEntityInPostgres,
   saveCustomerVerificationAuditToPostgres,
   saveCustomerVerificationMetaToPostgres,
   saveHomeOffersSettingToPostgres,
   saveOwnerNotificationsToPostgres,
+  softDeleteEntityInPostgres,
   syncProductsToPostgres,
   updateCustomerStatusInPostgres,
   upsertSettingsToPostgres,
+  upsertUserFullToPostgres,
+  SpecialOfferDomainError,
+  createSpecialOfferLeadInPostgres,
+  listActiveProductsForSpecialOffersFromPostgres,
+  listSpecialOfferLeadsFromPostgres,
+  listSpecialOffersFromPostgres,
+  saveSpecialOffersInPostgres,
+  setSpecialOffersPublishStateInPostgres,
+  toggleSpecialOfferActiveInPostgres,
+  updateSpecialOfferLeadStatusInPostgres,
+  type SpecialOfferLeadRowDto,
+  type SpecialOfferLeadStatusType,
+  type SpecialOfferRowDto,
   allocateNextSequenceFromPostgres,
   listStaffUsersFromPostgres,
   mirrorOrderToPostgres,
@@ -188,7 +238,19 @@ import {
   mirrorStaffUserToPostgres,
   updateStaffPasswordInPostgres,
   updateStaffUserStatusInPostgres,
+  deleteExpenseFromPostgres,
+  mirrorEnquiryToPostgres,
+  listEnquiriesFromPostgres,
+  deleteEnquiryFromPostgres,
+  type RecycleBinEntry,
+  type SoftDeleteEntityType,
 } from './src/db/kmsRepository.ts';
+import {
+  ENQUIRY_STATUSES,
+  normalizeEnquiryRecord,
+  normalizeEnquiryStatus,
+  sortEnquiriesNewestFirst,
+} from './src/utils/enquiryUtils.ts';
 import {
   ACTIVE_PENDING_ORDER_STATUSES,
   ALLOWED_STAFF_ORDER_STATUSES,
@@ -202,6 +264,8 @@ import {
   isStaffResponsibleForOrder,
   isStaffResponsibleForSale,
   matchesDateRangeFilter,
+  normalizeCanonicalOrderList,
+  normalizeCanonicalOrderRecord,
   normalizeStaffIncentiveConfig,
   toSafeStaffProduct,
   toSafeStaffProfile,
@@ -1040,6 +1104,10 @@ interface ProductRecord {
   Zoho_Item_ID?: string;
   Pricing_Version?: number;
   Last_Price_Updated_At?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface UserRecord {
@@ -1066,11 +1134,21 @@ interface UserRecord {
   Password_Hash: string;
   Salt: string;
   Active: boolean;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
   Created_At: string;
   Updated_At?: string;
   Password_Reset_Token_Hash?: string;
+  Password_Reset_Salt?: string;
   Password_Reset_Expires?: number;
   Password_Reset_Attempts?: number;
+  Password_Reset_Issued_By?: 'OWNER_ASSISTED' | 'OTP_SMS' | 'OTP_WHATSAPP';
+  Password_Reset_Verify_Token_Hash?: string;
+  Password_Reset_Verify_Expires?: number;
+  Password_Changed_At?: string;
+  Session_Version?: number;
 }
 
 interface CustomerVerificationMetaRecord {
@@ -1113,6 +1191,10 @@ interface PurchaseRecord {
   Warranty_Months?: number;
   Notes: string;
   Entered_By: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface SaleRecord {
@@ -1149,6 +1231,10 @@ interface SaleRecord {
   Customer_Code?: string;
   Gst_Enabled?: boolean;
   Idempotency_Key?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface SaleItemRecord {
@@ -1233,6 +1319,10 @@ interface OrderRequestRecord {
   Staff_Name?: string;
   Idempotency_Key?: string;
   Updated_At?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface CustomerSearchLeadRecord {
@@ -1273,6 +1363,10 @@ interface VisitorLeadRecord {
   Consent_Updated_At?: string;
   Unsubscribe_Token_Hash?: string;
   Unsubscribe_Token_Expires_At?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface LeadConsentAuditRecord {
@@ -1302,8 +1396,14 @@ interface CustomerEnquiryRecord {
   Mobile: string;
   Requirement: string;
   Message: string;
-  Status: 'NEW' | 'CONTACTED' | 'CLOSED';
+  Status: 'NEW' | 'CONTACTED' | 'FOLLOW-UP' | 'CONVERTED' | 'CLOSED';
   Date: string;
+  Updated_At?: string;
+  Idempotency_Key?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 interface PriceBatchBackupEntry {
@@ -1427,6 +1527,9 @@ interface StoreData {
   SEQUENCES?: StoreSequenceMap;
   STAFF_INCENTIVE_CONFIG?: StaffIncentiveConfigShape;
   STAFF_INCENTIVE_PAYOUTS?: StaffIncentiveApprovalShape[];
+  SPECIAL_OFFERS?: SpecialOfferRowDto[];
+  SPECIAL_OFFER_LEADS?: SpecialOfferLeadRowDto[];
+  RECYCLE_BIN?: RecycleBinEntry[];
 }
 
 interface SessionPayload {
@@ -1437,6 +1540,7 @@ interface SessionPayload {
   role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   customerCode?: string;
   staffCode?: string;
+  sessionVersion?: number;
   exp: number;
 }
 
@@ -1491,11 +1595,15 @@ function isAuthPhoneInput(raw: string): boolean {
   return normalizeAuthPhoneDigits(cleaned).length === 10;
 }
 
-function matchesAuthIdentifier(user: Pick<UserRecord, 'Username' | 'Phone' | 'Customer_Code'>, rawIdentifier: string): boolean {
+function matchesAuthIdentifier(
+  user: Pick<UserRecord, 'Username' | 'Phone' | 'Customer_Code' | 'Staff_Code'>,
+  rawIdentifier: string
+): boolean {
   const normUser = cleanAuthInput(rawIdentifier).toLowerCase();
   if (!normUser) return false;
   if (cleanAuthInput(user.Username).toLowerCase() === normUser) return true;
   if (user.Customer_Code && cleanAuthInput(user.Customer_Code).toLowerCase() === normUser) return true;
+  if (user.Staff_Code && cleanAuthInput(user.Staff_Code).toLowerCase() === normUser) return true;
   if (isAuthPhoneInput(rawIdentifier) && user.Phone) {
     const inputPhone = normalizeAuthPhoneDigits(rawIdentifier);
     const userPhone = normalizeAuthPhoneDigits(user.Phone);
@@ -1514,7 +1622,7 @@ function logServerAuthDiagnostic(
     reasonCode: string;
     credentialSource: 'ENV' | 'LOCAL_STORE' | 'GOOGLE_SHEETS_USERS' | 'NONE';
     expectedRole?: string;
-    identifierKind?: 'username' | 'phone' | 'unknown';
+    identifierKind?: 'username' | 'phone' | 'customer_code' | 'unknown';
     sheetReachable?: boolean;
     appsScriptVersion?: string;
     localCandidates?: number;
@@ -1831,6 +1939,8 @@ function createInitialStore(): StoreData {
     OWNER_NOTIFICATIONS: [],
     VERIFICATION_AUDIT_LOGS: [],
     CUSTOMER_VERIFICATION_META: {},
+    SPECIAL_OFFERS: [],
+    SPECIAL_OFFER_LEADS: [],
   };
 }
 
@@ -1954,6 +2064,15 @@ function loadStore(): StoreData {
   if (!Array.isArray(parsed.ORDERS)) {
     migrated = true;
     parsed.ORDERS = [];
+  } else {
+    const normalizedOrders = normalizeCanonicalOrderList(parsed.ORDERS);
+    if (
+      normalizedOrders.length !== parsed.ORDERS.length ||
+      parsed.ORDERS.some((o, idx) => !o || !o.Order_No || o.Order_No !== normalizedOrders[idx]?.Order_No)
+    ) {
+      migrated = true;
+      parsed.ORDERS = normalizedOrders;
+    }
   }
   if (!Array.isArray(parsed.CUSTOMER_SEARCHES)) {
     migrated = true;
@@ -1994,6 +2113,29 @@ function loadStore(): StoreData {
   if (!Array.isArray(parsed.CUSTOMER_ENQUIRIES)) {
     migrated = true;
     parsed.CUSTOMER_ENQUIRIES = [];
+  } else {
+    const cleanedEnquiries: CustomerEnquiryRecord[] = [];
+    const seenEnqIds = new Set<string>();
+    for (const rawEnq of parsed.CUSTOMER_ENQUIRIES) {
+      const normalized = normalizeEnquiryRecord(rawEnq);
+      if (!normalized || seenEnqIds.has(normalized.Enquiry_ID)) {
+        migrated = true;
+        continue;
+      }
+      seenEnqIds.add(normalized.Enquiry_ID);
+      const idem =
+        rawEnq && typeof rawEnq === 'object' && typeof rawEnq.Idempotency_Key === 'string'
+          ? rawEnq.Idempotency_Key.trim()
+          : '';
+      cleanedEnquiries.push({
+        ...normalized,
+        ...(idem ? { Idempotency_Key: idem } : {}),
+      });
+    }
+    if (cleanedEnquiries.length !== parsed.CUSTOMER_ENQUIRIES.length) {
+      migrated = true;
+    }
+    parsed.CUSTOMER_ENQUIRIES = sortEnquiriesNewestFirst(cleanedEnquiries) as CustomerEnquiryRecord[];
   }
   if (!parsed.PRICING_SETTINGS || typeof parsed.PRICING_SETTINGS !== 'object') {
     migrated = true;
@@ -2080,6 +2222,10 @@ function loadStore(): StoreData {
       revokedTokens.set(r.jti, r.exp);
     }
   }
+  if (!Array.isArray(parsed.RECYCLE_BIN)) {
+    migrated = true;
+    parsed.RECYCLE_BIN = [];
+  }
   if (migrated) {
     saveStore(parsed);
   }
@@ -2124,6 +2270,163 @@ function withStoreTransaction<T>(fn: (store: StoreData) => T): Promise<T> {
   return run;
 }
 
+interface DataHealthTrackerState {
+  failedApiWrites: number;
+  unexpectedDeletionAttempts: number;
+  lastSyncAt: string;
+  lastSyncStatus: 'OK' | 'FAILED' | 'SKIPPED';
+  lastSyncError: string;
+  baselineCounts: {
+    products: number;
+    users: number;
+    sales: number;
+    purchases: number;
+    enquiries: number;
+    expenses: number;
+  } | null;
+}
+
+const dataHealthTracker: DataHealthTrackerState = {
+  failedApiWrites: 0,
+  unexpectedDeletionAttempts: 0,
+  lastSyncAt: '',
+  lastSyncStatus: hasPostgresEnv() ? 'OK' : 'SKIPPED',
+  lastSyncError: '',
+  baselineCounts: null,
+};
+
+registerPostgresWriteFailureHook((operation, message) => {
+  dataHealthTracker.failedApiWrites += 1;
+  dataHealthTracker.lastSyncAt = new Date().toISOString();
+  dataHealthTracker.lastSyncStatus = 'FAILED';
+  dataHealthTracker.lastSyncError = `${operation}: ${message}`.slice(0, 300);
+});
+
+function mergeNonDestructiveSheetProducts(
+  existingProducts: ProductRecord[],
+  incomingNormalized: ProductRecord[],
+  opts: { overwriteStock?: boolean; blockedDeletedIds?: Set<string> } = {}
+): { merged: ProductRecord[]; added: number; updated: number } {
+  if (incomingNormalized.length === 0) {
+    return { merged: existingProducts.slice(), added: 0, updated: 0 };
+  }
+  const overwriteStock = Boolean(opts.overwriteStock);
+  const blockedIds = opts.blockedDeletedIds;
+  const skuCounts = new Map<string, number>();
+  for (const p of existingProducts) {
+    const k = String(p.SKU || '').trim().toUpperCase();
+    if (k) skuCounts.set(k, (skuCounts.get(k) || 0) + 1);
+  }
+  const out = existingProducts.map((p) => ({ ...p }));
+  const indexById = new Map<string, number>();
+  const indexBySkuUnique = new Map<string, number>();
+  out.forEach((p, idx) => {
+    indexById.set(p.Product_ID.trim(), idx);
+    const skuKey = p.SKU.trim().toUpperCase();
+    if (skuKey && skuCounts.get(skuKey) === 1) {
+      indexBySkuUnique.set(skuKey, idx);
+    }
+  });
+
+  let added = 0;
+  let updated = 0;
+  for (const inc of incomingNormalized) {
+    const pidKey = inc.Product_ID.trim();
+    if (blockedIds?.has(pidKey)) continue;
+    const skuKey = inc.SKU.trim().toUpperCase();
+    let idx = indexById.get(pidKey);
+    if (idx === undefined && skuKey) {
+      idx = indexBySkuUnique.get(skuKey);
+    }
+    if (idx !== undefined && blockedIds?.has(out[idx].Product_ID.trim())) {
+      continue;
+    }
+    if (idx !== undefined) {
+      const prev = out[idx];
+      out[idx] = {
+        ...inc,
+        Product_ID: prev.Product_ID,
+        Current_Stock: overwriteStock
+          ? inc.Current_Stock
+          : Number.isFinite(prev.Current_Stock)
+            ? prev.Current_Stock
+            : inc.Current_Stock,
+        ...(prev.Zoho_Item_ID ? { Zoho_Item_ID: prev.Zoho_Item_ID } : {}),
+        ...(prev.Is_Deleted ? { Is_Deleted: prev.Is_Deleted, Deleted_At: prev.Deleted_At } : {}),
+      };
+      updated++;
+    } else {
+      const nextIdx = out.length;
+      out.push(inc);
+      indexById.set(pidKey, nextIdx);
+      added++;
+    }
+  }
+  return { merged: out, added, updated };
+}
+
+function archiveToRecycleBin(store: StoreData, entry: RecycleBinEntry): void {
+  if (!Array.isArray(store.RECYCLE_BIN)) store.RECYCLE_BIN = [];
+  const filtered = store.RECYCLE_BIN.filter(
+    (item) => !(item.entityType === entry.entityType && item.id === entry.id)
+  );
+  filtered.unshift(entry);
+  store.RECYCLE_BIN = filtered.slice(0, 5000);
+}
+
+const recentMemoryAuditLogs: Array<{
+  logId: string;
+  eventType: string;
+  severity: string;
+  actorUserId: string;
+  actorUsername: string;
+  actorRole: string;
+  ipAddress: string;
+  endpoint: string;
+  outcome: string;
+  reasonCode: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}> = [];
+
+function logErpAuditEvent(opts: {
+  eventType: string;
+  severity?: 'INFO' | 'WARN' | 'CRITICAL';
+  user?: SessionPayload | null;
+  ip?: string;
+  endpoint?: string;
+  outcome?: 'ALLOWED' | 'BLOCKED' | 'FAILED' | 'SUCCESS';
+  reasonCode?: string;
+  recordId?: string;
+  previousValues?: unknown;
+  newValues?: unknown;
+  extra?: Record<string, unknown>;
+}): void {
+  const entry = {
+    logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    eventType: opts.eventType,
+    severity: opts.severity || 'INFO',
+    actorUserId: opts.user?.userId || '',
+    actorUsername: opts.user?.username || '',
+    actorRole: opts.user?.role || '',
+    ipAddress: opts.ip || '',
+    endpoint: opts.endpoint || '',
+    outcome: opts.outcome || 'SUCCESS',
+    reasonCode: opts.reasonCode || opts.recordId || '',
+    details: {
+      ...(opts.recordId ? { recordId: opts.recordId } : {}),
+      ...(opts.previousValues !== undefined ? { previousValues: opts.previousValues } : {}),
+      ...(opts.newValues !== undefined ? { newValues: opts.newValues } : {}),
+      ...(opts.extra || {}),
+    },
+  };
+  recentMemoryAuditLogs.unshift({ ...entry, createdAt: new Date().toISOString() });
+  if (recentMemoryAuditLogs.length > 500) {
+    recentMemoryAuditLogs.length = 500;
+  }
+  void recordSecurityAuditLog(entry);
+}
+
 function computeAvailability(currentStock: number, minimumStock: number, status: string): string {
   const normalizedStatus = String(status || 'ACTIVE').trim().toUpperCase();
   if (normalizedStatus === 'INACTIVE' || normalizedStatus === 'DISABLED') return 'Unavailable';
@@ -2146,12 +2449,21 @@ function validateActiveSessionUser(payload: SessionPayload): { ok: true } | { ok
     return { ok: true };
   }
   const store = loadStore();
-  const activeUser = store.USERS.find((u) => u.User_ID === payload.userId && u.Active);
+  const activeUser = store.USERS.find((u) => u.User_ID === payload.userId && u.Active && !u.Is_Deleted);
   if (!activeUser) {
     return { ok: false, status: 401, error: 'Account is inactive or no longer exists. Please sign in again.' };
   }
   if (activeUser.Role !== payload.role) {
     return { ok: false, status: 403, error: 'Access denied for this role.' };
+  }
+  const currentSessionVersion = Number(activeUser.Session_Version || 1);
+  const tokenSessionVersion = Number(payload.sessionVersion || 1);
+  if (tokenSessionVersion < currentSessionVersion) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Your session expired because your password was changed. Please sign in again.',
+    };
   }
   return { ok: true };
 }
@@ -2233,6 +2545,21 @@ async function startServer() {
     next();
   });
 
+  // Canonical API path normalizer & nested route rewrite:
+  // If a request hits //api or a nested client route like /owner-dashboard/api/*, rewrite to /api/*
+  // This completely eliminates "Unexpected token '<'" caused by relative fetch() calls resolving under SPA paths.
+  app.use((req, _res, next) => {
+    if (req.url.startsWith('//api')) {
+      req.url = req.url.slice(1);
+    } else if (!req.url.startsWith('/api/') && !req.url.startsWith('/api?') && req.url !== '/api') {
+      const apiMatch = req.url.match(/^(\/[^?#]+)?\/api(\/.*|\?.*)?$/);
+      if (apiMatch && apiMatch[1]) {
+        req.url = `/api${apiMatch[2] || ''}`;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '12mb' }));
 
   // Sliding-window auth brute-force rate limiter
@@ -2279,10 +2606,19 @@ async function startServer() {
 
   app.use('/api/auth/login', authRateLimiter);
   app.use('/api/staff/login', authRateLimiter);
+  app.use('/api/staff/auth/login', authRateLimiter);
+  app.use('/api/auth/staff/login', authRateLimiter);
+  app.use('/api/auth/staff-login', authRateLimiter);
   app.use('/api/mechanic/login', authRateLimiter);
   app.use('/api/auth/claim-owner', authRateLimiter);
   app.use('/api/owner/sheets-auth', authRateLimiter);
   app.use('/api/mechanic/sheets-auth', authRateLimiter);
+  app.use('/api/customer/auth', authRateLimiter);
+  app.use('/api/public/enquiries', authRateLimiter);
+  app.use('/api/public/special-offers/enquire', authRateLimiter);
+  app.use('/api/owner/backups/create', authRateLimiter);
+  app.use('/api/owner/backups/verify', authRateLimiter);
+  app.use('/api/owner/backups/recover-records', authRateLimiter);
 
   app.get('/healthz', (_req, res) => {
     res.status(200).json({ ok: true, status: 'ready' });
@@ -2297,6 +2633,39 @@ async function startServer() {
   if (!fs.existsSync(BACKUPS_DIR)) {
     fs.mkdirSync(BACKUPS_DIR, { recursive: true });
   }
+
+  // Hydrate ERP runtime state from PostgreSQL (Single Source of Truth) without wiping DB
+  if (hasPostgresEnv()) {
+    try {
+      const startupStore = loadStore();
+      const hydrated = await hydrateStoreFromPostgres(startupStore);
+      dataHealthTracker.lastSyncAt = new Date().toISOString();
+      if (hydrated.hydrated) {
+        saveStore(startupStore);
+        dataHealthTracker.lastSyncStatus = 'OK';
+        dataHealthTracker.lastSyncError = '';
+        dataHealthTracker.baselineCounts = {
+          products: startupStore.PRODUCTS.length,
+          users: startupStore.USERS.length,
+          sales: startupStore.SALES.length,
+          purchases: startupStore.PURCHASES.length,
+          enquiries: startupStore.CUSTOMER_ENQUIRIES.length,
+          expenses: Array.isArray(startupStore.EXPENSES) ? startupStore.EXPENSES.length : 0,
+        };
+        logErpAuditEvent({
+          eventType: 'DB_STARTUP_SYNC',
+          outcome: 'SUCCESS',
+          extra: { counts: hydrated.counts },
+        });
+      }
+    } catch (syncErr) {
+      dataHealthTracker.lastSyncAt = new Date().toISOString();
+      dataHealthTracker.lastSyncStatus = 'FAILED';
+      dataHealthTracker.lastSyncError = syncErr instanceof Error ? syncErr.message : 'Startup PG sync failed.';
+      console.error('[STARTUP HYDRATE ERROR]', syncErr);
+    }
+  }
+
   app.use('/uploads', express.static(UPLOADS_DIR));
   app.use('/uploads', (_req, res) => {
     res.status(404).end();
@@ -2394,7 +2763,12 @@ async function startServer() {
     const username = rawIdentifier.toLowerCase();
     const password = String(req.body?.password ?? '');
     const expectedRole = cleanAuthInput(req.body?.expectedRole || req.body?.portalType).toUpperCase();
-    const identifierKind: 'username' | 'phone' = isAuthPhoneInput(rawIdentifier) ? 'phone' : 'username';
+    const isCustomerPortal = expectedRole === 'CUSTOMER';
+    const identifierKind: 'username' | 'phone' | 'customer_code' = isAuthPhoneInput(rawIdentifier)
+      ? 'phone'
+      : /^kms-c-/i.test(rawIdentifier)
+        ? 'customer_code'
+        : 'username';
 
     if (!username || !password) {
       logServerAuthDiagnostic('warn', {
@@ -2410,6 +2784,9 @@ async function startServer() {
     }
 
     const store = loadStore();
+    if (!isCustomerPortal) {
+      await syncMissingStaffFromPostgres(store).catch(() => store.USERS.filter((u) => u.Role === 'STAFF'));
+    }
     const issueLoginResponse = (payload: SessionPayload, userOut: Record<string, unknown>) => {
       // Session fixation protection: rotate & revoke any pre-login session cookie
       const priorAuth = extractRequestAuth(req);
@@ -2508,21 +2885,49 @@ async function startServer() {
       }
     }
 
-    const matchingUsers = store.USERS.filter((u) => matchesAuthIdentifier(u, rawIdentifier));
+    // Strictly isolate Customer Portal auth to CUSTOMER records so Owner/Staff/Mechanic accounts never collide.
+    const matchingUsers = isCustomerPortal
+      ? store.USERS.filter((u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier))
+      : store.USERS.filter((u) => matchesAuthIdentifier(u, rawIdentifier));
 
-    // Verify password first before checking role to prevent unauthenticated role enumeration
+    // Verify password first before checking role or active status to prevent unauthenticated enumeration.
     let verifiedUser: UserRecord | undefined;
+    let matchedInactiveCustomer = false;
     if (matchingUsers.length === 0) {
       verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
     } else {
       for (const candidate of matchingUsers) {
-        if (verifyPassword(password, candidate.Salt, candidate.Password_Hash) && candidate.Active) {
+        if (candidate.Is_Deleted) continue;
+        if (verifyPassword(password, candidate.Salt, candidate.Password_Hash)) {
+          if (!candidate.Active) {
+            if (isCustomerPortal && candidate.Role === 'CUSTOMER') {
+              matchedInactiveCustomer = true;
+            }
+            continue;
+          }
           verifiedUser = candidate;
           if (isRoleAllowedForPortal(candidate.Role, expectedRole)) {
             break;
           }
         }
       }
+    }
+
+    if (!verifiedUser && isCustomerPortal && matchedInactiveCustomer) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: '/api/auth/login',
+        outcome: 'REJECTED',
+        reasonCode: 'CUSTOMER_INACTIVE',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'CUSTOMER',
+        identifierKind,
+        localCandidates: matchingUsers.length,
+      });
+      res.status(403).json({
+        ok: false,
+        error: 'This customer account is deactivated. Please contact KMS Auto Traders.',
+      });
+      return;
     }
 
     if (verifiedUser) {
@@ -2648,6 +3053,7 @@ async function startServer() {
         role: verifiedUser.Role,
         customerCode: verifiedUser.Customer_Code,
         staffCode: verifiedUser.Staff_Code,
+        sessionVersion: Number(verifiedUser.Session_Version || 1),
         exp: Date.now() + SESSION_TTL_MS,
       };
       logServerAuthDiagnostic('info', {
@@ -2658,6 +3064,19 @@ async function startServer() {
         expectedRole: expectedRole || verifiedUser.Role,
         identifierKind,
         localCandidates: matchingUsers.length,
+      });
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'USER_LOGIN',
+        severity: 'INFO',
+        actorUserId: verifiedUser.User_ID,
+        actorUsername: verifiedUser.Username,
+        actorRole: verifiedUser.Role,
+        ipAddress: String(req.ip || ''),
+        endpoint: '/api/auth/login',
+        outcome: 'SUCCESS',
+        reasonCode: 'LOGIN_OK',
+        details: { identifierKind, expectedRole: expectedRole || verifiedUser.Role },
       });
       issueLoginResponse(payload, {
         userId: verifiedUser.User_ID,
@@ -2821,6 +3240,8 @@ async function startServer() {
               username: sessionUser.Username,
               fullName: sessionUser.Full_Name,
               role: sessionUser.Role,
+              ...(sessionUser.Staff_Code ? { staffCode: sessionUser.Staff_Code } : {}),
+              sessionVersion: Number(sessionUser.Session_Version || 1),
               exp: Date.now() + SESSION_TTL_MS,
             };
             logServerAuthDiagnostic('info', {
@@ -2839,6 +3260,7 @@ async function startServer() {
               username: sessionUser.Username,
               fullName: sessionUser.Full_Name,
               role: sessionUser.Role,
+              ...(sessionUser.Staff_Code ? { staffCode: sessionUser.Staff_Code } : {}),
               sheetsAuthenticated: true,
             });
             return;
@@ -2896,6 +3318,31 @@ async function startServer() {
       return;
     }
 
+    // If customer portal found zero matching customer accounts, verify whether credentials belong to a different role without exposing secrets.
+    if (isCustomerPortal && matchingUsers.length === 0) {
+      const otherRoleMatches = store.USERS.filter(
+        (u) => u.Role !== 'CUSTOMER' && u.Active && matchesAuthIdentifier(u, rawIdentifier)
+      );
+      for (const candidate of otherRoleMatches) {
+        if (verifyPassword(password, candidate.Salt, candidate.Password_Hash)) {
+          logServerAuthDiagnostic('warn', {
+            endpoint: '/api/auth/login',
+            outcome: 'REJECTED',
+            reasonCode: 'ROLE_MISMATCH',
+            credentialSource: 'LOCAL_STORE',
+            expectedRole: 'CUSTOMER',
+            identifierKind,
+            localCandidates: 0,
+          });
+          res.status(403).json({
+            ok: false,
+            error: `Access denied. Only CUSTOMER accounts can sign in to the Customer Portal (this account is ${candidate.Role}).`,
+          });
+          return;
+        }
+      }
+    }
+
     logServerAuthDiagnostic(sheetAuthRejectionStatus >= 500 ? 'warn' : 'warn', {
       endpoint: '/api/auth/login',
       outcome: sheetAuthRejectionStatus >= 500 ? 'ERROR' : 'REJECTED',
@@ -2911,9 +3358,10 @@ async function startServer() {
     res.status(sheetAuthRejectionStatus).json({
       ok: false,
       ...(remoteAppsScriptVersion ? { appsScriptVersion: remoteAppsScriptVersion } : {}),
-      error:
-        sheetAuthRejectionError ||
-        'Invalid Username / 10-digit Phone or password. Note: Google Sheets USERS login, local ERP login, and Google Account credentials are separate.',
+      error: isCustomerPortal
+        ? 'Invalid Customer ID, Username, 10-digit Mobile, or password.'
+        : sheetAuthRejectionError ||
+          'Invalid Username / 10-digit Phone or password. Note: Google Sheets USERS login, local ERP login, and Google Account credentials are separate.',
     });
   });
 
@@ -3295,7 +3743,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  const handleLogoutRequest = (req: Request, res: Response) => {
     const { token, source } = extractRequestAuth(req);
     const payload = verifyToken(token);
     if (source === 'cookie' && payload && !verifyCookieRequestCsrf(req, res, payload)) {
@@ -3306,7 +3754,10 @@ async function startServer() {
     }
     clearSessionCookie(req, res);
     res.json({ ok: true });
-  });
+  };
+
+  app.post('/api/auth/logout', handleLogoutRequest);
+  app.post('/api/staff/logout', handleLogoutRequest);
 
   app.get('/api/auth/verify-owner', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
     res.json({
@@ -3393,7 +3844,9 @@ async function startServer() {
               totalCustomers,
               totalMechanics: store.USERS.filter((u) => u.Role === 'MECHANIC' && u.Active).length,
               totalStaff: store.USERS.filter((u) => u.Role === 'STAFF' && u.Active).length,
-              openEnquiriesCount: (store.CUSTOMER_ENQUIRIES || []).filter((e) => e.Status !== 'CLOSED').length,
+              openEnquiriesCount: (store.CUSTOMER_ENQUIRIES || []).filter(
+                (e) => e.Status !== 'CLOSED' && e.Status !== 'CONVERTED'
+              ).length,
             }
           : {}),
       },
@@ -3443,15 +3896,19 @@ async function startServer() {
       req.user?.role === 'STAFF'
         ? store.ORDERS.filter((o) => isStaffResponsibleForOrder(o, { User_ID: req.user!.userId }))
         : store.ORDERS;
+    const normalized = normalizeCanonicalOrderList(list)
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)))
+      .slice(0, 200);
     res.json({
       ok: true,
-      orders: [...list].sort((a, b) => String(b.Date).localeCompare(String(a.Date))).slice(0, 200),
+      orders: normalized,
     });
   });
 
   app.patch('/api/management/orders/:id', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
     const store = loadStore();
-    const order = store.ORDERS.find((o) => o.Order_ID === req.params.id);
+    const targetId = String(req.params.id || '').trim();
+    const order = store.ORDERS.find((o) => o && (o.Order_ID === targetId || o.Order_No === targetId));
     if (!order) {
       res.status(404).json({ ok: false, error: 'Order request not found.' });
       return;
@@ -3470,9 +3927,10 @@ async function startServer() {
     }
     order.Status = nextStatus as StaffOrderStatus;
     order.Updated_At = new Date().toISOString();
+    const canonical = normalizeCanonicalOrderRecord(order) || order;
     saveStore(store);
-    void mirrorOrderToPostgres(order);
-    res.json({ ok: true, order });
+    void mirrorOrderToPostgres(canonical);
+    res.json({ ok: true, order: canonical });
   });
 
   app.get('/api/management/sales', requireAuth(['OWNER', 'ADMIN', 'STAFF']), (req: AuthenticatedRequest, res) => {
@@ -3515,11 +3973,53 @@ async function startServer() {
     res.json({ ok: true, role, serials: rows });
   });
 
-  app.get('/api/management/enquiries', requireAuth(['OWNER', 'ADMIN']), (_req, res) => {
-    const store = loadStore();
+  async function syncAndListEnquiries(): Promise<CustomerEnquiryRecord[]> {
+    const pgRows = await listEnquiriesFromPostgres();
+    if (pgRows.length > 0) {
+      await withStoreTransaction((store) => {
+        if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) store.CUSTOMER_ENQUIRIES = [];
+        const byId = new Map<string, CustomerEnquiryRecord>();
+        for (const existing of store.CUSTOMER_ENQUIRIES) {
+          const norm = normalizeEnquiryRecord(existing);
+          if (norm) {
+            byId.set(norm.Enquiry_ID, {
+              ...norm,
+              ...(existing.Idempotency_Key ? { Idempotency_Key: existing.Idempotency_Key } : {}),
+            });
+          }
+        }
+        for (const pgItem of pgRows) {
+          const normPg = normalizeEnquiryRecord(pgItem);
+          if (!normPg) continue;
+          if (!byId.has(normPg.Enquiry_ID)) {
+            byId.set(normPg.Enquiry_ID, normPg);
+          }
+        }
+        store.CUSTOMER_ENQUIRIES = sortEnquiriesNewestFirst(Array.from(byId.values())) as CustomerEnquiryRecord[];
+      });
+    }
+    const latestStore = loadStore();
+    const list = sortEnquiriesNewestFirst(
+      (latestStore.CUSTOMER_ENQUIRIES || [])
+        .map((item) => normalizeEnquiryRecord(item))
+        .filter((item): item is CustomerEnquiryRecord => Boolean(item))
+    ) as CustomerEnquiryRecord[];
+
+    // Mirror any local-only enquiries to PostgreSQL when PG is configured
+    const pgIds = new Set(pgRows.map((r) => r.Enquiry_ID));
+    for (const localEnq of list) {
+      if (!pgIds.has(localEnq.Enquiry_ID)) {
+        void mirrorEnquiryToPostgres(localEnq);
+      }
+    }
+    return list;
+  }
+
+  app.get('/api/management/enquiries', requireAuth(['OWNER', 'ADMIN']), async (_req, res) => {
+    const enquiries = await syncAndListEnquiries();
     res.json({
       ok: true,
-      enquiries: [...(store.CUSTOMER_ENQUIRIES || [])].sort((a, b) => String(b.Date).localeCompare(String(a.Date))).slice(0, 200),
+      enquiries: enquiries.slice(0, 500),
     });
   });
 
@@ -4288,6 +4788,7 @@ async function startServer() {
         fullName: txResult.customer.Full_Name,
         role: 'CUSTOMER',
         customerCode: txResult.customer.Customer_Code,
+        sessionVersion: Number(txResult.customer.Session_Version || 1),
         exp: Date.now() + SESSION_TTL_MS,
       };
       const newToken = signToken(payload);
@@ -4759,6 +5260,7 @@ async function startServer() {
         fullName: txResult.customer.Full_Name,
         role: 'CUSTOMER',
         customerCode: txResult.customer.Customer_Code,
+        sessionVersion: Number(txResult.customer.Session_Version || 1),
         exp: Date.now() + SESSION_TTL_MS,
       };
 
@@ -4799,6 +5301,91 @@ async function startServer() {
     }
   });
 
+  function evaluateCustomerRecoveryCode(
+    user: UserRecord,
+    recoveryCode: string
+  ):
+    | { ok: true }
+    | { ok: false; status: number; error: string; remainingAttempts?: number } {
+    const now = Date.now();
+    if (!user.Password_Reset_Token_Hash || !user.Password_Reset_Expires) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'No active recovery code found. Please request a new code or obtain one from the store counter.',
+      };
+    }
+    if (user.Password_Reset_Expires < now) {
+      user.Password_Reset_Token_Hash = undefined;
+      user.Password_Reset_Salt = undefined;
+      user.Password_Reset_Expires = undefined;
+      user.Password_Reset_Attempts = 0;
+      user.Password_Reset_Issued_By = undefined;
+      user.Password_Reset_Verify_Token_Hash = undefined;
+      user.Password_Reset_Verify_Expires = undefined;
+      user.Updated_At = new Date(now).toISOString();
+      return {
+        ok: false,
+        status: 400,
+        error: 'Recovery code has expired. Please request a new code.',
+      };
+    }
+
+    const currentAttempts = Number(user.Password_Reset_Attempts || 0) + 1;
+    user.Password_Reset_Attempts = currentAttempts;
+    if (currentAttempts > 5) {
+      user.Password_Reset_Token_Hash = undefined;
+      user.Password_Reset_Salt = undefined;
+      user.Password_Reset_Expires = undefined;
+      user.Password_Reset_Attempts = 0;
+      user.Password_Reset_Issued_By = undefined;
+      user.Password_Reset_Verify_Token_Hash = undefined;
+      user.Password_Reset_Verify_Expires = undefined;
+      user.Updated_At = new Date(now).toISOString();
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many invalid attempts. Recovery code revoked. Please request a new code.',
+        remainingAttempts: 0,
+      };
+    }
+
+    const codeSalt = user.Password_Reset_Salt || user.Salt;
+    const expectedHash = hashPassword(recoveryCode, codeSalt);
+    if (!timingSafeSecretMatch(user.Password_Reset_Token_Hash, expectedHash)) {
+      const remaining = Math.max(0, 5 - currentAttempts);
+      if (remaining === 0) {
+        user.Password_Reset_Token_Hash = undefined;
+        user.Password_Reset_Salt = undefined;
+        user.Password_Reset_Expires = undefined;
+        user.Password_Reset_Attempts = 0;
+        user.Password_Reset_Issued_By = undefined;
+        user.Password_Reset_Verify_Token_Hash = undefined;
+        user.Password_Reset_Verify_Expires = undefined;
+        user.Updated_At = new Date(now).toISOString();
+        return {
+          ok: false,
+          status: 429,
+          error: 'Too many invalid attempts. Recovery code revoked. Please request a new code.',
+          remainingAttempts: 0,
+        };
+      }
+      user.Updated_At = new Date(now).toISOString();
+      return {
+        ok: false,
+        status: 401,
+        error: `Invalid recovery code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`,
+        remainingAttempts: remaining,
+      };
+    }
+
+    return { ok: true };
+  }
+
+  function hashResetAuthToken(rawToken: string): string {
+    return crypto.createHmac('sha256', SESSION_SECRET).update(`kms-reset-auth:${rawToken}`, 'utf8').digest('hex');
+  }
+
   app.post('/api/customer/auth/forgot-password', otpRateLimiter, async (req, res) => {
     if (!isAllowedCookieOrigin(req)) {
       res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
@@ -4806,11 +5393,14 @@ async function startServer() {
     }
     const rawIdentifier = cleanAuthInput(req.body?.identifier || req.body?.username || req.body?.mobile);
     if (!rawIdentifier) {
-      res.status(400).json({ ok: false, error: 'Mobile number or Customer ID is required.' });
+      res.status(400).json({ ok: false, error: 'Customer ID, Username, or 10-digit Mobile number is required.' });
       return;
     }
 
     const store = loadStore();
+    const pgMeta = await readPgVerificationMetaSafe();
+    const mergedMeta = mergeVerificationMetaMaps(store.CUSTOMER_VERIFICATION_META || {}, pgMeta);
+
     const user = store.USERS.find(
       (u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier)
     );
@@ -4818,67 +5408,197 @@ async function startServer() {
     if (!user || !user.Active) {
       res.status(404).json({
         ok: false,
-        error: 'No active customer account found matching that mobile number or Customer ID.',
+        error: 'No active customer account found matching that Customer ID, Username, or mobile number.',
       });
       return;
     }
 
-    // Security rule: "Password reset must use a secure verified recovery method. Never reset passwords using an unverified mobile number alone."
-    const isPhoneVerified = Boolean(user.Phone_Verified);
+    // Check unified verification status (meta takes precedence over legacy Phone_Verified flag)
+    const meta = mergedMeta[user.User_ID];
+    const isPhoneVerified = meta ? meta.status === 'VERIFIED' : Boolean(user.Phone_Verified);
     const hasEmail = Boolean(user.Email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(user.Email));
+    const hasActiveRecoveryCode = Boolean(
+      user.Password_Reset_Token_Hash &&
+        user.Password_Reset_Expires &&
+        user.Password_Reset_Expires > Date.now()
+    );
 
+    // Security rule: never reset passwords using an unverified mobile number alone.
     if (!isPhoneVerified && !hasEmail) {
       res.status(400).json({
         ok: false,
         requiresAssistedReset: true,
+        hasActiveRecoveryCode,
         error:
           'Password cannot be reset using an unverified mobile number alone. Please contact KMS Auto Traders store support (Counter / Owner) to verify your account identity and obtain an assisted recovery code.',
       });
       return;
     }
 
-    // Generate secure 6-digit recovery code
+    if (!isPhoneVerified && hasEmail) {
+      res.status(503).json({
+        ok: false,
+        deliveryStatus: 'NOT_CONFIGURED',
+        requiresAssistedReset: true,
+        hasActiveRecoveryCode,
+        error:
+          'Automated email recovery delivery is not configured on this server. No code was sent, and any existing store-provided recovery code remains valid. Please contact KMS Auto Traders store support (Counter / Owner) for an assisted recovery code.',
+      });
+      return;
+    }
+
+    const mobile10 = normalizeIndianMobile(user.Phone);
+    if (!mobile10) {
+      res.status(400).json({
+        ok: false,
+        requiresAssistedReset: true,
+        hasActiveRecoveryCode,
+        error: 'No valid 10-digit mobile number is linked to this customer account. Please contact the store counter.',
+      });
+      return;
+    }
+
+    // Generate secure 6-digit recovery code and only store it AFTER the delivery provider confirms SENT.
+    // This guarantees we never overwrite an active Owner-issued recovery code and never falsely report delivery.
     const recoveryCode = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
+    const expiresMinutes = 15;
+    const delivery = await dispatchCustomerOtpMessage({
+      mobile10,
+      otp: recoveryCode,
+      expiresMinutes,
+    });
+
+    if (delivery.status !== 'SENT' || !delivery.providerMessageId) {
+      const statusCode = delivery.status === 'FAILED' ? 502 : 503;
+      res.status(statusCode).json({
+        ok: false,
+        deliveryStatus: delivery.status,
+        requiresAssistedReset: true,
+        hasActiveRecoveryCode,
+        error:
+          delivery.status === 'NOT_CONFIGURED'
+            ? 'Automated SMS/WhatsApp OTP delivery is not configured on this server. No new code was sent, and any existing store-provided recovery code remains valid. Please obtain an assisted 6-digit recovery code from the KMS Auto Traders counter / Owner.'
+            : 'Unable to deliver recovery code via the OTP provider right now. Any existing store-provided recovery code remains valid. Please try again shortly or request a store-assisted code.',
+      });
+      return;
+    }
+
+    const resetSalt = crypto.randomBytes(16).toString('hex');
+    const expiresAt = Date.now() + expiresMinutes * 60 * 1000;
+    const issuedBy: 'OTP_SMS' | 'OTP_WHATSAPP' = delivery.channel === 'SMS' ? 'OTP_SMS' : 'OTP_WHATSAPP';
 
     await withStoreTransaction((s) => {
-      const match = s.USERS.find((u) => u.User_ID === user.User_ID);
+      const match = s.USERS.find((u) => u.User_ID === user.User_ID && u.Role === 'CUSTOMER');
       if (match) {
-        match.Password_Reset_Token_Hash = hashPassword(recoveryCode, match.Salt);
+        match.Password_Reset_Salt = resetSalt;
+        match.Password_Reset_Token_Hash = hashPassword(recoveryCode, resetSalt);
         match.Password_Reset_Expires = expiresAt;
         match.Password_Reset_Attempts = 0;
+        match.Password_Reset_Issued_By = issuedBy;
+        match.Password_Reset_Verify_Token_Hash = undefined;
+        match.Password_Reset_Verify_Expires = undefined;
         match.Updated_At = new Date().toISOString();
       }
       return null;
     });
 
-    if (!IS_PRODUCTION && process.env.KMS_TEST_OTP_CAPTURE_FILE) {
-      try {
-        fs.appendFileSync(
-          process.env.KMS_TEST_OTP_CAPTURE_FILE,
-          JSON.stringify({
-            challengeId: `RECOVERY-${user.User_ID}`,
-            phoneNormalized: normalizeIndianMobile(user.Phone),
-            otp: recoveryCode,
-            createdAt: Date.now(),
-          }) + '\n',
-          'utf8'
-        );
-      } catch {
-        // Ignore
-      }
-    }
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'PASSWORD_RESET_CODE_SENT',
+      severity: 'INFO',
+      actorUserId: user.User_ID,
+      actorUsername: user.Username,
+      actorRole: 'CUSTOMER',
+      ipAddress: req.ip || req.socket.remoteAddress || '',
+      endpoint: '/api/customer/auth/forgot-password',
+      outcome: 'SUCCESS',
+      reasonCode: issuedBy,
+      details: { customerCode: user.Customer_Code, channel: delivery.channel, expiresMinutes },
+    });
 
     res.json({
       ok: true,
       requiresAssistedReset: false,
-      method: hasEmail ? 'EMAIL' : 'PHONE_VERIFIED',
-      maskedContact: hasEmail
-        ? user.Email!.replace(/^(.{2})(.*)(@.*)$/, (_, a, b, c) => `${a}${'*'.repeat(Math.max(1, b.length))}${c}`)
-        : `+91 ******${normalizeIndianMobile(user.Phone).slice(-4)}`,
-      message: hasEmail
-        ? 'A 6-digit recovery code has been sent to your registered email.'
-        : 'A 6-digit recovery code has been dispatched to your verified mobile number.',
+      deliveryStatus: 'SENT',
+      method: issuedBy,
+      expiresInMinutes: expiresMinutes,
+      maskedContact: `+91 ******${mobile10.slice(-4)}`,
+      message:
+        delivery.channel === 'SMS'
+          ? 'A 6-digit recovery code has been sent to your verified mobile number via SMS.'
+          : 'A 6-digit recovery code has been sent to your verified mobile number via WhatsApp.',
+    });
+  });
+
+  app.post('/api/customer/auth/verify-reset-code', otpRateLimiter, async (req, res) => {
+    if (!isAllowedCookieOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const rawIdentifier = cleanAuthInput(req.body?.identifier || req.body?.username || req.body?.mobile);
+    const recoveryCode = String(req.body?.recoveryCode ?? '').replace(/\D/g, '').trim();
+
+    if (!rawIdentifier) {
+      res.status(400).json({ ok: false, error: 'Customer ID, Username, or 10-digit Mobile number is required.' });
+      return;
+    }
+    if (!/^\d{6}$/.test(recoveryCode)) {
+      res.status(400).json({ ok: false, error: 'A valid 6-digit recovery code is required.' });
+      return;
+    }
+
+    // Return failure payloads instead of throwing so withStoreTransaction ALWAYS commits incremented attempts / revocations.
+    const txResult = await withStoreTransaction(
+      (
+        store
+      ):
+        | { ok: true; userId: string; username: string; customerCode?: string; resetAuthToken: string }
+        | { ok: false; status: number; error: string; remainingAttempts?: number } => {
+        const user = store.USERS.find(
+          (u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier)
+        );
+        if (!user || !user.Active) {
+          return { ok: false, status: 404, error: 'Customer account not found or deactivated.' };
+        }
+        const check = evaluateCustomerRecoveryCode(user, recoveryCode);
+        if (!check.ok) {
+          return check;
+        }
+        // Single-use verification: consume the 6-digit code and mint a 10-minute reset authorization token.
+        const resetAuthToken = crypto.randomBytes(24).toString('base64url');
+        user.Password_Reset_Token_Hash = undefined;
+        user.Password_Reset_Salt = undefined;
+        user.Password_Reset_Expires = undefined;
+        user.Password_Reset_Attempts = 0;
+        user.Password_Reset_Verify_Token_Hash = hashResetAuthToken(resetAuthToken);
+        user.Password_Reset_Verify_Expires = Date.now() + 10 * 60 * 1000;
+        user.Updated_At = new Date().toISOString();
+        return {
+          ok: true,
+          userId: user.User_ID,
+          username: user.Username,
+          customerCode: user.Customer_Code,
+          resetAuthToken,
+        };
+      }
+    );
+
+    if (!txResult.ok) {
+      res.status(txResult.status).json({
+        ok: false,
+        error: txResult.error,
+        ...(typeof txResult.remainingAttempts === 'number'
+          ? { remainingAttempts: txResult.remainingAttempts }
+          : {}),
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      resetAuthToken: txResult.resetAuthToken,
+      expiresInMinutes: 10,
+      message: 'Recovery code verified. Please set your new password.',
     });
   });
 
@@ -4888,16 +5608,18 @@ async function startServer() {
       return;
     }
     const rawIdentifier = cleanAuthInput(req.body?.identifier || req.body?.username || req.body?.mobile);
-    const recoveryCode = String(req.body?.recoveryCode ?? '').trim();
+    const resetAuthToken = String(req.body?.resetAuthToken ?? '').trim();
+    const recoveryCode = String(req.body?.recoveryCode ?? '').replace(/\D/g, '').trim();
     const newPassword = String(req.body?.newPassword ?? '');
-    const confirmNewPassword = req.body?.confirmNewPassword !== undefined ? String(req.body.confirmNewPassword) : newPassword;
+    const confirmNewPassword =
+      req.body?.confirmNewPassword !== undefined ? String(req.body.confirmNewPassword) : newPassword;
 
     if (!rawIdentifier) {
-      res.status(400).json({ ok: false, error: 'Mobile number or Customer ID is required.' });
+      res.status(400).json({ ok: false, error: 'Customer ID, Username, or 10-digit Mobile number is required.' });
       return;
     }
-    if (!recoveryCode || !/^\d{6}$/.test(recoveryCode)) {
-      res.status(400).json({ ok: false, error: 'A valid 6-digit recovery code is required.' });
+    if (!resetAuthToken && !/^\d{6}$/.test(recoveryCode)) {
+      res.status(400).json({ ok: false, error: 'A verified recovery session or valid 6-digit recovery code is required.' });
       return;
     }
     if (newPassword.length < 6) {
@@ -4909,60 +5631,115 @@ async function startServer() {
       return;
     }
 
-    try {
-      const updatedUser = await withStoreTransaction((store) => {
+    // Return failure payloads instead of throwing so attempt increments and revocations persist to disk.
+    const txResult = await withStoreTransaction(
+      (
+        store
+      ):
+        | { ok: true; user: UserRecord }
+        | { ok: false; status: number; error: string; remainingAttempts?: number } => {
         const user = store.USERS.find(
           (u) => u.Role === 'CUSTOMER' && matchesAuthIdentifier(u, rawIdentifier)
         );
         if (!user || !user.Active) {
-          throw new TransactionError(404, 'Customer account not found or deactivated.');
+          return { ok: false, status: 404, error: 'Customer account not found or deactivated.' };
         }
 
-        const now = Date.now();
-        if (!user.Password_Reset_Token_Hash || !user.Password_Reset_Expires || user.Password_Reset_Expires < now) {
-          throw new TransactionError(400, 'Recovery code has expired or is invalid. Please request a new code.');
+        if (resetAuthToken) {
+          const now = Date.now();
+          if (
+            !user.Password_Reset_Verify_Token_Hash ||
+            !user.Password_Reset_Verify_Expires ||
+            user.Password_Reset_Verify_Expires < now
+          ) {
+            user.Password_Reset_Verify_Token_Hash = undefined;
+            user.Password_Reset_Verify_Expires = undefined;
+            user.Updated_At = new Date(now).toISOString();
+            return {
+              ok: false,
+              status: 400,
+              error: 'Verification session has expired. Please verify your recovery code again.',
+            };
+          }
+          const presentedDigest = hashResetAuthToken(resetAuthToken);
+          if (!timingSafeSecretMatch(user.Password_Reset_Verify_Token_Hash, presentedDigest)) {
+            return {
+              ok: false,
+              status: 401,
+              error: 'Invalid verification session. Please verify your recovery code again.',
+            };
+          }
+        } else {
+          const check = evaluateCustomerRecoveryCode(user, recoveryCode);
+          if (!check.ok) {
+            return check;
+          }
         }
 
-        user.Password_Reset_Attempts = (user.Password_Reset_Attempts || 0) + 1;
-        if (user.Password_Reset_Attempts > 5) {
-          user.Password_Reset_Token_Hash = undefined;
-          user.Password_Reset_Expires = undefined;
-          throw new TransactionError(429, 'Too many invalid attempts. Recovery code revoked. Please request a new code.');
-        }
-
-        const expectedHash = hashPassword(recoveryCode, user.Salt);
-        if (!timingSafeSecretMatch(user.Password_Reset_Token_Hash, expectedHash)) {
-          const remaining = Math.max(0, 5 - user.Password_Reset_Attempts);
-          throw new TransactionError(
-            401,
-            `Invalid recovery code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-          );
-        }
-
+        const nowIso = new Date().toISOString();
         const newSalt = crypto.randomBytes(16).toString('hex');
         user.Salt = newSalt;
         user.Password_Hash = hashPassword(newPassword, newSalt);
         user.Password_Reset_Token_Hash = undefined;
+        user.Password_Reset_Salt = undefined;
         user.Password_Reset_Expires = undefined;
         user.Password_Reset_Attempts = 0;
-        user.Updated_At = new Date().toISOString();
+        user.Password_Reset_Issued_By = undefined;
+        user.Password_Reset_Verify_Token_Hash = undefined;
+        user.Password_Reset_Verify_Expires = undefined;
+        user.Password_Changed_At = nowIso;
+        user.Session_Version = Number(user.Session_Version || 1) + 1;
+        user.Updated_At = nowIso;
 
-        return { ...user };
-      });
-
-      void mirrorCustomerUserToPostgres(updatedUser);
-
-      res.json({
-        ok: true,
-        message: 'Password has been reset successfully. Please sign in with your new password.',
-      });
-    } catch (err) {
-      if (err instanceof TransactionError) {
-        res.status(err.status).json({ ok: false, error: err.message });
-        return;
+        return { ok: true, user: { ...user } };
       }
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Password reset failed.' });
+    );
+
+    if (!txResult.ok) {
+      res.status(txResult.status).json({
+        ok: false,
+        error: txResult.error,
+        ...(typeof txResult.remainingAttempts === 'number'
+          ? { remainingAttempts: txResult.remainingAttempts }
+          : {}),
+      });
+      return;
     }
+
+    // Revoke any current request token belonging to this customer and clear session cookie.
+    const priorAuth = extractRequestAuth(req);
+    if (priorAuth.token) {
+      const priorPayload = verifyToken(priorAuth.token);
+      if (priorPayload?.userId === txResult.user.User_ID) {
+        revokeToken(priorAuth.token, priorPayload.exp);
+        clearSessionCookie(req, res);
+      }
+    }
+
+    void mirrorCustomerUserToPostgres(txResult.user);
+    void recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'PASSWORD_RESET_SUCCESS',
+      severity: 'INFO',
+      actorUserId: txResult.user.User_ID,
+      actorUsername: txResult.user.Username,
+      actorRole: 'CUSTOMER',
+      ipAddress: req.ip || req.socket.remoteAddress || '',
+      endpoint: '/api/customer/auth/reset-password',
+      outcome: 'SUCCESS',
+      reasonCode: 'PASSWORD_UPDATED_SESSIONS_INVALIDATED',
+      details: {
+        customerCode: txResult.user.Customer_Code,
+        sessionVersion: txResult.user.Session_Version,
+      },
+    });
+
+    res.json({
+      ok: true,
+      sessionsInvalidated: true,
+      message:
+        'Password has been reset successfully. All previous sessions have been signed out. Please sign in with your new password.',
+    });
   });
 
   app.post('/api/customer/ledger', async (req, res) => {
@@ -6255,6 +7032,708 @@ async function startServer() {
     });
   });
 
+  // ============================================================================
+  // OWNER-CONTROLLED SPECIAL OFFERS & CUSTOMER MOBILE LEADS (PostgreSQL SSOT)
+  // ============================================================================
+  const validateIndian10DigitMobile = (raw: unknown): string | null => {
+    const clean = normalizeIndianMobile(raw);
+    if (!clean || !/^[6-9]\d{9}$/.test(clean)) return null;
+    return clean;
+  };
+
+  const buildLeadsSummary = (leads: SpecialOfferLeadRowDto[]) => ({
+    total: leads.length,
+    newCount: leads.filter((l) => l.leadStatus === 'New').length,
+    contactedCount: leads.filter((l) => l.leadStatus === 'Contacted').length,
+    completedCount: leads.filter((l) => l.leadStatus === 'Completed').length,
+  });
+
+  const loadSpecialOffersData = async (opts?: { publishedOnly?: boolean }): Promise<SpecialOfferRowDto[]> => {
+    if (hasPostgresEnv()) {
+      return await listSpecialOffersFromPostgres(opts);
+    }
+    const store = loadStore();
+    const activeProductsById = new Map<string, ProductRecord>();
+    for (const p of Array.isArray(store.PRODUCTS) ? store.PRODUCTS : []) {
+      if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted && p.Product_ID) {
+        activeProductsById.set(String(p.Product_ID), p);
+      }
+    }
+    const raw = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+    return raw
+      .filter((o) => {
+        if (!activeProductsById.has(o.productId)) return false;
+        if (opts?.publishedOnly) return o.active && o.published;
+        return true;
+      })
+      .map((o) => {
+        const p = activeProductsById.get(o.productId)!;
+        return {
+          ...o,
+          productName: String(p.Product_Name || o.productName || ''),
+          sku: String(p.SKU || ''),
+          brand: String(p.Brand || ''),
+          category: String(p.Category || 'General') || 'General',
+          imageUrl: sanitizeImageUrl(p.Image_URL),
+        };
+      })
+      .sort((a, b) => a.displayOrder - b.displayOrder);
+  };
+
+  const loadSpecialOfferLeadsData = async (filters?: {
+    mobile?: string;
+    productId?: string;
+    status?: string;
+  }): Promise<SpecialOfferLeadRowDto[]> => {
+    if (hasPostgresEnv()) {
+      return await listSpecialOfferLeadsFromPostgres(filters);
+    }
+    const store = loadStore();
+    const raw = Array.isArray(store.SPECIAL_OFFER_LEADS) ? [...store.SPECIAL_OFFER_LEADS] : [];
+    const mobileNeedle = String(filters?.mobile || '').replace(/\D/g, '');
+    const productIdFilter = String(filters?.productId || '').trim();
+    const statusFilter = String(filters?.status || '').trim();
+    return raw
+      .filter((l) => {
+        if (productIdFilter && productIdFilter !== 'ALL' && l.productId !== productIdFilter) return false;
+        if (statusFilter && statusFilter !== 'ALL' && l.leadStatus.toLowerCase() !== statusFilter.toLowerCase()) {
+          return false;
+        }
+        if (mobileNeedle && !String(l.customerMobile || '').includes(mobileNeedle)) return false;
+        return true;
+      })
+      .sort((a, b) => Date.parse(b.enquiryAt || '') - Date.parse(a.enquiryAt || ''));
+  };
+
+  // Public endpoint: exposes ONLY offerId, productName, imageUrl, displayOrder for Owner-published active offers.
+  // ZERO prices, MRP, discount, purchasePrice, SKU, Product_ID, or stock data are ever returned.
+  app.get('/api/public/special-offers', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const rows = await loadSpecialOffersData({ publishedOnly: true });
+      const offers = rows.map((r) => ({
+        offerId: r.offerId,
+        productName: String(r.productName || '').trim(),
+        imageUrl: sanitizeImageUrl(r.imageUrl),
+        displayOrder: Number(r.displayOrder || 1),
+      }));
+      res.json({ ok: true, offers });
+    } catch (err) {
+      console.error('Failed to load public special offers:', err);
+      res.status(500).json({ ok: false, error: 'Unable to load Special Offers right now.' });
+    }
+  });
+
+  // Public customer callback lead submission endpoint (no login required).
+  app.post('/api/public/special-offers/enquire', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const offerId = String(req.body?.offerId || '').trim();
+    if (!offerId) {
+      res.status(400).json({ ok: false, error: 'Invalid special offer selected.' });
+      return;
+    }
+    const mobile10 = validateIndian10DigitMobile(req.body?.mobile);
+    if (!mobile10) {
+      res.status(400).json({
+        ok: false,
+        error: 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.',
+      });
+      return;
+    }
+
+    try {
+      let created: SpecialOfferLeadRowDto;
+      if (hasPostgresEnv()) {
+        created = await createSpecialOfferLeadInPostgres({ offerId, customerMobile: mobile10 });
+      } else {
+        created = await withStoreTransaction((store) => {
+          const offers = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+          const offer = offers.find((o) => o.offerId === offerId && o.active && o.published);
+          const product = offer
+            ? (store.PRODUCTS || []).find(
+                (p) => p.Product_ID === offer.productId && String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted
+              )
+            : undefined;
+          if (!offer || !product) {
+            throw new TransactionError(404, 'Selected special offer is no longer published or active.');
+          }
+          if (!Array.isArray(store.SPECIAL_OFFER_LEADS)) store.SPECIAL_OFFER_LEADS = [];
+          const nowMs = Date.now();
+          const dup = store.SPECIAL_OFFER_LEADS.find((l) => {
+            if (l.productId !== product.Product_ID || l.customerMobile !== mobile10) return false;
+            const ts = Date.parse(String(l.enquiryAt || ''));
+            return Number.isFinite(ts) && nowMs - ts < 5 * 60 * 1000;
+          });
+          if (dup) {
+            throw new TransactionError(
+              409,
+              'Your callback request for this product was already submitted recently. KMS Auto Traders will contact you shortly.'
+            );
+          }
+          const nowIso = new Date().toISOString();
+          const lead: SpecialOfferLeadRowDto = {
+            leadId: `SOL-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+            offerId: offer.offerId,
+            productId: product.Product_ID,
+            productName: product.Product_Name,
+            customerMobile: mobile10,
+            enquiryAt: nowIso,
+            leadStatus: 'New',
+            source: 'Special Offers',
+            statusNotes: 'Customer requested a callback from Public Special Offers',
+            statusHistory: [
+              {
+                status: 'New',
+                note: 'Customer requested a callback from Public Special Offers',
+                changedBy: 'PUBLIC_CUSTOMER',
+                changedAt: nowIso,
+              },
+            ],
+            updatedBy: 'PUBLIC_CUSTOMER',
+          };
+          store.SPECIAL_OFFER_LEADS.unshift(lead);
+          return lead;
+        });
+      }
+
+      res.status(201).json({
+        ok: true,
+        leadId: created.leadId,
+        message: 'Thank you! KMS Auto Traders will contact you shortly.',
+      });
+    } catch (err) {
+      if (err instanceof SpecialOfferDomainError) {
+        res.status(err.statusCode).json({ ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.error('Failed to save special offer enquiry:', err);
+      res.status(500).json({ ok: false, error: 'Unable to save your callback request. Please try again.' });
+    }
+  });
+
+  // Owner-only Special Offers management & leads endpoints
+  app.get('/api/owner/special-offers', requireAuth(['OWNER']), async (req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const offers = await loadSpecialOffersData();
+      const leads = await loadSpecialOfferLeadsData();
+      const rawActiveProducts = hasPostgresEnv()
+        ? (await listActiveProductsForSpecialOffersFromPostgres()).map((p) => ({
+            ...p,
+            Image_URL: sanitizeImageUrl(p.Image_URL),
+          }))
+        : (Array.isArray(loadStore().PRODUCTS) ? loadStore().PRODUCTS : [])
+            .filter((p) => String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted)
+            .map((p) => ({
+              Product_ID: String(p.Product_ID || ''),
+              Product_Name: String(p.Product_Name || ''),
+              SKU: String(p.SKU || ''),
+              Category: String(p.Category || 'General') || 'General',
+              Brand: String(p.Brand || ''),
+              MRP: Number(p.MRP || 0),
+              Retail_Price: Number(p.Retail_Price || 0),
+              Current_Stock: Number(p.Current_Stock || 0),
+              Status: 'ACTIVE' as const,
+              Image_URL: sanitizeImageUrl(p.Image_URL),
+            }))
+            .sort((a, b) => a.Product_Name.localeCompare(b.Product_Name));
+
+      const searchQuery = String(req.query.search || req.query.q || '').trim().toLowerCase();
+      const activeProducts = searchQuery
+        ? rawActiveProducts.filter(
+            (p) =>
+              p.Product_Name.toLowerCase().includes(searchQuery) ||
+              p.SKU.toLowerCase().includes(searchQuery) ||
+              p.Category.toLowerCase().includes(searchQuery) ||
+              p.Brand.toLowerCase().includes(searchQuery)
+          )
+        : rawActiveProducts;
+
+      const activeCount = offers.filter((o) => o.active).length;
+      const publishedCount = offers.filter((o) => o.active && o.published).length;
+      res.json({
+        ok: true,
+        offers: offers.map((o) => ({ ...o, imageUrl: sanitizeImageUrl(o.imageUrl) })),
+        products: activeProducts,
+        activeCount,
+        publishedCount,
+        isPublished: publishedCount > 0,
+        leadsSummary: buildLeadsSummary(leads),
+      });
+    } catch (err) {
+      console.error('Failed to load owner special offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while loading Special Offers.' });
+    }
+  });
+
+  // Dedicated product search API for Special Offers selection
+  app.get('/api/owner/special-offers/products', requireAuth(['OWNER']), async (req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const rawActiveProducts = hasPostgresEnv()
+        ? (await listActiveProductsForSpecialOffersFromPostgres()).map((p) => ({
+            ...p,
+            Image_URL: sanitizeImageUrl(p.Image_URL),
+          }))
+        : (Array.isArray(loadStore().PRODUCTS) ? loadStore().PRODUCTS : [])
+            .filter((p) => String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted)
+            .map((p) => ({
+              Product_ID: String(p.Product_ID || ''),
+              Product_Name: String(p.Product_Name || ''),
+              SKU: String(p.SKU || ''),
+              Category: String(p.Category || 'General') || 'General',
+              Brand: String(p.Brand || ''),
+              MRP: Number(p.MRP || 0),
+              Retail_Price: Number(p.Retail_Price || 0),
+              Current_Stock: Number(p.Current_Stock || 0),
+              Status: 'ACTIVE' as const,
+              Image_URL: sanitizeImageUrl(p.Image_URL),
+            }))
+            .sort((a, b) => a.Product_Name.localeCompare(b.Product_Name));
+
+      const query = String(req.query.q || req.query.search || '').trim().toLowerCase();
+      const filtered = query
+        ? rawActiveProducts.filter(
+            (p) =>
+              p.Product_Name.toLowerCase().includes(query) ||
+              p.SKU.toLowerCase().includes(query) ||
+              p.Category.toLowerCase().includes(query) ||
+              p.Brand.toLowerCase().includes(query)
+          )
+        : rawActiveProducts;
+
+      res.json({ ok: true, products: filtered, total: filtered.length });
+    } catch (err) {
+      console.error('Failed to search special offers products:', err);
+      res.status(500).json({ ok: false, error: 'Database error while searching products.' });
+    }
+  });
+
+  const handleSaveSpecialOffers = async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = req.user?.username || 'OWNER';
+    const rawOffers = Array.isArray(req.body?.offers) ? req.body.offers : null;
+    if (!rawOffers) {
+      res.status(400).json({ ok: false, error: 'Offers array is required.' });
+      return;
+    }
+
+    const items: Array<{ productId: string; displayOrder: number; active: boolean }> = rawOffers.map(
+      (item: Record<string, unknown>, idx: number) => ({
+        productId: String(item?.['productId'] || '').trim(),
+        displayOrder: Number.isFinite(Number(item?.['displayOrder']))
+          ? Math.max(1, Math.floor(Number(item['displayOrder'])))
+          : idx + 1,
+        active: item?.['active'] !== false,
+      })
+    );
+
+    try {
+      let saved: SpecialOfferRowDto[];
+      if (hasPostgresEnv()) {
+        saved = await saveSpecialOffersInPostgres(items, actor);
+      } else {
+        saved = await withStoreTransaction((store) => {
+          const activeById = new Map<string, ProductRecord>();
+          for (const p of store.PRODUCTS || []) {
+            if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted && p.Product_ID) {
+              activeById.set(p.Product_ID, p);
+            }
+          }
+          const prev = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+          const anyPub = prev.some((o) => o.published);
+          const deduped: typeof items = [];
+          const seen = new Set<string>();
+          for (const it of items) {
+            if (!it.productId || seen.has(it.productId)) continue;
+            if (!activeById.has(it.productId)) {
+              throw new TransactionError(400, `Product "${it.productId}" is inactive or not found.`);
+            }
+            seen.add(it.productId);
+            deduped.push(it);
+          }
+          deduped.sort((a, b) => a.displayOrder - b.displayOrder);
+          const nowIso = new Date().toISOString();
+          const nextRows: SpecialOfferRowDto[] = deduped.map((it, idx) => {
+            const p = activeById.get(it.productId)!;
+            const existing = prev.find((o) => o.productId === it.productId);
+            const published = existing ? existing.published : anyPub;
+            return {
+              offerId: existing?.offerId || `OFF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`,
+              productId: p.Product_ID,
+              productName: p.Product_Name,
+              sku: p.SKU,
+              brand: p.Brand || '',
+              category: p.Category || 'General',
+              imageUrl: sanitizeImageUrl(p.Image_URL),
+              displayOrder: idx + 1,
+              active: it.active,
+              published,
+              publishedAt: published ? existing?.publishedAt || nowIso : undefined,
+              publishedBy: published ? existing?.publishedBy || actor : undefined,
+              updatedAt: nowIso,
+            };
+          });
+          store.SPECIAL_OFFERS = nextRows;
+          return nextRows;
+        });
+      }
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_SPECIAL_OFFERS_UPDATE',
+        severity: 'INFO',
+        actorUserId: req.user?.userId || '',
+        actorUsername: actor,
+        actorRole: req.user?.role || 'OWNER',
+        endpoint: '/api/owner/special-offers',
+        outcome: 'SUCCESS',
+        details: { count: saved.length },
+      });
+
+      const activeCount = saved.filter((o) => o.active).length;
+      const publishedCount = saved.filter((o) => o.active && o.published).length;
+      res.json({
+        ok: true,
+        offers: saved.map((o) => ({ ...o, imageUrl: sanitizeImageUrl(o.imageUrl) })),
+        activeCount,
+        publishedCount,
+        isPublished: publishedCount > 0,
+      });
+    } catch (err) {
+      if (err instanceof SpecialOfferDomainError) {
+        res.status(err.statusCode).json({ ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.error('Failed to save special offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while saving Special Offers.' });
+    }
+  };
+
+  app.put('/api/owner/special-offers', requireAuth(['OWNER']), handleSaveSpecialOffers);
+  app.post('/api/owner/special-offers', requireAuth(['OWNER']), handleSaveSpecialOffers);
+
+  const handleToggleSpecialOffer = async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const offerId = String(req.params.offerId || '').trim();
+    const active = req.body?.active === true;
+    const actor = req.user?.username || 'OWNER';
+    try {
+      let offers: SpecialOfferRowDto[];
+      if (hasPostgresEnv()) {
+        offers = await toggleSpecialOfferActiveInPostgres(offerId, active, actor);
+      } else {
+        offers = await withStoreTransaction((store) => {
+          const list = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+          const found = list.find((o) => o.offerId === offerId);
+          if (!found) throw new TransactionError(404, 'Special offer not found.');
+          found.active = active;
+          found.updatedAt = new Date().toISOString();
+          return list;
+        });
+      }
+      const activeCount = offers.filter((o) => o.active).length;
+      const publishedCount = offers.filter((o) => o.active && o.published).length;
+      res.json({
+        ok: true,
+        offers: offers.map((o) => ({ ...o, imageUrl: sanitizeImageUrl(o.imageUrl) })),
+        activeCount,
+        publishedCount,
+        isPublished: publishedCount > 0,
+      });
+    } catch (err) {
+      if (err instanceof SpecialOfferDomainError) {
+        res.status(err.statusCode).json({ ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.error('Failed to toggle special offer:', err);
+      res.status(500).json({ ok: false, error: 'Database error while updating offer state.' });
+    }
+  };
+
+  app.patch('/api/owner/special-offers/:offerId/toggle', requireAuth(['OWNER']), handleToggleSpecialOffer);
+  app.post('/api/owner/special-offers/:offerId/toggle', requireAuth(['OWNER']), handleToggleSpecialOffer);
+
+  app.post('/api/owner/special-offers/publish', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = req.user?.username || 'OWNER';
+    try {
+      if (Array.isArray(req.body?.offers)) {
+        const items: Array<{ productId: string; displayOrder: number; active: boolean }> =
+          req.body.offers.map((item: Record<string, unknown>, idx: number) => ({
+            productId: String(item?.['productId'] || '').trim(),
+            displayOrder: Number.isFinite(Number(item?.['displayOrder']))
+              ? Math.max(1, Math.floor(Number(item['displayOrder'])))
+              : idx + 1,
+            active: item?.['active'] !== false,
+          }));
+        if (hasPostgresEnv()) {
+          await saveSpecialOffersInPostgres(items, actor);
+        } else {
+          await withStoreTransaction((store) => {
+            const activeById = new Map<string, ProductRecord>();
+            for (const p of store.PRODUCTS || []) {
+              if (String(p.Status || '').toUpperCase() !== 'INACTIVE' && !p.Is_Deleted && p.Product_ID) {
+                activeById.set(p.Product_ID, p);
+              }
+            }
+            const prev = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+            const deduped: typeof items = [];
+            const seen = new Set<string>();
+            for (const it of items) {
+              if (!it.productId || seen.has(it.productId)) continue;
+              if (!activeById.has(it.productId)) {
+                throw new TransactionError(400, `Product "${it.productId}" is inactive or not found.`);
+              }
+              seen.add(it.productId);
+              deduped.push(it);
+            }
+            deduped.sort((a, b) => a.displayOrder - b.displayOrder);
+            const nowIso = new Date().toISOString();
+            store.SPECIAL_OFFERS = deduped.map((it, idx) => {
+              const p = activeById.get(it.productId)!;
+              const existing = prev.find((o) => o.productId === it.productId);
+              return {
+                offerId: existing?.offerId || `OFF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`,
+                productId: p.Product_ID,
+                productName: p.Product_Name,
+                sku: p.SKU,
+                brand: p.Brand || '',
+                category: p.Category || 'General',
+                imageUrl: sanitizeImageUrl(p.Image_URL),
+                displayOrder: idx + 1,
+                active: it.active,
+                published: Boolean(existing?.published),
+                updatedAt: nowIso,
+              };
+            });
+            return null;
+          });
+        }
+      }
+
+      let result: { offers: SpecialOfferRowDto[]; publishedCount: number; activeCount: number };
+      if (hasPostgresEnv()) {
+        result = await setSpecialOffersPublishStateInPostgres(true, actor);
+      } else {
+        result = await withStoreTransaction((store) => {
+          const list = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+          const activeList = list.filter((o) => o.active);
+          if (activeList.length === 0) {
+            throw new TransactionError(400, 'Select and activate at least 1 ERP product before publishing Special Offers.');
+          }
+          const nowIso = new Date().toISOString();
+          for (const o of list) {
+            o.published = true;
+            o.publishedAt = nowIso;
+            o.publishedBy = actor;
+            o.updatedAt = nowIso;
+          }
+          return {
+            offers: list,
+            activeCount: activeList.length,
+            publishedCount: activeList.length,
+          };
+        });
+      }
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_SPECIAL_OFFERS_PUBLISH',
+        severity: 'INFO',
+        actorUserId: req.user?.userId || '',
+        actorUsername: actor,
+        actorRole: req.user?.role || 'OWNER',
+        endpoint: '/api/owner/special-offers/publish',
+        outcome: 'SUCCESS',
+        details: { publishedCount: result.publishedCount },
+      });
+
+      res.json({
+        ok: true,
+        offers: result.offers.map((o) => ({ ...o, imageUrl: sanitizeImageUrl(o.imageUrl) })),
+        activeCount: result.activeCount,
+        publishedCount: result.publishedCount,
+        isPublished: result.publishedCount > 0,
+        message: 'Special Offers published to the Public Home Page.',
+      });
+    } catch (err) {
+      if (err instanceof SpecialOfferDomainError) {
+        res.status(err.statusCode).json({ ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.error('Failed to publish special offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while publishing Special Offers.' });
+    }
+  });
+
+  app.post('/api/owner/special-offers/unpublish', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = req.user?.username || 'OWNER';
+    try {
+      let result: { offers: SpecialOfferRowDto[]; publishedCount: number; activeCount: number };
+      if (hasPostgresEnv()) {
+        result = await setSpecialOffersPublishStateInPostgres(false, actor);
+      } else {
+        result = await withStoreTransaction((store) => {
+          const list = Array.isArray(store.SPECIAL_OFFERS) ? store.SPECIAL_OFFERS : [];
+          const nowIso = new Date().toISOString();
+          for (const o of list) {
+            o.published = false;
+            o.updatedAt = nowIso;
+          }
+          return {
+            offers: list,
+            activeCount: list.filter((o) => o.active).length,
+            publishedCount: 0,
+          };
+        });
+      }
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_SPECIAL_OFFERS_UNPUBLISH',
+        severity: 'INFO',
+        actorUserId: req.user?.userId || '',
+        actorUsername: actor,
+        actorRole: req.user?.role || 'OWNER',
+        endpoint: '/api/owner/special-offers/unpublish',
+        outcome: 'SUCCESS',
+      });
+
+      res.json({
+        ok: true,
+        offers: result.offers.map((o) => ({ ...o, imageUrl: sanitizeImageUrl(o.imageUrl) })),
+        activeCount: result.activeCount,
+        publishedCount: 0,
+        isPublished: false,
+        message: 'Special Offers unpublished from the Public Home Page. Your product selections are preserved.',
+      });
+    } catch (err) {
+      console.error('Failed to unpublish special offers:', err);
+      res.status(500).json({ ok: false, error: 'Database error while unpublishing Special Offers.' });
+    }
+  });
+
+  app.get('/api/owner/special-offer-leads', requireAuth(['OWNER']), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const mobile = String(req.query.mobile || '').trim();
+    const productId = String(req.query.productId || '').trim();
+    const status = String(req.query.status || '').trim();
+    try {
+      const leads = await loadSpecialOfferLeadsData({ mobile, productId, status });
+      const allLeads =
+        mobile || productId || status ? await loadSpecialOfferLeadsData() : leads;
+      res.json({
+        ok: true,
+        leads,
+        summary: buildLeadsSummary(allLeads),
+      });
+    } catch (err) {
+      console.error('Failed to load special offer leads:', err);
+      res.status(500).json({ ok: false, error: 'Database error while loading mobile leads.' });
+    }
+  });
+
+  const handleUpdateSpecialOfferLead = async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const leadId = String(req.params.leadId || '').trim();
+    const rawStatus = String(req.body?.leadStatus || req.body?.status || '').trim();
+    const allowed: Record<string, SpecialOfferLeadStatusType> = {
+      new: 'New',
+      contacted: 'Contacted',
+      completed: 'Completed',
+    };
+    const nextStatus = allowed[rawStatus.toLowerCase()];
+    if (!nextStatus) {
+      res.status(400).json({ ok: false, error: 'Lead status must be New, Contacted, or Completed.' });
+      return;
+    }
+    const statusNotes = String(req.body?.statusNotes ?? req.body?.notes ?? '').trim().slice(0, 500);
+    const actor = req.user?.username || 'OWNER';
+
+    try {
+      let updated: SpecialOfferLeadRowDto;
+      if (hasPostgresEnv()) {
+        updated = await updateSpecialOfferLeadStatusInPostgres({
+          leadId,
+          leadStatus: nextStatus,
+          statusNotes,
+          actor,
+        });
+      } else {
+        updated = await withStoreTransaction((store) => {
+          const list = Array.isArray(store.SPECIAL_OFFER_LEADS) ? store.SPECIAL_OFFER_LEADS : [];
+          const found = list.find((l) => l.leadId === leadId);
+          if (!found) throw new TransactionError(404, 'Customer enquiry lead not found.');
+          const nowIso = new Date().toISOString();
+          found.leadStatus = nextStatus;
+          if (statusNotes) found.statusNotes = statusNotes;
+          found.updatedBy = actor;
+          found.statusHistory = [
+            ...(Array.isArray(found.statusHistory) ? found.statusHistory : []),
+            {
+              status: nextStatus,
+              note: statusNotes || `Status updated to ${nextStatus}`,
+              changedBy: actor,
+              changedAt: nowIso,
+            },
+          ];
+          return found;
+        });
+      }
+
+      void recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_SPECIAL_OFFER_LEAD_UPDATE',
+        severity: 'INFO',
+        actorUserId: req.user?.userId || '',
+        actorUsername: actor,
+        actorRole: req.user?.role || 'OWNER',
+        endpoint: `/api/owner/special-offer-leads/${leadId}`,
+        outcome: 'SUCCESS',
+        details: { leadId, leadStatus: nextStatus },
+      });
+
+      res.json({ ok: true, lead: updated });
+    } catch (err) {
+      if (err instanceof SpecialOfferDomainError) {
+        res.status(err.statusCode).json({ ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.error('Failed to update special offer lead status:', err);
+      res.status(500).json({ ok: false, error: 'Database error while updating lead status.' });
+    }
+  };
+
+  app.patch('/api/owner/special-offer-leads/:leadId', requireAuth(['OWNER']), handleUpdateSpecialOfferLead);
+  app.post('/api/owner/special-offer-leads/:leadId', requireAuth(['OWNER']), handleUpdateSpecialOfferLead);
+
   const handleAuthorizedCustomerProducts = async (req: Request, res: Response, isAuthenticated: boolean) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const category = String(req.query.category || 'all').trim().toLowerCase();
@@ -7507,6 +8986,7 @@ async function startServer() {
 
     store.ORDERS.unshift(order);
     saveStore(store);
+    void mirrorOrderToPostgres(order);
     const sheetSynced = await syncOrderToAppsScript(store, order);
 
     res.json({
@@ -7703,6 +9183,7 @@ async function startServer() {
 
     store.ORDERS.unshift(order);
     saveStore(store);
+    void mirrorOrderToPostgres(order);
     const sheetSynced = await syncOrderToAppsScript(store, order);
 
     res.json({
@@ -7755,53 +9236,7 @@ async function startServer() {
   }
 
   function normalizeSheetOrderRecord(raw: Record<string, unknown>): OrderRequestRecord | null {
-    const orderId = String(raw.Order_ID || raw.orderId || '').trim();
-    const orderNo = String(raw.Order_No || raw.orderNo || orderId).trim();
-    if (!orderId && !orderNo) return null;
-    const buyerTypeRaw = String(raw.Buyer_Type || raw.buyerType || 'CUSTOMER').trim().toUpperCase();
-    const buyerType: 'CUSTOMER' | 'MECHANIC' = buyerTypeRaw === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER';
-    const rawStatus = String(raw.Status || raw.status || 'NEW').trim().toUpperCase();
-    const status: OrderRequestRecord['Status'] =
-      rawStatus === 'CONFIRMED' || rawStatus === 'COMPLETED' || rawStatus === 'CANCELLED'
-        ? rawStatus
-        : 'NEW';
-    const rawItems = Array.isArray(raw.Items || raw.items) ? ((raw.Items || raw.items) as Array<Record<string, unknown>>) : [];
-    const items: OrderRequestItem[] = rawItems.map((it) => {
-      const qty = Math.max(1, Math.floor(Number(it.Quantity ?? it.quantity ?? 1) || 1));
-      const unitPrice = Math.max(0, Number(it.Unit_Price ?? it.unitPrice ?? 0) || 0);
-      const lineTotal = Math.max(0, Number(it.Line_Total ?? it.lineTotal ?? unitPrice * qty) || 0);
-      return {
-        Product_ID: String(it.Product_ID ?? it.productId ?? '').trim(),
-        Product_Name: String(it.Product_Name ?? it.productName ?? '').trim(),
-        SKU: String(it.SKU ?? it.sku ?? '').trim(),
-        Quantity: qty,
-        Unit_Price: unitPrice,
-        Line_Total: lineTotal,
-      };
-    });
-    const itemsSummary = String(raw.Items_Summary || raw.itemsSummary || '').trim();
-    const notesRaw = String(raw.Notes || raw.notes || '').trim();
-    const notes = notesRaw || (items.length === 0 && itemsSummary ? itemsSummary : '');
-    const reqKindRaw = String(raw.Request_Kind || raw.requestKind || '').trim().toUpperCase();
-    const requestKind: OrderRequestRecord['Request_Kind'] =
-      reqKindRaw === 'SEARCH_ENQUIRY' || (items.length === 0 && !itemsSummary) ? 'SEARCH_ENQUIRY' : 'ORDER';
-    return {
-      Order_ID: orderId || orderNo,
-      Order_No: orderNo || orderId,
-      Date: String(raw.Date || raw.date || new Date().toISOString()).trim(),
-      Buyer_Type: buyerType,
-      Buyer_Name: String(raw.Buyer_Name || raw.buyerName || raw.Customer_Name || raw.customerName || 'Customer').trim(),
-      Contact_Phone: String(raw.Contact_Phone || raw.contactPhone || raw.Customer_Phone || raw.customerPhone || '').trim(),
-      Buyer_User_ID: String(raw.Buyer_User_ID || raw.buyerUserId || '').trim(),
-      Customer_Code: String(raw.Customer_Code || raw.customerCode || '').trim() || undefined,
-      Request_Kind: requestKind,
-      Search_Query: String(raw.Search_Query || raw.searchQuery || '').trim() || undefined,
-      Notes: notes,
-      Items: items,
-      Total_Amount: Number(raw.Total_Amount ?? raw.totalAmount ?? 0) || 0,
-      Estimated_Points: Math.max(0, Math.floor(Number(raw.Estimated_Points ?? raw.estimatedPoints ?? 0) || 0)),
-      Status: status,
-    };
+    return normalizeCanonicalOrderRecord(raw);
   }
 
   app.get('/api/owner/orders', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
@@ -7826,7 +9261,7 @@ async function startServer() {
             if ((sheetResp.ok === true || sheetResp.success === true) && Array.isArray(sheetResp.orders)) {
               const seenIds = new Set<string>();
               const merged: OrderRequestRecord[] = [];
-              for (const localOrd of store.ORDERS) {
+              for (const localOrd of normalizeCanonicalOrderList(store.ORDERS)) {
                 const key = (localOrd.Order_No || localOrd.Order_ID).trim();
                 if (key && !seenIds.has(key)) {
                   seenIds.add(key);
@@ -7859,25 +9294,29 @@ async function startServer() {
 
     res.json({
       ok: true,
-      orders: store.ORDERS,
+      orders: normalizeCanonicalOrderList(store.ORDERS),
       customerSearches: store.CUSTOMER_SEARCHES,
     });
   });
 
   app.patch('/api/owner/orders/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const store = loadStore();
-    const order = store.ORDERS.find((o) => o.Order_ID === req.params.id || o.Order_No === req.params.id);
+    const targetId = String(req.params.id || '').trim();
+    const order = store.ORDERS.find((o) => o && (o.Order_ID === targetId || o.Order_No === targetId));
     if (!order) {
       res.status(404).json({ ok: false, error: 'Order message not found.' });
       return;
     }
-    const nextStatus = String(req.body?.status || '').toUpperCase();
-    if (!['NEW', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+    if (!['NEW', 'PENDING', 'CONFIRMED', 'PROCESSING', 'READY_FOR_DELIVERY', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
       res.status(400).json({ ok: false, error: 'Invalid order status.' });
       return;
     }
     order.Status = nextStatus as OrderRequestRecord['Status'];
+    order.Updated_At = new Date().toISOString();
+    const canonicalOrder = normalizeCanonicalOrderRecord(order) || order;
     saveStore(store);
+    void mirrorOrderToPostgres(canonicalOrder);
 
     let sheetSynced = false;
     let sheetSyncError = '';
@@ -7898,8 +9337,8 @@ async function startServer() {
               {
                 action: 'updateOrderStatus',
                 token: ownerToken,
-                orderId: order.Order_ID,
-                orderNo: order.Order_No,
+                orderId: canonicalOrder.Order_ID,
+                orderNo: canonicalOrder.Order_No,
                 status: nextStatus,
               },
               10000
@@ -7916,14 +9355,65 @@ async function startServer() {
       }
     }
 
-    res.json({ ok: true, sheetSynced, ...(sheetSyncError ? { sheetSyncError } : {}), order });
+    res.json({ ok: true, sheetSynced, ...(sheetSyncError ? { sheetSyncError } : {}), order: canonicalOrder });
   });
 
-  app.delete('/api/owner/search-leads', requireAuth(['OWNER']), (_req, res) => {
+  app.delete('/api/owner/orders/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+    const actor = req.user?.username || 'OWNER';
+    const removed = await withStoreTransaction((store) => {
+      if (!Array.isArray(store.ORDERS)) return null;
+      const idx = store.ORDERS.findIndex((o) => o && (o.Order_ID === orderId || o.Order_No === orderId));
+      if (idx === -1) return null;
+      const [ord] = store.ORDERS.splice(idx, 1);
+      archiveToRecycleBin(store, {
+        entityType: 'ORDER',
+        id: ord.Order_ID,
+        label: `${ord.Order_No || ord.Order_ID} · ${ord.Buyer_Name || ''}`,
+        sublabel: `${ord.Status} · ${ord.Contact_Phone || ''}`,
+        deletedAt: new Date().toISOString(),
+        deletedBy: actor,
+        deletionReason: reason,
+        amount: Number(ord.Total_Amount || 0),
+        hasLinkedHistory: false,
+        linkedSummary: [],
+        snapshot: ord as unknown as Record<string, unknown>,
+      });
+      return ord;
+    });
+    if (!removed) {
+      res.status(404).json({ ok: false, error: 'Order record not found.' });
+      return;
+    }
+    await softDeleteEntityInPostgres('ORDER', removed.Order_ID, actor, reason);
+    logErpAuditEvent({
+      eventType: 'ORDER_SOFT_DELETED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: removed.Order_ID,
+      previousValues: { Order_No: removed.Order_No, Status: removed.Status, Total_Amount: removed.Total_Amount },
+      extra: { reason },
+    });
+    res.json({ ok: true, deletedOrderId: removed.Order_ID });
+  });
+
+  app.delete('/api/owner/search-leads', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
     const store = loadStore();
+    const previousCount = Array.isArray(store.CUSTOMER_SEARCHES) ? store.CUSTOMER_SEARCHES.length : 0;
     store.CUSTOMER_SEARCHES = [];
     saveStore(store);
-    res.json({ ok: true });
+    logErpAuditEvent({
+      eventType: 'SEARCH_LEADS_CLEARED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      previousValues: { count: previousCount },
+    });
+    res.json({ ok: true, clearedCount: previousCount });
   });
 
   /* ---------- OWNER ROUTES ---------- */
@@ -8612,54 +10102,1026 @@ async function startServer() {
     res.json({ ok: true, expense: target });
   });
 
+  app.put('/api/owner/expenses/:expenseId', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const expenseId = String(req.params.expenseId || '').trim();
+    const category = req.body?.category !== undefined ? String(req.body.category).trim().toUpperCase() : undefined;
+    const paymentMode = req.body?.paymentMode !== undefined ? String(req.body.paymentMode).trim().toUpperCase() : undefined;
+    const rawAmount = req.body?.amount !== undefined ? Number(req.body.amount) : undefined;
+    const expenseDate = req.body?.expenseDate !== undefined ? String(req.body.expenseDate).trim() : undefined;
+    const vendorName = req.body?.vendorName !== undefined ? String(req.body.vendorName).trim().slice(0, 120) : undefined;
+    const referenceNo = req.body?.referenceNo !== undefined ? String(req.body.referenceNo).trim().slice(0, 80) : undefined;
+    const notes = req.body?.notes !== undefined ? String(req.body.notes).trim().slice(0, 300) : undefined;
+
+    if (category !== undefined) {
+      if (category === 'PURCHASE' || category === 'STOCK_PURCHASE' || category === 'INVOICE_DISCOUNT') {
+        res.status(400).json({ ok: false, error: 'Stock purchases and invoice discounts cannot be posted as operating expenses.' });
+        return;
+      }
+      if (!ALLOWED_EXPENSE_CATEGORIES.has(category)) {
+        res.status(400).json({ ok: false, error: `Invalid expense category: ${category}.` });
+        return;
+      }
+    }
+    if (paymentMode !== undefined && !ALLOWED_EXPENSE_MODES.has(paymentMode)) {
+      res.status(400).json({ ok: false, error: `Invalid payment mode: ${paymentMode}.` });
+      return;
+    }
+    if (rawAmount !== undefined && (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 10_000_000)) {
+      res.status(400).json({ ok: false, error: 'Expense amount must be a positive number.' });
+      return;
+    }
+
+    const store = loadStore();
+    if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+    let target = store.EXPENSES.find((e) => e.expenseId === expenseId);
+    if (!target) {
+      const pgExpenses = await listExpensesFromPostgres();
+      const pgRow = pgExpenses.find((e) => e.expenseId === expenseId);
+      if (!pgRow) {
+        res.status(404).json({ ok: false, error: 'Expense record not found.' });
+        return;
+      }
+      target = { ...pgRow };
+      store.EXPENSES.push(target);
+    }
+
+    if (category !== undefined) target.category = category;
+    if (paymentMode !== undefined) target.paymentMode = paymentMode as 'CASH' | 'UPI' | 'BANK' | 'CARD';
+    if (rawAmount !== undefined) target.amount = roundCurrency(rawAmount, 2);
+    if (expenseDate) target.expenseDate = expenseDate;
+    if (vendorName !== undefined) target.vendorName = vendorName;
+    if (referenceNo !== undefined) target.referenceNo = referenceNo;
+    if (notes !== undefined) target.notes = notes;
+    saveStore(store);
+    await mirrorExpenseToPostgres(target);
+    await recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'EXPENSE_UPDATED',
+      severity: 'INFO',
+      actorUserId: req.user?.userId,
+      actorUsername: req.user?.username,
+      actorRole: req.user?.role,
+      ipAddress: String(req.ip || ''),
+      endpoint: req.path,
+      outcome: 'SUCCESS',
+      details: { expenseId: target.expenseId, category: target.category, paymentMode: target.paymentMode, amount: target.amount },
+    });
+    res.json({ ok: true, expense: target });
+  });
+
+  app.delete('/api/owner/expenses/:expenseId', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const expenseId = String(req.params.expenseId || '').trim();
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+    const actor = req.user?.username || 'OWNER';
+    const store = loadStore();
+    if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+    const idx = store.EXPENSES.findIndex((e) => e.expenseId === expenseId);
+    const pgExpenses = await listExpensesFromPostgres();
+    const existsInPg = pgExpenses.some((e) => e.expenseId === expenseId);
+    if (idx === -1 && !existsInPg) {
+      res.status(404).json({ ok: false, error: 'Expense record not found.' });
+      return;
+    }
+    const removed = idx !== -1 ? store.EXPENSES.splice(idx, 1)[0] : undefined;
+    if (removed) {
+      archiveToRecycleBin(store, {
+        entityType: 'EXPENSE',
+        id: removed.expenseId,
+        label: `${removed.category} · ${removed.vendorName || removed.expenseDate}`,
+        sublabel: `${removed.paymentMode} · ${removed.expenseDate}`,
+        deletedAt: new Date().toISOString(),
+        deletedBy: actor,
+        deletionReason: reason,
+        amount: Number(removed.amount || 0),
+        hasLinkedHistory: false,
+        linkedSummary: [],
+        snapshot: removed as unknown as Record<string, unknown>,
+      });
+    }
+    saveStore(store);
+    await softDeleteEntityInPostgres('EXPENSE', expenseId, actor, reason);
+    await recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'EXPENSE_SOFT_DELETED',
+      severity: 'WARN',
+      actorUserId: req.user?.userId,
+      actorUsername: actor,
+      actorRole: req.user?.role,
+      ipAddress: String(req.ip || ''),
+      endpoint: req.path,
+      outcome: 'SUCCESS',
+      details: { expenseId, category: removed?.category, amount: removed?.amount, reason },
+    });
+    res.json({ ok: true, deletedExpenseId: expenseId, softDeleted: true });
+  });
+
   /* ---------- SECURITY AUDIT LOGS (READ-ONLY, IMMUTABLE) ---------- */
 
   app.get('/api/owner/security-logs', requireAuth(['OWNER']), async (req, res) => {
-    const limit = Number(req.query.limit || 100);
-    const logs = await listSecurityAuditLogs(limit);
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit || 100)));
+    const pgLogs = hasPostgresEnv() ? await listSecurityAuditLogs(limit) : [];
+    const logs = pgLogs.length > 0 ? pgLogs : recentMemoryAuditLogs.slice(0, limit);
     res.json({ ok: true, logs });
   });
 
-  /* ---------- ENCRYPTED POSTGRES BACKUPS & RESTORE VERIFICATION (NO PROD OVERWRITE) ---------- */
+  /* ---------- PAYMENTS & GST RECORDS LEDGERS ---------- */
 
-  const MASTER_BACKUP_DIR = path.resolve(process.env.KMS_BACKUP_DIR || '/app/backups/pre-master-update-20261225');
-  const SECONDARY_BACKUP_DIR = path.join(BACKUPS_DIR);
+  app.get('/api/owner/payments', requireAuth(['OWNER']), async (_req, res) => {
+    if (hasPostgresEnv()) {
+      const pgRows = await listPaymentsFromPostgres();
+      res.json({ ok: true, source: 'postgresql', payments: pgRows });
+      return;
+    }
+    const store = loadStore();
+    const derived = store.SALES.filter((s) => !s.Is_Deleted && isFinalizedSale(s)).map((s) => ({
+      paymentId: `PAY-SAL-${s.Sale_ID}`,
+      referenceType: 'SALE',
+      saleId: s.Sale_ID,
+      purchaseId: '',
+      customerUserId: s.Buyer_User_ID || '',
+      partyName: s.Buyer_Name,
+      invoiceNo: s.Invoice_No,
+      paymentDate: String(s.Date || '').slice(0, 10),
+      paymentMode: s.Payment_Mode,
+      amount: Number(s.Total_Amount || 0),
+      status: s.Payment_Mode === 'CREDIT' && s.Credit_Status !== 'PAID' ? 'PENDING' : 'COMPLETED',
+      notes: s.Credit_Settled_Mode ? `Settled via ${s.Credit_Settled_Mode}` : '',
+      createdAt: s.Date,
+    }));
+    res.json({ ok: true, source: 'local_fallback', payments: derived });
+  });
+
+  app.get('/api/owner/gst-records', requireAuth(['OWNER']), async (_req, res) => {
+    if (hasPostgresEnv()) {
+      const pgRows = await listGstRecordsFromPostgres();
+      res.json({ ok: true, source: 'postgresql', gstRecords: pgRows });
+      return;
+    }
+    const store = loadStore();
+    const derived = store.SALES.filter((s) => !s.Is_Deleted && isFinalizedSale(s) && Number(s.Gst_Amount || 0) > 0).map((s) => ({
+      gstRecordId: `GST-SAL-${s.Sale_ID}`,
+      recordType: 'OUTPUT_SALE',
+      saleId: s.Sale_ID,
+      purchaseId: '',
+      invoiceNo: s.Invoice_No,
+      invoiceDate: String(s.Date || '').slice(0, 10),
+      partyName: s.Buyer_Name,
+      taxableAmount: Number(s.Subtotal || 0),
+      gstRate: s.Subtotal > 0 ? Math.round((Number(s.Gst_Amount || 0) / s.Subtotal) * 10000) / 100 : 18,
+      gstAmount: Number(s.Gst_Amount || 0),
+      totalAmount: Number(s.Total_Amount || 0),
+      status: 'ACTIVE',
+      createdAt: s.Date,
+    }));
+    res.json({ ok: true, source: 'local_fallback', gstRecords: derived });
+  });
+
+  /* ---------- OWNER-ONLY RECYCLE BIN (SOFT DELETE, RESTORE, GUARDED PERMANENT DELETE) ---------- */
+
+  app.get('/api/owner/recycle-bin', requireAuth(['OWNER']), async (req, res) => {
+    const store = loadStore();
+    const filterType = String(req.query.entityType || 'ALL').trim().toUpperCase();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const pgEntries = hasPostgresEnv() ? await listRecycleBinFromPostgres() : [];
+    const mergedMap = new Map<string, RecycleBinEntry>();
+    for (const item of pgEntries) {
+      mergedMap.set(`${item.entityType}:${item.id}`, item);
+    }
+    for (const localItem of store.RECYCLE_BIN || []) {
+      const key = `${localItem.entityType}:${localItem.id}`;
+      if (!mergedMap.has(key)) {
+        const linkedCheck = await findLinkedHistoryForEntity({
+          entityType: localItem.entityType,
+          id: localItem.id,
+          store: store as unknown as Record<string, unknown>,
+        });
+        mergedMap.set(key, {
+          ...localItem,
+          hasLinkedHistory: linkedCheck.hasLinkedHistory,
+          linkedSummary: linkedCheck.reasons,
+        });
+      }
+    }
+
+    const items = Array.from(mergedMap.values())
+      .filter((it) => {
+        if (filterType !== 'ALL' && it.entityType !== filterType) return false;
+        if (q) {
+          const hay = `${it.entityType} ${it.id} ${it.label} ${it.sublabel} ${it.deletedBy} ${it.deletionReason}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => String(b.deletedAt).localeCompare(String(a.deletedAt)));
+
+    res.json({ ok: true, items, total: items.length });
+  });
+
+  app.post('/api/owner/recycle-bin/:entityType/:id/restore', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const entityType = String(req.params.entityType || '').trim().toUpperCase() as SoftDeleteEntityType;
+    const id = String(req.params.id || '').trim();
+    const allowed: SoftDeleteEntityType[] = ['PRODUCT', 'SALE', 'PURCHASE', 'EXPENSE', 'ENQUIRY', 'LEAD', 'ORDER', 'USER'];
+    if (!allowed.includes(entityType) || !id) {
+      res.status(400).json({ ok: false, error: 'Invalid entity type or record ID.' });
+      return;
+    }
+
+    const pgRestored = hasPostgresEnv() ? await restoreEntityInPostgres(entityType, id) : false;
+    const localResult = await withStoreTransaction((store) => {
+      if (!Array.isArray(store.RECYCLE_BIN)) store.RECYCLE_BIN = [];
+      const binIdx = store.RECYCLE_BIN.findIndex((it) => it.entityType === entityType && it.id === id);
+      const binEntry = binIdx >= 0 ? store.RECYCLE_BIN[binIdx] : null;
+      if (binIdx >= 0) {
+        store.RECYCLE_BIN.splice(binIdx, 1);
+      }
+
+      if (entityType === 'PRODUCT') {
+        const existing = store.PRODUCTS.find((p) => p.Product_ID === id);
+        if (existing) {
+          existing.Is_Deleted = false;
+          existing.Status = 'ACTIVE';
+          delete existing.Deleted_At;
+          delete existing.Deleted_By;
+          delete existing.Deletion_Reason;
+          return true;
+        }
+        if (binEntry?.snapshot?.Product_ID) {
+          const snap = binEntry.snapshot as unknown as ProductRecord;
+          store.PRODUCTS.unshift({
+            ...snap,
+            Status: 'ACTIVE',
+            Is_Deleted: false,
+          });
+          return true;
+        }
+      } else if (entityType === 'SALE') {
+        const snap = (binEntry?.snapshot || {}) as Record<string, unknown>;
+        const saleObj = (snap.sale || snap) as SaleRecord;
+        const itemsArr = Array.isArray(snap.items) ? (snap.items as SaleItemRecord[]) : [];
+        if (saleObj && saleObj.Sale_ID && !store.SALES.some((s) => s.Sale_ID === id)) {
+          store.SALES.unshift({
+            ...saleObj,
+            Is_Deleted: false,
+          });
+          for (const it of itemsArr) {
+            if (!store.SALE_ITEMS.some((x) => x.Item_ID === it.Item_ID)) {
+              store.SALE_ITEMS.push(it);
+            }
+          }
+          return true;
+        }
+      } else if (entityType === 'PURCHASE') {
+        const snap = binEntry?.snapshot as unknown as PurchaseRecord | undefined;
+        if (snap && snap.Purchase_ID && !store.PURCHASES.some((p) => p.Purchase_ID === id)) {
+          store.PURCHASES.unshift({ ...snap, Is_Deleted: false });
+          return true;
+        }
+      } else if (entityType === 'EXPENSE') {
+        const snap = binEntry?.snapshot as unknown as NonNullable<StoreData['EXPENSES']>[number] | undefined;
+        if (snap && snap.expenseId) {
+          if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+          if (!store.EXPENSES.some((e) => e.expenseId === id)) {
+            store.EXPENSES.push(snap);
+          }
+          return true;
+        }
+      } else if (entityType === 'ENQUIRY') {
+        const snap = binEntry?.snapshot as unknown as CustomerEnquiryRecord | undefined;
+        if (snap && snap.Enquiry_ID && !store.CUSTOMER_ENQUIRIES.some((e) => e.Enquiry_ID === id)) {
+          store.CUSTOMER_ENQUIRIES.unshift({ ...snap, Is_Deleted: false });
+          return true;
+        }
+      } else if (entityType === 'LEAD') {
+        const snap = binEntry?.snapshot as unknown as VisitorLeadRecord | undefined;
+        if (snap && snap.Lead_ID && !store.VISITOR_LEADS.some((l) => l.Lead_ID === id)) {
+          store.VISITOR_LEADS.unshift({ ...snap, Is_Deleted: false });
+          return true;
+        }
+      } else if (entityType === 'ORDER') {
+        const snap = binEntry?.snapshot as unknown as OrderRequestRecord | undefined;
+        if (snap && snap.Order_ID && !store.ORDERS.some((o) => o.Order_ID === id)) {
+          store.ORDERS.unshift({ ...snap, Is_Deleted: false });
+          return true;
+        }
+      } else if (entityType === 'USER') {
+        const existingUser = store.USERS.find((u) => u.User_ID === id);
+        if (existingUser) {
+          existingUser.Is_Deleted = false;
+          existingUser.Active = true;
+          delete existingUser.Deleted_At;
+          delete existingUser.Deleted_By;
+          delete existingUser.Deletion_Reason;
+          return true;
+        }
+        const snap = binEntry?.snapshot as unknown as UserRecord | undefined;
+        if (snap && snap.User_ID) {
+          store.USERS.push({ ...snap, Is_Deleted: false, Active: true });
+          return true;
+        }
+      }
+      return Boolean(binEntry || pgRestored);
+    });
+
+    if (!pgRestored && !localResult) {
+      res.status(404).json({ ok: false, error: 'Deleted record not found in Recycle Bin.' });
+      return;
+    }
+
+    if (hasPostgresEnv() && pgRestored) {
+      const s = loadStore();
+      await hydrateStoreFromPostgres(s);
+      saveStore(s);
+    }
+
+    logErpAuditEvent({
+      eventType: 'RECORD_RESTORED',
+      severity: 'INFO',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: id,
+      extra: { entityType, pgRestored },
+    });
+
+    res.json({ ok: true, restored: true, entityType, id });
+  });
+
+  app.delete('/api/owner/recycle-bin/:entityType/:id/permanent', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const entityType = String(req.params.entityType || '').trim().toUpperCase() as SoftDeleteEntityType;
+    const id = String(req.params.id || '').trim();
+    const confirmText = String(req.body?.confirmText || '').trim();
+    const allowed: SoftDeleteEntityType[] = ['PRODUCT', 'SALE', 'PURCHASE', 'EXPENSE', 'ENQUIRY', 'LEAD', 'ORDER', 'USER'];
+
+    if (!allowed.includes(entityType) || !id) {
+      res.status(400).json({ ok: false, error: 'Invalid entity type or record ID.' });
+      return;
+    }
+    if (confirmText !== 'PERMANENTLY DELETE') {
+      res.status(400).json({
+        ok: false,
+        error: 'Explicit confirmation text "PERMANENTLY DELETE" is required before permanent deletion.',
+      });
+      return;
+    }
+
+    const storeSnapshot = loadStore();
+    const linked = await findLinkedHistoryForEntity({
+      entityType,
+      id,
+      store: storeSnapshot as unknown as Record<string, unknown>,
+    });
+    if (linked.hasLinkedHistory) {
+      dataHealthTracker.unexpectedDeletionAttempts += 1;
+      logErpAuditEvent({
+        eventType: 'PERMANENT_DELETE_BLOCKED',
+        severity: 'WARN',
+        outcome: 'BLOCKED',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: id,
+        extra: { entityType, reasons: linked.reasons },
+      });
+      res.status(409).json({
+        ok: false,
+        code: 'LINKED_HISTORY_EXISTS',
+        reasons: linked.reasons,
+        error: `Permanent deletion blocked: linked to ${linked.reasons.join(', ')}. Keep this record archived to protect accounting history.`,
+      });
+      return;
+    }
+
+    if (hasPostgresEnv()) {
+      const pgRes = await permanentDeleteEntityInPostgres(entityType, id);
+      if (!pgRes.ok) {
+        res.status(409).json({ ok: false, code: 'LINKED_HISTORY_EXISTS', error: pgRes.error });
+        return;
+      }
+    }
+
+    const removedFromBin = await withStoreTransaction((store) => {
+      if (!Array.isArray(store.RECYCLE_BIN)) store.RECYCLE_BIN = [];
+      const before = store.RECYCLE_BIN.length;
+      store.RECYCLE_BIN = store.RECYCLE_BIN.filter((it) => !(it.entityType === entityType && it.id === id));
+      return store.RECYCLE_BIN.length < before;
+    });
+
+    if (!removedFromBin && !hasPostgresEnv()) {
+      res.status(404).json({ ok: false, error: 'Record not found in Recycle Bin.' });
+      return;
+    }
+
+    logErpAuditEvent({
+      eventType: 'RECORD_PERMANENTLY_DELETED',
+      severity: 'CRITICAL',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: id,
+      extra: { entityType },
+    });
+
+    res.json({ ok: true, permanentlyDeleted: true, entityType, id });
+  });
+
+  /* ---------- ENCRYPTED POSTGRES BACKUPS, DATA HEALTH & SELECTIVE RECOVERY ---------- */
+
+  const MASTER_BACKUP_DIR = path.resolve(process.env.KMS_BACKUP_DIR || '/app/backups/kms-erp');
+  const LEGACY_BACKUP_DIR = path.resolve('/app/backups/pre-master-update-20261225');
+  const SECONDARY_BACKUP_DIR = path.resolve(process.env.KMS_BACKUP_SECONDARY_DIR || path.join(BACKUPS_DIR));
+  const OFFSITE_BACKUP_DIR = process.env.KMS_BACKUP_OFFSITE_DIR
+    ? path.resolve(process.env.KMS_BACKUP_OFFSITE_DIR)
+    : undefined;
+  const GCS_BACKUP_BUCKET = String(process.env.GCS_BACKUP_BUCKET || '').trim();
+  const GCS_BACKUP_PREFIX = String(process.env.GCS_BACKUP_PREFIX || 'kms-erp-backups').trim();
   const BACKUP_KEY_FILE = path.resolve(process.env.KMS_BACKUP_KEY_FILE || '/app/backups/.kms_backup_key');
+  const BACKUP_SCHEDULER_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  let lastBackupSchedulerRunAt = '';
+
+  function findResolvedBackupManifest(backupId: string) {
+    if (backupId && !isValidBackupId(backupId) && !/^pg-backup-[a-zA-Z0-9-]+$/.test(backupId)) {
+      return null;
+    }
+    const all = listAllTierBackupManifests(MASTER_BACKUP_DIR, LEGACY_BACKUP_DIR);
+    const target = backupId ? all.find((m) => m.backupId === backupId) : all[0];
+    if (!target) return null;
+    const resolvedPath = path.resolve(target.primaryPath);
+    const allowedRoots = [
+      path.resolve(MASTER_BACKUP_DIR) + path.sep,
+      path.resolve(LEGACY_BACKUP_DIR) + path.sep,
+      path.resolve(SECONDARY_BACKUP_DIR) + path.sep,
+      ...(OFFSITE_BACKUP_DIR ? [path.resolve(OFFSITE_BACKUP_DIR) + path.sep] : []),
+    ];
+    if (!allowedRoots.some((root) => resolvedPath.startsWith(root))) {
+      return null;
+    }
+    return { target, resolvedPath };
+  }
+
+  app.get('/api/owner/data-health', requireAuth(['OWNER']), async (_req, res) => {
+    const store = loadStore();
+    const manifests = listAllTierBackupManifests(MASTER_BACKUP_DIR, LEGACY_BACKUP_DIR);
+    const logs = await listBackupLogs(50);
+
+    let dbConnected = false;
+    let dbLatencyMs = 0;
+    let pgCounts = {
+      products: store.PRODUCTS.filter((p) => !p.Is_Deleted).length,
+      customers: store.USERS.filter((u) => u.Role === 'CUSTOMER' && !u.Is_Deleted).length,
+      staff: store.USERS.filter((u) => u.Role === 'STAFF' && !u.Is_Deleted).length,
+      sales: store.SALES.filter((s) => !s.Is_Deleted).length,
+      purchases: store.PURCHASES.filter((p) => !p.Is_Deleted).length,
+      enquiries: store.CUSTOMER_ENQUIRIES.filter((e) => !e.Is_Deleted).length,
+      expenses: Array.isArray(store.EXPENSES) ? store.EXPENSES.length : 0,
+      recycleBin: Array.isArray(store.RECYCLE_BIN) ? store.RECYCLE_BIN.length : 0,
+    };
+
+    if (hasPostgresEnv()) {
+      const t0 = Date.now();
+      try {
+        const pool = createPool();
+        await pool.query('SELECT 1;');
+        dbConnected = true;
+        dbLatencyMs = Date.now() - t0;
+        const counts = await getPostgresRecordCounts();
+        pgCounts.products = counts.products;
+        pgCounts.customers = counts.customers;
+        pgCounts.staff = counts.staff;
+        pgCounts.sales = counts.sales;
+        pgCounts.purchases = counts.purchases;
+        pgCounts.enquiries = counts.customerEnquiries;
+        pgCounts.expenses = counts.expenses;
+        pgCounts.recycleBin = counts.recycleBin;
+      } catch (err) {
+        dataHealthTracker.lastSyncStatus = 'FAILED';
+        dataHealthTracker.lastSyncError = err instanceof Error ? err.message : 'PostgreSQL health ping failed.';
+      }
+    }
+
+    const alerts: Array<{ level: 'critical' | 'warn'; code: string; message: string }> = [];
+    if (hasPostgresEnv() && !dbConnected) {
+      alerts.push({
+        level: 'critical',
+        code: 'PG_DISCONNECTED',
+        message: 'PostgreSQL primary database connection failed.',
+      });
+    }
+    if (dataHealthTracker.lastSyncStatus === 'FAILED') {
+      alerts.push({
+        level: 'critical',
+        code: 'SYNC_FAILED',
+        message: dataHealthTracker.lastSyncError || 'Database synchronization error recorded.',
+      });
+    }
+    if (dataHealthTracker.unexpectedDeletionAttempts > 0) {
+      alerts.push({
+        level: 'warn',
+        code: 'UNEXPECTED_DELETION_ATTEMPT',
+        message: `${dataHealthTracker.unexpectedDeletionAttempts} blocked bulk/protected deletion attempt(s) logged.`,
+      });
+    }
+    if (dataHealthTracker.baselineCounts && pgCounts.products + pgCounts.recycleBin < dataHealthTracker.baselineCounts.products * 0.7) {
+      alerts.push({
+        level: 'critical',
+        code: 'SUDDEN_DROP',
+        message: 'Product record count dropped unexpectedly outside of soft-delete tracking.',
+      });
+    }
+    const lastVerifiedLog = logs.find((l) => l.action === 'VERIFY_PASSED' || (l.verifiedOk && l.restoreTestedAt));
+    const lastVerifiedManifest = manifests.find((m) => m.verifiedOk);
+    const latestLog = logs[0];
+    const overdueHours = getBackupOverdueHours();
+    const lastVerifiedIso =
+      lastVerifiedManifest?.createdAt || lastVerifiedLog?.createdAt || '';
+    const lastVerifiedAgeHours = lastVerifiedIso
+      ? (Date.now() - Date.parse(lastVerifiedIso)) / (60 * 60 * 1000)
+      : Infinity;
+    const encryptionKeySource = detectBackupKeySource(BACKUP_KEY_FILE);
+    const retentionConfig = getTierRetentionLimits();
+    const nextScheduledBackupAt = lastBackupSchedulerRunAt
+      ? new Date(Date.parse(lastBackupSchedulerRunAt) + BACKUP_SCHEDULER_INTERVAL_MS).toISOString()
+      : new Date(Date.now() + 15_000).toISOString();
+
+    if (encryptionKeySource === 'MISSING') {
+      alerts.push({
+        level: 'critical',
+        code: 'BACKUP_KEY_MISSING',
+        message: 'Backup encryption key is missing. Configure KMS_BACKUP_ENCRYPTION_KEY in secrets manager.',
+      });
+    }
+    if (latestLog && latestLog.action === 'VERIFY_FAILED') {
+      alerts.push({
+        level: 'critical',
+        code: 'BACKUP_FAILED',
+        message: `Latest backup verification (${latestLog.backupId}) FAILED. Review Backup Audit Logs immediately.`,
+      });
+    }
+    if (!lastVerifiedIso || lastVerifiedAgeHours > overdueHours) {
+      alerts.push({
+        level: 'warn',
+        code: 'BACKUP_OVERDUE',
+        message: lastVerifiedIso
+          ? `Last verified backup is ${Math.floor(lastVerifiedAgeHours)}h old (threshold: ${overdueHours}h).`
+          : 'No verified encrypted PostgreSQL backup found yet.',
+      });
+    }
+    const offsiteConfigured = Boolean(OFFSITE_BACKUP_DIR || GCS_BACKUP_BUCKET);
+    let encryptionKeyFingerprint = '';
+    try {
+      encryptionKeyFingerprint = loadBackupKey(BACKUP_KEY_FILE, { allowCreate: false }).fingerprint;
+    } catch {
+      encryptionKeyFingerprint = '';
+    }
+    const latestOffsiteStatus = manifests[0]?.offsiteStatus || (offsiteConfigured ? 'UNVERIFIED' : 'NOT_CONFIGURED');
+    if (!offsiteConfigured) {
+      alerts.push({
+        level: 'warn',
+        code: 'OFFSITE_NOT_CONFIGURED',
+        message:
+          'Primary and secondary backup copies currently reside on the runtime container filesystem. Configure GCS_BACKUP_BUCKET or KMS_BACKUP_OFFSITE_DIR for durable off-server disaster recovery.',
+      });
+    } else if (latestOffsiteStatus === 'FAILED') {
+      alerts.push({
+        level: 'critical',
+        code: 'OFFSITE_UPLOAD_FAILED',
+        message: `Latest offsite backup upload failed verification: ${manifests[0]?.offsiteError || 'Check storage permissions and retry.'}`,
+      });
+    }
+    if (encryptionKeySource === 'KEY_FILE') {
+      alerts.push({
+        level: 'warn',
+        code: 'KEY_FILE_FALLBACK_ACTIVE',
+        message:
+          'Backup encryption is using the local fallback key file. Migrate the existing key into KMS_BACKUP_ENCRYPTION_KEY in Secret Manager without generating a new key.',
+      });
+    }
+
+    let integrityIssueCount = 0;
+    let duplicateSkuCount = 0;
+    let fkRestrictCount = 0;
+    let fkCascadeCount = 0;
+    if (hasPostgresEnv() && dbConnected) {
+      try {
+        const integrity = await runPostgresIntegrityCheck(createPool());
+        integrityIssueCount = integrity.issues.length;
+        duplicateSkuCount = integrity.issues.filter((i) => i.code === 'DUPLICATE_SKU').length;
+        fkRestrictCount = integrity.foreignKeys.restrictCount;
+        fkCascadeCount = integrity.foreignKeys.cascadeCount;
+        const criticalIssues = integrity.issues.filter((i) => i.severity === 'critical');
+        if (criticalIssues.length > 0) {
+          alerts.push({
+            level: 'critical',
+            code: 'DATA_INTEGRITY_CRITICAL',
+            message: `${criticalIssues.length} critical data integrity issue(s) detected: ${criticalIssues.map((c) => c.code).join(', ')}.`,
+          });
+        } else if (duplicateSkuCount > 0) {
+          alerts.push({
+            level: 'warn',
+            code: 'DUPLICATE_SKU_DETECTED',
+            message: `${duplicateSkuCount} duplicate active SKU group(s) detected. Open Integrity & DR Guide to review and correct safely.`,
+          });
+        }
+      } catch {
+        // Non-fatal in health summary
+      }
+    }
+
+    res.json({
+      ok: true,
+      primaryDatabase: hasPostgresEnv() ? 'POSTGRESQL' : 'LOCAL_STORE_TEST_MODE',
+      dbConnected,
+      dbLatencyMs,
+      counts: pgCounts,
+      lastBackupAt: manifests[0]?.createdAt || logs[0]?.createdAt || '',
+      lastBackupId: manifests[0]?.backupId || '',
+      lastBackupTier: manifests[0]?.backupTier || '',
+      lastBackupStatus: latestLog?.action === 'VERIFY_FAILED' ? 'FAILED' : manifests[0]?.verifiedOk ? 'VERIFIED' : 'UNVERIFIED',
+      lastBackupSize: manifests[0]?.encryptedByteSize || 0,
+      lastBackupSha256: manifests[0]?.encryptedSha256 || '',
+      lastRestoreTestAt: lastVerifiedLog?.restoreTestedAt || lastVerifiedLog?.createdAt || lastVerifiedManifest?.lastVerifiedAt || '',
+      lastRestoreTestPassed: Boolean(lastVerifiedLog || lastVerifiedManifest),
+      nextScheduledBackupAt,
+      backupSchedule: {
+        intervalHours: 6,
+        overdueThresholdHours: overdueHours,
+        tiers: ['DAILY', 'WEEKLY', 'MONTHLY', 'PRE_DEPLOY', 'PRE_MIGRATION'],
+      },
+      retentionConfig,
+      encryptionKeySource,
+      encryptionKeyFingerprint,
+      encryptionAlgorithm: 'AES-256-GCM',
+      offsiteConfigured,
+      offsiteStatus: latestOffsiteStatus,
+      offsiteDestination: GCS_BACKUP_BUCKET ? `gs://${GCS_BACKUP_BUCKET}/${GCS_BACKUP_PREFIX}` : OFFSITE_BACKUP_DIR || '',
+      offsiteVerifiedAt: manifests[0]?.offsiteVerifiedAt || '',
+      offsiteError: manifests[0]?.offsiteError || '',
+      gcsBucketConfigured: Boolean(GCS_BACKUP_BUCKET),
+      storageMode: offsiteConfigured
+        ? latestOffsiteStatus === 'VERIFIED'
+          ? 'PRIMARY_SECONDARY_AND_VERIFIED_OFFSITE'
+          : 'OFFSITE_CONFIGURED_PENDING_OR_FAILED'
+        : 'LOCAL_CONTAINER_MIRROR_ONLY',
+      integritySummary: {
+        issueCount: integrityIssueCount,
+        duplicateSkuCount,
+        fkRestrictCount,
+        fkCascadeCount,
+      },
+      failedApiWrites: dataHealthTracker.failedApiWrites,
+      unexpectedDeletionAttempts: dataHealthTracker.unexpectedDeletionAttempts,
+      alerts,
+    });
+  });
 
   app.get('/api/owner/backups', requireAuth(['OWNER']), async (_req, res) => {
-    const manifests = listBackupManifests(MASTER_BACKUP_DIR);
+    const manifests = listAllTierBackupManifests(MASTER_BACKUP_DIR, LEGACY_BACKUP_DIR);
     const logs = await listBackupLogs(50);
     res.json({ ok: true, backupDir: MASTER_BACKUP_DIR, manifests, logs });
+  });
+
+  app.get('/api/owner/backups/historical-decryption-check', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = verifyAllHistoricalBackups({
+        rootDir: MASTER_BACKUP_DIR,
+        legacyDir: LEGACY_BACKUP_DIR,
+        secondaryDir: SECONDARY_BACKUP_DIR,
+        keyFilePath: BACKUP_KEY_FILE,
+      });
+      await recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'HISTORICAL_BACKUP_DECRYPTION_CHECK',
+        severity: result.ok ? 'INFO' : 'CRITICAL',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: req.path,
+        outcome: result.ok ? 'SUCCESS' : 'FAILED',
+        details: {
+          totalChecked: result.totalChecked,
+          passedCount: result.passedCount,
+          failedCount: result.failedCount,
+          keyCount: result.keyRingFingerprints.length,
+        },
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Historical decryption check failed.' });
+    }
+  });
+
+  app.get('/api/owner/products/duplicate-skus', requireAuth(['OWNER']), async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasPostgresEnv()) {
+      res.status(503).json({ ok: false, error: 'PostgreSQL environment is not connected.' });
+      return;
+    }
+    try {
+      const groups = await getDuplicateSkuGroups(createPool());
+      res.json({ ok: true, groupCount: groups.length, groups });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to inspect duplicate SKUs.' });
+    }
+  });
+
+  app.post('/api/owner/products/:productId/update-sku', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasPostgresEnv()) {
+      res.status(503).json({ ok: false, error: 'PostgreSQL environment is not connected.' });
+      return;
+    }
+    const productId = String(req.params.productId || '').trim();
+    const newSku = String(req.body?.newSku || '').trim();
+    const reason = String(req.body?.reason || 'Owner duplicate SKU resolution').trim().slice(0, 240);
+
+    if (!productId || !/^PRD-[a-zA-Z0-9_-]{3,80}$/.test(productId)) {
+      res.status(400).json({ ok: false, error: 'Valid productId is required.' });
+      return;
+    }
+    if (!newSku || newSku.length < 2 || newSku.length > 80) {
+      res.status(400).json({ ok: false, error: 'New SKU must be between 2 and 80 characters.' });
+      return;
+    }
+    if (/[<>]/.test(newSku)) {
+      res.status(400).json({ ok: false, error: 'New SKU contains unsupported characters.' });
+      return;
+    }
+
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = await client.query<{ product_id: string; sku: string; product_name: string; is_deleted: boolean }>(
+        `SELECT product_id, sku, product_name, is_deleted FROM products WHERE product_id = $1 FOR UPDATE;`,
+        [productId]
+      );
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        res.status(404).json({ ok: false, error: 'Product not found.' });
+        return;
+      }
+      const prevRow = existing.rows[0];
+      if (prevRow.is_deleted) {
+        await client.query('ROLLBACK');
+        res.status(400).json({ ok: false, error: 'Cannot update SKU of a soft-deleted product.' });
+        return;
+      }
+
+      const conflict = await client.query<{ product_id: string; product_name: string }>(
+        `SELECT product_id, product_name FROM products
+         WHERE COALESCE(is_deleted, false) = false
+           AND UPPER(TRIM(sku)) = UPPER(TRIM($1))
+           AND product_id <> $2
+         LIMIT 1;`,
+        [newSku, productId]
+      );
+      if (conflict.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          ok: false,
+          error: `SKU "${newSku}" is already used by active product ${conflict.rows[0].product_id} (${conflict.rows[0].product_name}). Choose a unique SKU.`,
+        });
+        return;
+      }
+
+      // Strictly update ONLY sku and updated_at — preserves product_id, stock, all prices, image, and history.
+      await client.query(
+        `UPDATE products SET sku = $1, updated_at = NOW() WHERE product_id = $2;`,
+        [newSku, productId]
+      );
+      await client.query('COMMIT');
+
+      await recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'PRODUCT_SKU_UPDATED',
+        severity: 'INFO',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: '/api/owner/products/:productId/update-sku',
+        outcome: 'SUCCESS',
+        details: {
+          productId,
+          productName: prevRow.product_name,
+          previousSku: prevRow.sku,
+          newSku,
+          reason,
+        },
+      });
+
+      res.json({
+        ok: true,
+        productId,
+        previousSku: prevRow.sku,
+        newSku,
+        preserved: ['product_id', 'current_stock', 'mrp', 'purchase_price', 'retail_price', 'mechanic_price', 'image_url', 'sales_history'],
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to update SKU safely.' });
+    } finally {
+      client.release();
+    }
+  });
+
+  app.get('/api/owner/integrity-report', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasPostgresEnv()) {
+      res.status(503).json({ ok: false, error: 'PostgreSQL environment is not connected.' });
+      return;
+    }
+    try {
+      const report = await runPostgresIntegrityCheck(createPool());
+      await recordSecurityAuditLog({
+        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        eventType: 'OWNER_INTEGRITY_CHECK',
+        severity: report.ok ? 'INFO' : 'CRITICAL',
+        actorUserId: req.user?.userId,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        ipAddress: String(req.ip || ''),
+        endpoint: req.path,
+        outcome: report.ok ? 'SUCCESS' : 'WARNING',
+        details: { issueCount: report.issues.length, restrictFks: report.foreignKeys.restrictCount, cascadeFks: report.foreignKeys.cascadeCount },
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to run integrity check.' });
+    }
+  });
+
+  app.get('/api/owner/backups/recovery-guide', requireAuth(['OWNER']), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      title: 'KMS Auto Traders ERP — Controlled Disaster Recovery Procedure',
+      rules: [
+        'NEVER restore directly over live production without verifying in an isolated temporary database first.',
+        'NEVER delete, truncate, or drop production tables during recovery.',
+        'Always take a fresh safety snapshot of the current database state before any production cutover.',
+        'Explicit Owner approval is required before replacing production records.',
+      ],
+      scenarios: [
+        {
+          id: 'accidental-edit',
+          name: 'Accidental Record Modification or Deletion',
+          steps: [
+            'Open Owner Dashboard → Data Safety → Recycle Bin to restore soft-deleted items immediately.',
+            'If permanently missing, open Selective Recovery, select the latest verified encrypted snapshot, and click Compare Backup vs Live DB.',
+            'Restore only the specific missing record IDs without overwriting newer live records.',
+          ],
+        },
+        {
+          id: 'bad-deployment',
+          name: 'Failed Deployment or Migration',
+          steps: [
+            'Stop further write traffic and revert application deployment to the previous working release.',
+            'Check the automatic PRE_DEPLOY or PRE_MIGRATION backup created before the build/migration.',
+            'Verify schema drift using GET /api/owner/integrity-report.',
+          ],
+        },
+        {
+          id: 'db-corruption-or-failure',
+          name: 'Database Corruption, Server Failure, or Malicious Modification',
+          steps: [
+            'Preserve the current production database read-only as forensic evidence.',
+            'Provision a separate temporary PostgreSQL database.',
+            'Decrypt the latest verified .enc.json backup using KMS_BACKUP_ENCRYPTION_KEY and verify SHA-256 checksum.',
+            'Restore schema, sequences, indexes, foreign keys, and table rows into the temporary database.',
+            'Validate record counts, pricing, stock, sales, purchases, and login flows on the temporary database.',
+            'Obtain explicit Owner sign-off before switching DATABASE/SQL_HOST connection settings.',
+          ],
+        },
+      ],
+    });
+  });
+
+  app.get('/api/owner/backups/:backupId/download', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const requestedId = String(req.params.backupId || '').trim();
+    if (!isValidBackupId(requestedId)) {
+      res.status(400).json({ ok: false, error: 'Invalid backup identifier format.' });
+      return;
+    }
+    const located = findResolvedBackupManifest(requestedId);
+    if (!located || !fs.existsSync(located.resolvedPath)) {
+      res.status(404).json({ ok: false, error: 'Encrypted backup file not found.' });
+      return;
+    }
+    await recordSecurityAuditLog({
+      logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      eventType: 'BACKUP_DOWNLOADED',
+      severity: 'INFO',
+      actorUserId: req.user?.userId,
+      actorUsername: req.user?.username,
+      actorRole: req.user?.role,
+      ipAddress: String(req.ip || ''),
+      endpoint: '/api/owner/backups/:backupId/download',
+      outcome: 'SUCCESS',
+      details: { backupId: located.target.backupId, tier: located.target.backupTier, bytes: located.target.encryptedByteSize },
+    });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${located.target.backupId}.enc.json"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.sendFile(located.resolvedPath);
   });
 
   app.post('/api/owner/backups/create', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     try {
       const pool = createPool();
+      const tier: BackupTier = normalizeBackupTier(req.body?.tier || 'MANUAL');
+      const targetDir = resolveTierBackupDir(MASTER_BACKUP_DIR, tier);
       const dbName = String(process.env.SQL_DB_NAME || 'cloud_sql_development_database');
+      const retention = getTierRetentionLimits();
       const manifest = await createEncryptedPostgresBackup({
         pool,
-        primaryDir: MASTER_BACKUP_DIR,
+        primaryDir: targetDir,
         secondaryDir: SECONDARY_BACKUP_DIR,
+        offsiteDir: OFFSITE_BACKUP_DIR,
+        gcsBucket: GCS_BACKUP_BUCKET || undefined,
+        gcsPrefix: GCS_BACKUP_PREFIX,
         keyFilePath: BACKUP_KEY_FILE,
         databaseName: dbName,
+        backupTier: tier,
       });
-      const prunedCount = applyBackupRetention(MASTER_BACKUP_DIR, 14);
+
+      // Immediately run integrity & isolated restore verification before declaring backup success
+      const report = await verifyEncryptedPostgresBackup({
+        backupFilePath: manifest.primaryPath,
+        expectedSha256: manifest.encryptedSha256,
+        expectedByteSize: manifest.encryptedByteSize,
+        keyFilePath: BACKUP_KEY_FILE,
+        pool,
+      });
+      markManifestVerified(manifest, report.ok, report.verifiedAt);
+      const prunedCount = report.ok ? applyBackupRetention(targetDir, retention[tier]) : 0;
+      const secondaryPrunedCount = report.ok ? applyBackupRetention(SECONDARY_BACKUP_DIR, Math.max(retention.DAILY, 30)) : 0;
+
+      const offsiteFailed = manifest.offsiteStatus === 'FAILED';
       await recordBackupLog({
         backupId: manifest.backupId,
-        action: 'BACKUP_CREATED',
+        backupTier: tier,
+        action: report.ok && !offsiteFailed ? 'VERIFY_PASSED' : 'VERIFY_FAILED',
         databaseName: manifest.databaseName,
         tableCount: manifest.tableCount,
         totalRows: manifest.totalRows,
         encryptedByteSize: manifest.encryptedByteSize,
         encryptedSha256: manifest.encryptedSha256,
         primaryPath: manifest.primaryPath,
-        verifiedOk: false,
+        secondaryPath: manifest.secondaryPath,
+        verifiedOk: report.ok && !offsiteFailed,
+        restoreTestedAt: report.verifiedAt,
         performedBy: req.user?.username || 'OWNER',
-        details: { prunedCount },
+        details: {
+          prunedCount,
+          secondaryPrunedCount,
+          tier,
+          offsiteStatus: manifest.offsiteStatus,
+          offsiteDestination: manifest.offsiteDestination,
+          offsiteAttempts: manifest.offsiteAttempts,
+          offsiteError: manifest.offsiteError,
+          encryptionKeySource: manifest.encryptionKeySource,
+          encryptionKeyFingerprint: manifest.encryptionKeyFingerprint,
+          errors: report.errors,
+        },
       });
+
+      if (!report.ok || offsiteFailed) {
+        if (offsiteFailed) {
+          await recordSecurityAuditLog({
+            logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            eventType: 'OFFSITE_UPLOAD_FAILED',
+            severity: 'CRITICAL',
+            actorUserId: req.user?.userId,
+            actorUsername: req.user?.username,
+            actorRole: req.user?.role,
+            ipAddress: String(req.ip || ''),
+            endpoint: req.path,
+            outcome: 'FAILED',
+            details: {
+              backupId: manifest.backupId,
+              destination: manifest.offsiteDestination,
+              error: manifest.offsiteError,
+            },
+          });
+        }
+        res.status(500).json({
+          ok: false,
+          error: offsiteFailed
+            ? `Local backup verified, but offsite upload/verification FAILED: ${manifest.offsiteError}`
+            : `Backup created but verification failed: ${report.errors.join(' ')}`,
+          manifest,
+          report,
+        });
+        return;
+      }
+
       await recordSecurityAuditLog({
         logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-        eventType: 'BACKUP_CREATED',
+        eventType: 'BACKUP_CREATED_AND_VERIFIED',
         severity: 'INFO',
         actorUserId: req.user?.userId,
         actorUsername: req.user?.username,
@@ -8669,40 +11131,41 @@ async function startServer() {
         outcome: 'SUCCESS',
         details: {
           backupId: manifest.backupId,
+          tier,
           tableCount: manifest.tableCount,
           totalRows: manifest.totalRows,
           prunedCount,
+          encryptionKeySource: manifest.encryptionKeySource,
         },
       });
-      res.status(201).json({ ok: true, manifest, prunedCount });
+      res.status(201).json({ ok: true, manifest: { ...manifest, verifiedOk: true, lastVerifiedAt: report.verifiedAt }, report, prunedCount });
     } catch (err) {
+      dataHealthTracker.failedApiWrites += 1;
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Backup creation failed.' });
     }
   });
 
   app.post('/api/owner/backups/verify', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     const requestedId = String(req.body?.backupId || '').trim();
-    const manifests = listBackupManifests(MASTER_BACKUP_DIR);
-    const target = requestedId ? manifests.find((m) => m.backupId === requestedId) : manifests[0];
-    if (!target) {
-      res.status(404).json({ ok: false, error: 'Backup manifest not found.' });
+    const located = findResolvedBackupManifest(requestedId);
+    if (!located) {
+      res.status(404).json({ ok: false, error: 'Backup manifest not found or path invalid.' });
       return;
     }
-    const resolvedPath = path.resolve(target.primaryPath);
-    if (!resolvedPath.startsWith(path.resolve(MASTER_BACKUP_DIR) + path.sep)) {
-      res.status(400).json({ ok: false, error: 'Invalid backup file path.' });
-      return;
-    }
+    const { target, resolvedPath } = located;
     try {
       const pool = createPool();
       const report = await verifyEncryptedPostgresBackup({
         backupFilePath: resolvedPath,
         expectedSha256: target.encryptedSha256,
+        expectedByteSize: target.encryptedByteSize,
         keyFilePath: BACKUP_KEY_FILE,
         pool,
       });
+      markManifestVerified(target, report.ok, report.verifiedAt);
       await recordBackupLog({
         backupId: target.backupId,
+        backupTier: target.backupTier,
         action: report.ok ? 'VERIFY_PASSED' : 'VERIFY_FAILED',
         databaseName: target.databaseName,
         tableCount: report.schemaTablesVerified,
@@ -8711,6 +11174,7 @@ async function startServer() {
         encryptedSha256: target.encryptedSha256,
         primaryPath: target.primaryPath,
         verifiedOk: report.ok,
+        restoreTestedAt: report.verifiedAt,
         performedBy: req.user?.username || 'OWNER',
         details: { transactionRoundTripPassed: report.transactionRoundTripPassed, errorCount: report.errors.length },
       });
@@ -8729,6 +11193,468 @@ async function startServer() {
       res.json({ ok: report.ok, report });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Backup verification failed.' });
+    }
+  });
+
+  app.post('/api/owner/backups/compare-recovery', requireAuth(['OWNER']), async (req, res) => {
+    const requestedId = String(req.body?.backupId || '').trim();
+    const located = findResolvedBackupManifest(requestedId);
+    if (!located) {
+      res.status(404).json({ ok: false, error: 'Backup manifest not found.' });
+      return;
+    }
+    try {
+      const dump = readDecryptedBackupTables({
+        backupFilePath: located.resolvedPath,
+        expectedSha256: located.target.encryptedSha256,
+        keyFilePath: BACKUP_KEY_FILE,
+      });
+      let activeProds: Set<string>;
+      let activeSales: Set<string>;
+      let activePurchases: Set<string>;
+      let activeExpenses: Set<string>;
+      let activeEnquiries: Set<string>;
+      let activeOrders: Set<string>;
+      let recycleSet: Set<string>;
+
+      if (hasPostgresEnv()) {
+        const pool = createPool();
+        const [pRes, sRes, purRes, expRes, enqRes, ordRes] = await Promise.all([
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT product_id AS id, is_deleted FROM products;`),
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT sale_id AS id, is_deleted FROM sales;`),
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT purchase_id AS id, is_deleted FROM purchases;`),
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT expense_id AS id, is_deleted FROM expenses;`),
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT enquiry_id AS id, is_deleted FROM customer_enquiries;`),
+          pool.query<{ id: string; is_deleted: boolean }>(`SELECT order_id AS id, is_deleted FROM orders;`),
+        ]);
+        activeProds = new Set(pRes.rows.map((r) => String(r.id)));
+        activeSales = new Set(sRes.rows.map((r) => String(r.id)));
+        activePurchases = new Set(purRes.rows.map((r) => String(r.id)));
+        activeExpenses = new Set(expRes.rows.map((r) => String(r.id)));
+        activeEnquiries = new Set(enqRes.rows.map((r) => String(r.id)));
+        activeOrders = new Set(ordRes.rows.map((r) => String(r.id)));
+        recycleSet = new Set([
+          ...pRes.rows.filter((r) => r.is_deleted).map((r) => `PRODUCT:${r.id}`),
+          ...sRes.rows.filter((r) => r.is_deleted).map((r) => `SALE:${r.id}`),
+          ...purRes.rows.filter((r) => r.is_deleted).map((r) => `PURCHASE:${r.id}`),
+          ...expRes.rows.filter((r) => r.is_deleted).map((r) => `EXPENSE:${r.id}`),
+          ...enqRes.rows.filter((r) => r.is_deleted).map((r) => `ENQUIRY:${r.id}`),
+          ...ordRes.rows.filter((r) => r.is_deleted).map((r) => `ORDER:${r.id}`),
+        ]);
+      } else {
+        const store = loadStore();
+        activeProds = new Set(store.PRODUCTS.map((p) => p.Product_ID));
+        activeSales = new Set(store.SALES.map((s) => s.Sale_ID));
+        activePurchases = new Set(store.PURCHASES.map((p) => p.Purchase_ID));
+        activeExpenses = new Set((store.EXPENSES || []).map((e) => e.expenseId));
+        activeEnquiries = new Set(store.CUSTOMER_ENQUIRIES.map((e) => e.Enquiry_ID));
+        activeOrders = new Set(store.ORDERS.map((o) => o.Order_ID));
+        recycleSet = new Set((store.RECYCLE_BIN || []).map((r) => `${r.entityType}:${r.id}`));
+      }
+
+      const missingRecords: Array<{
+        entityType: SoftDeleteEntityType;
+        id: string;
+        label: string;
+        inRecycleBin: boolean;
+        preview: Record<string, unknown>;
+      }> = [];
+
+      for (const r of dump.tables['products'] || []) {
+        const id = String(r['product_id'] || '');
+        if (id && !activeProds.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'PRODUCT',
+            id,
+            label: `${String(r['product_name'] || id)} (${String(r['sku'] || '')})`,
+            inRecycleBin: recycleSet.has(`PRODUCT:${id}`),
+            preview: r,
+          });
+        }
+      }
+      for (const r of dump.tables['sales'] || []) {
+        const id = String(r['sale_id'] || '');
+        if (id && !activeSales.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'SALE',
+            id,
+            label: `${String(r['invoice_number'] || id)} · ₹${String(r['total_amount'] || 0)}`,
+            inRecycleBin: recycleSet.has(`SALE:${id}`),
+            preview: r,
+          });
+        }
+      }
+      for (const r of dump.tables['purchases'] || []) {
+        const id = String(r['purchase_id'] || '');
+        if (id && !activePurchases.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'PURCHASE',
+            id,
+            label: `${String(r['invoice_no'] || id)} · ${String(r['product_name'] || '')}`,
+            inRecycleBin: recycleSet.has(`PURCHASE:${id}`),
+            preview: r,
+          });
+        }
+      }
+      for (const r of dump.tables['expenses'] || []) {
+        const id = String(r['expense_id'] || '');
+        if (id && !activeExpenses.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'EXPENSE',
+            id,
+            label: `${String(r['category'] || '')} · ₹${String(r['amount'] || 0)}`,
+            inRecycleBin: recycleSet.has(`EXPENSE:${id}`),
+            preview: r,
+          });
+        }
+      }
+      for (const r of dump.tables['customer_enquiries'] || []) {
+        const id = String(r['enquiry_id'] || '');
+        if (id && !activeEnquiries.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'ENQUIRY',
+            id,
+            label: `${String(r['customer_name'] || '')} (${String(r['mobile'] || '')})`,
+            inRecycleBin: recycleSet.has(`ENQUIRY:${id}`),
+            preview: r,
+          });
+        }
+      }
+      for (const r of dump.tables['orders'] || []) {
+        const id = String(r['order_id'] || '');
+        if (id && !activeOrders.has(id) && r['is_deleted'] !== true) {
+          missingRecords.push({
+            entityType: 'ORDER',
+            id,
+            label: `${String(r['order_no'] || id)} · ${String(r['customer_name'] || '')}`,
+            inRecycleBin: recycleSet.has(`ORDER:${id}`),
+            preview: r,
+          });
+        }
+      }
+
+      res.json({
+        ok: true,
+        backupId: dump.backupId,
+        backupCreatedAt: dump.createdAt,
+        missingCount: missingRecords.length,
+        missingRecords: missingRecords.slice(0, 200),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to compare backup.' });
+    }
+  });
+
+  app.post('/api/owner/backups/recover-records', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const requestedId = String(req.body?.backupId || '').trim();
+    const selections = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (selections.length === 0) {
+      res.status(400).json({ ok: false, error: 'Select at least one missing record to recover.' });
+      return;
+    }
+    const located = findResolvedBackupManifest(requestedId);
+    if (!located) {
+      res.status(404).json({ ok: false, error: 'Backup manifest not found.' });
+      return;
+    }
+    try {
+      const dump = readDecryptedBackupTables({
+        backupFilePath: located.resolvedPath,
+        expectedSha256: located.target.encryptedSha256,
+        keyFilePath: BACKUP_KEY_FILE,
+      });
+
+      const wanted = new Set(
+        selections.map((s: Record<string, unknown>) => `${String(s.entityType || '').toUpperCase()}:${String(s.id || '')}`)
+      );
+
+      let recoveredCount = 0;
+      const recoveredItems: Array<{ entityType: string; id: string }> = [];
+      const recoveredProducts: ProductRecord[] = [];
+      const recoveredSales: Array<{ sale: SaleRecord; items: SaleItemRecord[] }> = [];
+      const recoveredPurchases: PurchaseRecord[] = [];
+      const recoveredExpenses: NonNullable<StoreData['EXPENSES']> = [];
+      const recoveredEnquiries: CustomerEnquiryRecord[] = [];
+      const recoveredOrders: OrderRequestRecord[] = [];
+      const restorePairs: Array<{ entityType: SoftDeleteEntityType; id: string }> = [];
+
+      await withStoreTransaction((store) => {
+        for (const r of dump.tables['products'] || []) {
+          const id = String(r['product_id'] || '');
+          if (!id || !wanted.has(`PRODUCT:${id}`)) continue;
+          if (!store.PRODUCTS.some((p) => p.Product_ID === id)) {
+            const restoredProd: ProductRecord = {
+              Product_ID: id,
+              Product_Name: String(r['product_name'] || ''),
+              SKU: String(r['sku'] || id),
+              Category: String(r['category'] || 'General'),
+              ...(r['brand'] ? { Brand: String(r['brand']) } : {}),
+              MRP: Number(r['mrp'] || 0),
+              Retail_Price: Number(r['retail_price'] || 0),
+              Mechanic_Price: Number(r['mechanic_price'] || 0),
+              Purchase_Price: Number(r['purchase_price'] || 0),
+              Current_Stock: Number(r['current_stock'] || 0),
+              Minimum_Stock: Number(r['minimum_stock'] || 5),
+              Status: 'ACTIVE',
+              Image_URL: String(r['image_url'] || ''),
+            };
+            store.PRODUCTS.push(restoredProd);
+            recoveredProducts.push(restoredProd);
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'PRODUCT', id });
+          }
+        }
+
+        const dumpSaleItemsBySaleId = new Map<string, SaleItemRecord[]>();
+        for (const it of dump.tables['sale_items'] || []) {
+          const saleId = String(it['sale_id'] || '');
+          if (!saleId || !wanted.has(`SALE:${saleId}`) || it['is_deleted'] === true) continue;
+          const arr = dumpSaleItemsBySaleId.get(saleId) || [];
+          arr.push({
+            Item_ID: String(it['sale_item_id'] || `SIT-${Date.now()}-${arr.length}`),
+            Sale_ID: saleId,
+            Product_ID: String(it['product_id'] || ''),
+            Product_Name: String(it['product_name'] || ''),
+            SKU: String(it['sku'] || ''),
+            Quantity: Number(it['quantity'] || 0),
+            Unit_Price: Number(it['unit_price'] || 0),
+            Line_Total: Number(it['line_total'] || 0),
+            ...(Array.isArray(it['serial_numbers']) ? { Serial_Numbers: it['serial_numbers'] as string[] } : {}),
+            ...(it['warranty_months'] ? { Warranty_Months: Number(it['warranty_months']) } : {}),
+            ...(it['warranty_start_date'] ? { Warranty_Start_Date: String(it['warranty_start_date']) } : {}),
+            ...(it['warranty_expiry_date'] ? { Warranty_Expiry_Date: String(it['warranty_expiry_date']) } : {}),
+          });
+          dumpSaleItemsBySaleId.set(saleId, arr);
+        }
+
+        for (const r of dump.tables['sales'] || []) {
+          const id = String(r['sale_id'] || '');
+          if (!id || !wanted.has(`SALE:${id}`)) continue;
+          if (!store.SALES.some((s) => s.Sale_ID === id)) {
+            const raw =
+              r['raw_record'] && typeof r['raw_record'] === 'object'
+                ? (r['raw_record'] as Record<string, unknown>)
+                : {};
+            const restoredSale: SaleRecord = {
+              ...(raw as Partial<SaleRecord>),
+              Sale_ID: id,
+              Date: String(r['date'] || raw['Date'] || new Date().toISOString().slice(0, 10)),
+              Invoice_No: String(r['invoice_number'] || raw['Invoice_No'] || id),
+              Status: (String(r['status'] || raw['Status'] || 'FINALIZED') as SaleRecord['Status']),
+              Buyer_Type: String(r['buyer_type'] || raw['Buyer_Type'] || 'CUSTOMER') === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER',
+              Buyer_Name: String(r['customer_name'] || raw['Buyer_Name'] || 'Walk-in Customer'),
+              Buyer_User_ID: String(r['buyer_user_id'] || raw['Buyer_User_ID'] || ''),
+              ...(r['customer_phone'] ? { Buyer_Phone: String(r['customer_phone']) } : {}),
+              ...(r['customer_code'] ? { Customer_Code: String(r['customer_code']) } : {}),
+              Payment_Mode: String(r['payment_mode'] || raw['Payment_Mode'] || 'CASH'),
+              ...(r['credit_status'] ? { Credit_Status: String(r['credit_status']) as 'PENDING' | 'PAID' } : {}),
+              ...(r['credit_paid_at'] ? { Credit_Paid_At: String(r['credit_paid_at']) } : {}),
+              ...(r['credit_settled_mode']
+                ? { Credit_Settled_Mode: String(r['credit_settled_mode']) as 'CASH' | 'UPI' }
+                : {}),
+              Gst_Enabled: Boolean(r['is_gst_invoice'] ?? raw['Gst_Enabled']),
+              Gst_Amount: Number(r['gst_amount'] ?? raw['Gst_Amount'] ?? 0),
+              Subtotal: Number(r['subtotal_amount'] ?? raw['Subtotal'] ?? 0),
+              Total_Amount: Number(r['total_amount'] ?? raw['Total_Amount'] ?? 0),
+              Points_Earned: Number(r['points_earned'] ?? raw['Points_Earned'] ?? 0),
+              Entered_By: String(r['created_by'] || raw['Entered_By'] || 'recovered'),
+              ...(r['staff_user_id'] ? { Staff_User_ID: String(r['staff_user_id']) } : {}),
+              ...(r['staff_code'] ? { Staff_Code: String(r['staff_code']) } : {}),
+              ...(r['staff_name'] ? { Staff_Name: String(r['staff_name']) } : {}),
+              ...(r['idempotency_key'] ? { Idempotency_Key: String(r['idempotency_key']) } : {}),
+              Is_Deleted: false,
+            };
+            delete restoredSale.Deleted_At;
+            delete restoredSale.Deleted_By;
+            delete restoredSale.Deletion_Reason;
+            store.SALES.push(restoredSale);
+            const matchedItems = dumpSaleItemsBySaleId.get(id) || [];
+            for (const si of matchedItems) {
+              if (!store.SALE_ITEMS.some((existing) => existing.Item_ID === si.Item_ID)) {
+                store.SALE_ITEMS.push(si);
+              }
+            }
+            recoveredSales.push({ sale: restoredSale, items: matchedItems });
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'SALE', id });
+          }
+        }
+
+        for (const r of dump.tables['purchases'] || []) {
+          const id = String(r['purchase_id'] || '');
+          if (!id || !wanted.has(`PURCHASE:${id}`)) continue;
+          if (!store.PURCHASES.some((p) => p.Purchase_ID === id)) {
+            const raw =
+              r['raw_record'] && typeof r['raw_record'] === 'object'
+                ? (r['raw_record'] as Record<string, unknown>)
+                : {};
+            const restoredPurchase: PurchaseRecord = {
+              ...(raw as Partial<PurchaseRecord>),
+              Purchase_ID: id,
+              Date: String(r['date'] || raw['Date'] || new Date().toISOString().slice(0, 10)),
+              Supplier_Name: String(r['supplier'] || raw['Supplier_Name'] || ''),
+              Invoice_No: String(r['invoice_no'] || raw['Invoice_No'] || ''),
+              Product_ID: String(r['product_id'] || raw['Product_ID'] || ''),
+              Product_Name: String(r['product_name'] || raw['Product_Name'] || ''),
+              SKU: String(r['sku'] || raw['SKU'] || ''),
+              ...(r['brand'] ? { Brand: String(r['brand']) } : {}),
+              Quantity: Number(r['quantity'] ?? raw['Quantity'] ?? 0),
+              Purchase_Price: Number(r['purchase_price'] ?? raw['Purchase_Price'] ?? 0),
+              Total_Amount: Number(r['total_amount'] ?? raw['Total_Amount'] ?? 0),
+              Notes: String(r['notes'] || raw['Notes'] || ''),
+              Entered_By: String(r['created_by'] || raw['Entered_By'] || 'recovered'),
+              Is_Deleted: false,
+            };
+            delete restoredPurchase.Deleted_At;
+            delete restoredPurchase.Deleted_By;
+            delete restoredPurchase.Deletion_Reason;
+            store.PURCHASES.push(restoredPurchase);
+            recoveredPurchases.push(restoredPurchase);
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'PURCHASE', id });
+          }
+        }
+
+        for (const r of dump.tables['expenses'] || []) {
+          const id = String(r['expense_id'] || '');
+          if (!id || !wanted.has(`EXPENSE:${id}`)) continue;
+          if (!Array.isArray(store.EXPENSES)) store.EXPENSES = [];
+          if (!store.EXPENSES.some((e) => e.expenseId === id)) {
+            const rec = {
+              expenseId: id,
+              idempotencyKey: String(r['idempotency_key'] || `REC-${id}`),
+              expenseDate: String(r['expense_date'] || new Date().toISOString().slice(0, 10)),
+              category: String(r['category'] || 'OTHER'),
+              paymentMode: (String(r['payment_mode'] || 'CASH') as 'CASH' | 'UPI' | 'BANK' | 'CARD'),
+              amount: Number(r['amount'] || 0),
+              vendorName: String(r['vendor_name'] || ''),
+              referenceNo: String(r['reference_no'] || ''),
+              notes: String(r['notes'] || ''),
+              status: (String(r['status'] || 'RECORDED') === 'VOIDED' ? 'VOIDED' : 'RECORDED') as 'RECORDED' | 'VOIDED',
+              createdBy: String(r['created_by'] || 'recovered'),
+              createdAt: String(r['created_at'] || new Date().toISOString()),
+            };
+            store.EXPENSES.push(rec);
+            recoveredExpenses.push(rec);
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'EXPENSE', id });
+          }
+        }
+
+        for (const r of dump.tables['customer_enquiries'] || []) {
+          const id = String(r['enquiry_id'] || '');
+          if (!id || !wanted.has(`ENQUIRY:${id}`)) continue;
+          if (!store.CUSTOMER_ENQUIRIES.some((e) => e.Enquiry_ID === id)) {
+            const enq: CustomerEnquiryRecord = {
+              Enquiry_ID: id,
+              Customer_Name: String(r['customer_name'] || ''),
+              Business_Name: String(r['business_name'] || ''),
+              Email: String(r['email'] || ''),
+              Mobile: String(r['mobile'] || ''),
+              Requirement: String(r['requirement'] || ''),
+              Message: String(r['message'] || ''),
+              Status: (String(r['status'] || 'NEW') as CustomerEnquiryRecord['Status']),
+              Date: String(r['date_str'] || r['date'] || new Date().toISOString()),
+            };
+            store.CUSTOMER_ENQUIRIES.unshift(enq);
+            recoveredEnquiries.push(enq);
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'ENQUIRY', id });
+          }
+        }
+
+        for (const r of dump.tables['orders'] || []) {
+          const id = String(r['order_id'] || '');
+          if (!id || !wanted.has(`ORDER:${id}`)) continue;
+          if (!store.ORDERS.some((o) => o.Order_ID === id)) {
+            const restoredOrder: OrderRequestRecord = {
+              Order_ID: id,
+              Order_No: String(r['order_no'] || id),
+              Date: String(r['date'] || new Date().toISOString()),
+              Buyer_Type: String(r['source_role'] || 'CUSTOMER') === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER',
+              Buyer_Name: String(r['customer_name'] || ''),
+              Contact_Phone: String(r['contact_phone'] || ''),
+              Buyer_User_ID: String(r['buyer_user_id'] || ''),
+              ...(r['customer_code'] ? { Customer_Code: String(r['customer_code']) } : {}),
+              Request_Kind: 'ORDER',
+              Notes: String(r['notes'] || ''),
+              Items: Array.isArray(r['items']) ? (r['items'] as OrderRequestItem[]) : [],
+              Subtotal: Number(r['subtotal_amount'] ?? 0),
+              Gst_Amount: Number(r['gst_amount'] ?? 0),
+              Gst_Enabled: Boolean(r['gst_enabled']),
+              Total_Qty: Number(r['total_quantity'] ?? 0),
+              Total_Amount: Number(r['total_amount'] ?? 0),
+              Estimated_Points: 0,
+              Status: (String(r['status'] || 'PENDING') as StaffOrderStatus),
+              ...(r['staff_user_id'] ? { Staff_User_ID: String(r['staff_user_id']) } : {}),
+              ...(r['staff_code'] ? { Staff_Code: String(r['staff_code']) } : {}),
+              ...(r['staff_name'] ? { Staff_Name: String(r['staff_name']) } : {}),
+              ...(r['idempotency_key'] ? { Idempotency_Key: String(r['idempotency_key']) } : {}),
+              Is_Deleted: false,
+            };
+            delete restoredOrder.Deleted_At;
+            delete restoredOrder.Deleted_By;
+            delete restoredOrder.Deletion_Reason;
+            store.ORDERS.unshift(restoredOrder);
+            recoveredOrders.push(restoredOrder);
+            recoveredCount++;
+            recoveredItems.push({ entityType: 'ORDER', id });
+          }
+        }
+
+        for (const s of selections as Array<{ entityType?: string; id?: string }>) {
+          const et = String(s.entityType || '').toUpperCase() as SoftDeleteEntityType;
+          const sid = String(s.id || '');
+          if (sid && ['PRODUCT', 'SALE', 'PURCHASE', 'EXPENSE', 'ENQUIRY', 'ORDER', 'USER'].includes(et)) {
+            restorePairs.push({ entityType: et, id: sid });
+            if (Array.isArray(store.RECYCLE_BIN)) {
+              store.RECYCLE_BIN = store.RECYCLE_BIN.filter((it) => !(it.entityType === et && it.id === sid));
+            }
+          }
+        }
+      });
+
+      for (const pair of restorePairs) {
+        await restoreEntityInPostgres(pair.entityType, pair.id);
+      }
+      if (recoveredProducts.length > 0) {
+        await syncProductsToPostgres(recoveredProducts);
+      }
+      for (const rs of recoveredSales) {
+        await mirrorSaleToPostgres(rs.sale, rs.items);
+      }
+      for (const rp of recoveredPurchases) {
+        await mirrorPurchaseToPostgres(rp);
+      }
+      for (const re of recoveredExpenses) {
+        await mirrorExpenseToPostgres(re);
+      }
+      for (const rq of recoveredEnquiries) {
+        await mirrorEnquiryToPostgres(rq);
+      }
+      for (const ro of recoveredOrders) {
+        await mirrorOrderToPostgres(ro);
+      }
+
+      if (hasPostgresEnv()) {
+        const s = loadStore();
+        await hydrateStoreFromPostgres(s);
+        saveStore(s);
+      }
+
+      logErpAuditEvent({
+        eventType: 'SELECTIVE_BACKUP_RECOVERY',
+        severity: 'WARN',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: located.target.backupId,
+        extra: { recoveredCount, recoveredItems },
+      });
+
+      res.json({ ok: true, backupId: located.target.backupId, recoveredCount, recoveredItems });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Selective recovery failed.' });
     }
   });
 
@@ -9013,12 +11939,12 @@ async function startServer() {
     };
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
 
-    if (!rawUrl) {
+    if (!rawUrl || (hasPostgresEnv() && !forceRefresh && store.PRODUCTS.length > 0)) {
       const paged = paginateOwnerProducts(store.PRODUCTS, paginationQuery);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
-        source: 'kms_store',
+        source: hasPostgresEnv() ? 'postgresql' : 'kms_store',
         ownerAuthLoaded: true,
         products: paged.products,
         ...(paged.pagination ? { pagination: paged.pagination } : {}),
@@ -9165,16 +12091,31 @@ async function startServer() {
         latestStore
       );
 
+      let responseProducts = latestStore.PRODUCTS;
       if (usedOwnerAuth) {
-        latestStore.PRODUCTS = normalized;
-        saveStore(latestStore);
-        void syncProductsToPostgres(normalized, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
+        if (normalized.length === 0 && latestStore.PRODUCTS.length > 0) {
+          responseProducts = latestStore.PRODUCTS;
+        } else {
+          const blockedDeletedIds = new Set(
+            (latestStore.RECYCLE_BIN || []).filter((r) => r.entityType === 'PRODUCT').map((r) => r.id)
+          );
+          const { merged } = mergeNonDestructiveSheetProducts(latestStore.PRODUCTS, normalized, {
+            overwriteStock: false,
+            blockedDeletedIds,
+          });
+          latestStore.PRODUCTS = merged;
+          saveStore(latestStore);
+          void syncProductsToPostgres(merged, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
+          responseProducts = merged;
+        }
+      } else {
+        responseProducts = normalized;
       }
 
-      const missingOwnerPrices = normalized.some((p) => p.Purchase_Price <= 0 || p.Mechanic_Price <= 0);
+      const missingOwnerPrices = responseProducts.some((p) => p.Purchase_Price <= 0 || p.Mechanic_Price <= 0);
       const pricingNotice =
         !usedOwnerAuth && missingOwnerPrices
-          ? `Loaded public Google Sheets feed (${normalized.length} products) because getOwnerProducts is not supported by this script deployment (${ownerAuthFailureReason}). Deploy Code.gs v4.1 in Google Apps Script to enable Purchase_Price and Mechanic_Price.`
+          ? `Loaded public Google Sheets feed (${responseProducts.length} products) because getOwnerProducts is not supported by this script deployment (${ownerAuthFailureReason}). Deploy Code.gs v4.1 in Google Apps Script to enable Purchase_Price and Mechanic_Price.`
           : undefined;
 
       const source = usedOwnerAuth ? ('google_sheets_owner' as const) : ('google_sheets' as const);
@@ -9186,7 +12127,7 @@ async function startServer() {
       });
 
       return {
-        products: normalized,
+        products: responseProducts,
         ownerAuthLoaded: usedOwnerAuth,
         source,
         pricingNotice,
@@ -9359,6 +12300,18 @@ async function startServer() {
       });
     }
     saveStore(store);
+    await syncProductsToPostgres([newProduct], store.PRICING_VERSION, store.LAST_PRICE_UPDATED_AT);
+    if (store.STOCK_MOVEMENTS[0]?.Product_ID === newProduct.Product_ID) {
+      await mirrorStockMovementsToPostgres([store.STOCK_MOVEMENTS[0]]);
+    }
+    logErpAuditEvent({
+      eventType: 'PRODUCT_CREATED',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: newProduct.Product_ID,
+      newValues: { SKU: newProduct.SKU, Product_Name: newProduct.Product_Name, Retail_Price: newProduct.Retail_Price },
+    });
     invalidateOwnerProductsSyncCache();
     res.json({ ok: true, sheetSaved, verified: sheetVerified, product: newProduct });
   });
@@ -9727,7 +12680,7 @@ async function startServer() {
       });
     }
     saveStore(store);
-    void syncProductsToPostgres([updated], nextPricingVersion, priceUpdatedAt);
+    await syncProductsToPostgres([updated], nextPricingVersion, priceUpdatedAt);
     publicSheetCatalogCache = null;
     invalidateOwnerProductsSyncCache();
     res.json({
@@ -10471,9 +13424,9 @@ async function startServer() {
       batchErrorsByPid
     );
 
-    // Refresh local store.PRODUCTS mirror strictly from Google Sheets snapshot (keeping Zoho_Item_ID intact)
+    // Non-destructively merge Google Sheets snapshot updates without wiping PG ERP catalog rows
     const existingMaps = buildExistingProductLookupMaps(store.PRODUCTS);
-    store.PRODUCTS = postSnapshots.map((s) => {
+    const incomingSnapshots: ProductRecord[] = postSnapshots.map((s) => {
       const existing = existingMaps.byId.get(s.Product_ID);
       return {
         Product_ID: s.Product_ID,
@@ -10494,7 +13447,14 @@ async function startServer() {
           : {}),
       };
     });
-    saveStore(store);
+    if (incomingSnapshots.length > 0) {
+      const { merged } = mergeNonDestructiveSheetProducts(store.PRODUCTS, incomingSnapshots, {
+        overwriteStock: false,
+      });
+      store.PRODUCTS = merged;
+      saveStore(store);
+      void syncProductsToPostgres(merged, store.PRICING_VERSION, store.LAST_PRICE_UPDATED_AT);
+    }
 
     const report: StoredMechanicPriceImportReport = {
       importId,
@@ -11374,12 +14334,26 @@ async function startServer() {
         latestStore
       );
 
-      latestStore.PRODUCTS = normalized;
-      if (!latestStore.SETTINGS.appsScriptUrl) {
+      let totalSyncedProducts = latestStore.PRODUCTS.length;
+      if (normalized.length > 0) {
+        const blockedDeletedIds = new Set(
+          (latestStore.RECYCLE_BIN || []).filter((r) => r.entityType === 'PRODUCT').map((r) => r.id)
+        );
+        const { merged } = mergeNonDestructiveSheetProducts(latestStore.PRODUCTS, normalized, {
+          overwriteStock: false,
+          blockedDeletedIds,
+        });
+        latestStore.PRODUCTS = merged;
+        if (!latestStore.SETTINGS.appsScriptUrl) {
+          latestStore.SETTINGS.appsScriptUrl = check.url.toString();
+        }
+        saveStore(latestStore);
+        void syncProductsToPostgres(merged, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
+        totalSyncedProducts = normalized.length;
+      } else if (!latestStore.SETTINGS.appsScriptUrl) {
         latestStore.SETTINGS.appsScriptUrl = check.url.toString();
+        saveStore(latestStore);
       }
-      saveStore(latestStore);
-      void syncProductsToPostgres(normalized, latestStore.PRICING_VERSION, latestStore.LAST_PRICE_UPDATED_AT);
       invalidateOwnerProductsSyncCache(check.url.toString());
 
       const activeSession = resolveActiveOwnerSheetSession({
@@ -11397,9 +14371,9 @@ async function startServer() {
         role: 'OWNER',
         expiresAt: activeSession.expiresAt || extractAppsScriptTokenExpiry(sheetToken),
         appsScriptUrl: activeSession.appsScriptUrl,
-        totalProducts: normalized.length,
-        withPurchasePrice: normalized.filter((p) => p.Purchase_Price > 0).length,
-        withMechanicPrice: normalized.filter((p) => p.Mechanic_Price > 0).length,
+        totalProducts: totalSyncedProducts,
+        withPurchasePrice: latestStore.PRODUCTS.filter((p) => p.Purchase_Price > 0).length,
+        withMechanicPrice: latestStore.PRODUCTS.filter((p) => p.Mechanic_Price > 0).length,
       });
     } catch (err) {
       res.status(502).json({
@@ -12402,6 +15376,16 @@ async function startServer() {
       }
 
       const store = loadStore();
+      if (rawProducts.length === 0 && store.PRODUCTS.length > 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'EMPTY_SHEET_ABORTED',
+          error: 'Google Sheets returned 0 products. Pull aborted to protect existing PostgreSQL ERP catalog.',
+        });
+        return;
+      }
+
+      const overwriteStock = req.body?.overwriteStock === true || req.query.overwriteStock === '1';
       const existingLookup = buildExistingProductLookupMaps(store.PRODUCTS);
 
       let imported = 0;
@@ -12410,6 +15394,9 @@ async function startServer() {
       const seenBatchPids = new Set<string>();
       const seenBatchSkus = new Set<string>();
 
+      const blockedDeletedIds = new Set(
+        (store.RECYCLE_BIN || []).filter((r) => r.entityType === 'PRODUCT').map((r) => r.id)
+      );
       for (let i = 0; i < rawProducts.length; i++) {
         const normalized = normalizeSheetProductRow(rawProducts[i], i, existingLookup);
         if (!normalized) {
@@ -12417,6 +15404,10 @@ async function startServer() {
           continue;
         }
         const pidKey = normalized.Product_ID.trim();
+        if (blockedDeletedIds.has(pidKey)) {
+          skipped++;
+          continue;
+        }
         const skuKey = normalized.SKU.trim().toUpperCase();
         const hasExplicitPid = Boolean(String(rawProducts[i]?.Product_ID || rawProducts[i]?.productId || '').trim());
 
@@ -12429,7 +15420,18 @@ async function startServer() {
           seenBatchPids.has(pidKey) || (!hasExplicitPid && Boolean(skuKey) && seenBatchSkus.has(skuKey));
 
         if (idx >= 0) {
-          store.PRODUCTS[idx] = normalized;
+          const prev = store.PRODUCTS[idx];
+          const mergedProd: ProductRecord = {
+            ...normalized,
+            Product_ID: prev.Product_ID,
+            Current_Stock: overwriteStock
+              ? normalized.Current_Stock
+              : Number.isFinite(prev.Current_Stock)
+                ? prev.Current_Stock
+                : normalized.Current_Stock,
+            ...(prev.Is_Deleted ? { Is_Deleted: prev.Is_Deleted, Deleted_At: prev.Deleted_At } : {}),
+          };
+          store.PRODUCTS[idx] = mergedProd;
           if (!isBatchDuplicate) updated++;
         } else {
           store.PRODUCTS.push(normalized);
@@ -12453,6 +15455,7 @@ async function startServer() {
       }
 
       saveStore(store);
+      void syncProductsToPostgres(store.PRODUCTS, store.PRICING_VERSION, store.LAST_PRICE_UPDATED_AT);
       invalidateOwnerProductsSyncCache(pulledUrl);
 
       let activeSavedUrl = loadStore().SETTINGS.appsScriptUrl;
@@ -12466,6 +15469,14 @@ async function startServer() {
           activeSavedUrl = saved.settings.appsScriptUrl;
         }
       }
+
+      logErpAuditEvent({
+        eventType: 'SHEETS_MANUAL_PULL',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        extra: { total: rawProducts.length, imported, updated, skipped, overwriteStock },
+      });
 
       res.json({
         ok: true,
@@ -12483,6 +15494,128 @@ async function startServer() {
         ok: false,
         error: err instanceof Error ? err.message : 'Failed to pull products from Google Apps Script.',
       });
+    }
+  });
+
+  // Explicit Owner-controlled Google Sheets Import (Preview / Dry-Run or Commit; never wipes PG records)
+  app.post('/api/owner/sheets/import-products', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const dryRun = Boolean(req.body?.dryRun);
+    const overwriteStock = Boolean(req.body?.overwriteStock);
+    const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    const ownerSession = resolveActiveOwnerSheetSession({ store, rawUrl: check.url.toString(), req });
+    if (!ownerSession.active || !ownerSession.token) {
+      res.status(428).json({ ok: false, sheetsAuthRequired: true, error: 'Authenticate with Google Sheet Owner first.' });
+      return;
+    }
+    try {
+      const sheetResp = await callAppsScript<{ products?: Array<Record<string, unknown>> }>(
+        check.url,
+        { action: 'getOwnerProducts', token: ownerSession.token },
+        25000
+      );
+      if (!(sheetResp.ok || sheetResp.success) || !Array.isArray(sheetResp.products) || sheetResp.products.length === 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'EMPTY_SHEET_ABORTED',
+          error: sheetResp.error || 'Google Sheets returned no products; PostgreSQL database untouched.',
+        });
+        return;
+      }
+      const existingMaps = buildExistingProductLookupMaps(store.PRODUCTS);
+      const normalized = deduplicateNormalizedProducts(
+        sheetResp.products
+          .map((row, idx) => normalizeSheetProductRow(row, idx, existingMaps))
+          .filter((p): p is ProductRecord => p !== null)
+      );
+      const blockedDeletedIds = new Set(
+        (store.RECYCLE_BIN || []).filter((r) => r.entityType === 'PRODUCT').map((r) => r.id)
+      );
+      const { merged, added, updated } = mergeNonDestructiveSheetProducts(store.PRODUCTS, normalized, {
+        overwriteStock,
+        blockedDeletedIds,
+      });
+      if (!dryRun) {
+        store.PRODUCTS = merged;
+        saveStore(store);
+        await syncProductsToPostgres(merged, store.PRICING_VERSION, store.LAST_PRICE_UPDATED_AT);
+        invalidateOwnerProductsSyncCache(check.url.toString());
+        logErpAuditEvent({
+          eventType: 'SHEETS_CONTROLLED_IMPORT',
+          user: req.user,
+          ip: String(req.ip || ''),
+          endpoint: req.path,
+          extra: { added, updated, totalAfter: merged.length, overwriteStock },
+        });
+      }
+      res.json({
+        ok: true,
+        dryRun,
+        overwriteStock,
+        sheetRows: sheetResp.products.length,
+        added,
+        updated,
+        totalCatalogAfter: merged.length,
+      });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Google Sheets import failed.' });
+    }
+  });
+
+  // Explicit Owner-controlled Google Sheets Export (One-way PG -> Sheet push, never modifies PG)
+  app.post('/api/owner/sheets/export-products', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const store = loadStore();
+    const rawUrl = String(req.body?.appsScriptUrl || store.SETTINGS.appsScriptUrl || '').trim();
+    const check = validateAppsScriptUrl(rawUrl);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    const ownerSession = resolveActiveOwnerSheetSession({ store, rawUrl: check.url.toString(), req });
+    if (!ownerSession.active || !ownerSession.token) {
+      res.status(428).json({ ok: false, sheetsAuthRequired: true, error: 'Authenticate with Google Sheet Owner first.' });
+      return;
+    }
+    const activeProducts = store.PRODUCTS.filter((p) => !p.Is_Deleted && p.Status === 'ACTIVE');
+    const items = activeProducts.slice(0, 200).map((p) => ({
+      productId: p.Product_ID,
+      sku: p.SKU,
+      retailPrice: p.Retail_Price,
+      mechanicPrice: p.Mechanic_Price,
+    }));
+    try {
+      const resp = await callAppsScript<{ updated?: number; failed?: number }>(
+        check.url,
+        {
+          action: 'updatePricesBatch',
+          token: ownerSession.token,
+          enforceMrp: true,
+          createDriveBackup: false,
+          items,
+        },
+        35000
+      );
+      logErpAuditEvent({
+        eventType: 'SHEETS_CONTROLLED_EXPORT',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        extra: { exportedCount: items.length, updated: resp.updated || 0, failed: resp.failed || 0 },
+      });
+      res.json({
+        ok: Boolean(resp.ok || resp.success),
+        exportedCount: items.length,
+        updated: Number(resp.updated || 0),
+        failed: Number(resp.failed || 0),
+        error: resp.error,
+      });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Google Sheets export failed.' });
     }
   });
 
@@ -13745,25 +16878,61 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/owner/products', requireAuth(['OWNER']), (_req, res) => {
-    const store = loadStore();
-    const removedCount = store.PRODUCTS.length;
-    store.PRODUCTS = [];
-    saveStore(store);
-    res.json({ ok: true, removedCount });
+  app.delete('/api/owner/products', requireAuth(['OWNER']), (req: AuthenticatedRequest, res) => {
+    dataHealthTracker.unexpectedDeletionAttempts += 1;
+    logErpAuditEvent({
+      eventType: 'BULK_DELETE_BLOCKED',
+      severity: 'CRITICAL',
+      outcome: 'BLOCKED',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+    });
+    res.status(403).json({
+      ok: false,
+      code: 'BULK_DELETE_DISABLED',
+      error: 'Bulk deletion of all products is permanently disabled to protect ERP and accounting records.',
+    });
   });
 
-  app.delete('/api/owner/products/:id', requireAuth(['OWNER']), (req, res) => {
+  app.delete('/api/owner/products/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const productId = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+    const actor = req.user?.username || 'OWNER';
     const store = loadStore();
-    const beforeLen = store.PRODUCTS.length;
-    store.PRODUCTS = store.PRODUCTS.filter((p) => p.Product_ID !== req.params.id);
-    if (store.PRODUCTS.length === beforeLen) {
+    const idx = store.PRODUCTS.findIndex((p) => p.Product_ID === productId);
+    if (idx === -1) {
       res.status(404).json({ ok: false, error: 'Product not found.' });
       return;
     }
+    const [removed] = store.PRODUCTS.splice(idx, 1);
+    const nowIso = new Date().toISOString();
+    archiveToRecycleBin(store, {
+      entityType: 'PRODUCT',
+      id: removed.Product_ID,
+      label: removed.Product_Name,
+      sublabel: `SKU: ${removed.SKU} · ${removed.Category}`,
+      deletedAt: nowIso,
+      deletedBy: actor,
+      deletionReason: reason,
+      amount: Number(removed.Retail_Price || 0),
+      hasLinkedHistory: false,
+      linkedSummary: [],
+      snapshot: { ...removed, Status: 'INACTIVE', Is_Deleted: true, Deleted_At: nowIso, Deleted_By: actor, Deletion_Reason: reason },
+    });
     saveStore(store);
-    invalidateOwnerProductsSyncCache();
-    res.json({ ok: true });
+    await softDeleteEntityInPostgres('PRODUCT', removed.Product_ID, actor, reason);
+    logErpAuditEvent({
+      eventType: 'PRODUCT_SOFT_DELETED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: removed.Product_ID,
+      previousValues: { SKU: removed.SKU, Product_Name: removed.Product_Name, Current_Stock: removed.Current_Stock },
+      extra: { reason },
+    });
+    res.json({ ok: true, softDeleted: true, deletedProductId: removed.Product_ID });
   });
 
   app.get('/api/owner/purchases', requireAuth(['OWNER']), (_req, res) => {
@@ -13857,6 +17026,7 @@ async function startServer() {
           productId: targetPid,
           quantity: Number(req.body?.quantity || 0),
           purchasePrice: purPriceNum,
+          gstRate: req.body?.gstRate !== undefined ? Number(req.body.gstRate) : 0,
           supplierName: String(req.body?.supplierName || 'General Supplier').trim(),
           invoiceNo: req.body?.invoiceNo ? String(req.body.invoiceNo).trim() : undefined,
           purchaseDate: req.body?.purchaseDate ? String(req.body.purchaseDate).trim() : undefined,
@@ -13973,6 +17143,25 @@ async function startServer() {
 
       const postStoreForSafeguard = loadStore();
       const postProdForSafeguard = postStoreForSafeguard.PRODUCTS.find((p) => p.Product_ID === targetPid);
+      if (postProdForSafeguard) {
+        await syncProductsToPostgres([postProdForSafeguard], postStoreForSafeguard.PRICING_VERSION, postStoreForSafeguard.LAST_PRICE_UPDATED_AT);
+      }
+      await mirrorPurchaseToPostgres(result.purchase);
+      const purSerials = postStoreForSafeguard.BATTERY_SERIALS.filter((b) => b.Purchase_ID === result.purchase.Purchase_ID);
+      for (const sr of purSerials) {
+        await mirrorBatterySerialToPostgres(sr);
+      }
+      const purMovs = postStoreForSafeguard.STOCK_MOVEMENTS.filter((m) => m.Reference_ID === result.purchase.Purchase_ID);
+      if (purMovs.length > 0) await mirrorStockMovementsToPostgres(purMovs);
+      logErpAuditEvent({
+        eventType: 'PURCHASE_CREATED',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: result.purchase.Purchase_ID,
+        newValues: { Invoice_No: result.purchase.Invoice_No, Product_ID: targetPid, Quantity: result.purchase.Quantity, Total_Amount: result.purchase.Total_Amount },
+      });
+
       const pricingSafeguard = postProdForSafeguard
         ? calculateMrpBasedPricing({
             mrp: Number(postProdForSafeguard.MRP || 0),
@@ -14011,16 +17200,99 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/owner/purchases/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+  app.get('/api/owner/purchases/:id', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const pur = store.PURCHASES.find((p) => p.Purchase_ID === req.params.id);
+    if (!pur) {
+      res.status(404).json({ ok: false, error: 'Purchase record not found.' });
+      return;
+    }
+    const serials = store.BATTERY_SERIALS.filter((s) => s.Purchase_ID === pur.Purchase_ID);
+    res.json({ ok: true, purchase: pur, serials });
+  });
+
+  app.put('/api/owner/purchases/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await withStoreTransaction((store) =>
-        executeDeletePurchaseTransaction(
-          store,
-          String(req.params.id || ''),
-          req.user?.username || 'owner'
-        )
+        executeEditPurchaseTransaction(store, String(req.params.id || ''), {
+          productId: req.body?.productId !== undefined ? String(req.body.productId) : undefined,
+          quantity: req.body?.quantity !== undefined ? Number(req.body.quantity) : undefined,
+          purchasePrice: req.body?.purchasePrice !== undefined ? Number(req.body.purchasePrice) : undefined,
+          gstRate: req.body?.gstRate !== undefined ? Number(req.body.gstRate) : undefined,
+          supplierName: req.body?.supplierName !== undefined ? String(req.body.supplierName) : undefined,
+          invoiceNo: req.body?.invoiceNo !== undefined ? String(req.body.invoiceNo) : undefined,
+          purchaseDate: req.body?.purchaseDate !== undefined ? String(req.body.purchaseDate) : undefined,
+          brand: req.body?.brand !== undefined ? String(req.body.brand) : undefined,
+          notes: req.body?.notes !== undefined ? String(req.body.notes) : undefined,
+          performedBy: req.user?.username || 'owner',
+        })
       );
-      res.json({ ok: true, removedSerialCount: result.removedSerialCount });
+      const postStore = loadStore();
+      const updatedProd = postStore.PRODUCTS.find((p) => p.Product_ID === result.purchase.Product_ID);
+      if (updatedProd) await syncProductsToPostgres([updatedProd], postStore.PRICING_VERSION, postStore.LAST_PRICE_UPDATED_AT);
+      await mirrorPurchaseToPostgres(result.purchase);
+      logErpAuditEvent({
+        eventType: 'PURCHASE_UPDATED',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: result.purchase.Purchase_ID,
+        newValues: { Quantity: result.purchase.Quantity, Total_Amount: result.purchase.Total_Amount },
+      });
+      res.json({ ok: true, purchase: result.purchase, currentStock: result.currentStock });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to update purchase.',
+      });
+    }
+  });
+
+  app.delete('/api/owner/purchases/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const purchaseId = String(req.params.id || '').trim();
+      const actor = req.user?.username || 'owner';
+      const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+      const preSnapshot = loadStore().PURCHASES.find((p) => p.Purchase_ID === purchaseId);
+      const result = await withStoreTransaction((store) => {
+        const resTx = executeDeletePurchaseTransaction(store, purchaseId, actor);
+        if (preSnapshot) {
+          archiveToRecycleBin(store, {
+            entityType: 'PURCHASE',
+            id: preSnapshot.Purchase_ID,
+            label: `${preSnapshot.Invoice_No || preSnapshot.Purchase_ID} · ${preSnapshot.Product_Name}`,
+            sublabel: `${preSnapshot.Supplier_Name || 'Supplier'} · Qty ${preSnapshot.Quantity}`,
+            deletedAt: new Date().toISOString(),
+            deletedBy: actor,
+            deletionReason: reason,
+            amount: Number(preSnapshot.Total_Amount || 0),
+            hasLinkedHistory: false,
+            linkedSummary: [],
+            snapshot: preSnapshot as unknown as Record<string, unknown>,
+          });
+        }
+        return resTx;
+      });
+      if (preSnapshot) {
+        const postProd = loadStore().PRODUCTS.find((p) => p.Product_ID === preSnapshot.Product_ID);
+        if (postProd) await syncProductsToPostgres([postProd]);
+      }
+      await softDeleteEntityInPostgres('PURCHASE', purchaseId, actor, reason);
+      logErpAuditEvent({
+        eventType: 'PURCHASE_SOFT_DELETED',
+        severity: 'WARN',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: purchaseId,
+        previousValues: preSnapshot ? { Invoice_No: preSnapshot.Invoice_No, Total_Amount: preSnapshot.Total_Amount } : undefined,
+        extra: { reason },
+      });
+      res.json({ ok: true, softDeleted: true, removedSerialCount: result.removedSerialCount });
     } catch (err) {
       if (err instanceof TransactionError) {
         res.status(err.status).json({ ok: false, error: err.message });
@@ -14036,6 +17308,18 @@ async function startServer() {
   app.get('/api/owner/sales', requireAuth(['OWNER']), (_req, res) => {
     const store = loadStore();
     res.json({ ok: true, sales: store.SALES, saleItems: store.SALE_ITEMS });
+  });
+
+  app.get('/api/owner/sales/:id', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const sale = store.SALES.find((s) => s.Sale_ID === req.params.id);
+    if (!sale) {
+      res.status(404).json({ ok: false, error: 'Sale invoice not found.' });
+      return;
+    }
+    const items = store.SALE_ITEMS.filter((it) => it.Sale_ID === sale.Sale_ID);
+    const serials = store.BATTERY_SERIALS.filter((s) => s.Sale_ID === sale.Sale_ID);
+    res.json({ ok: true, sale, items, serials });
   });
 
   app.post('/api/owner/sales/preview-loyalty', requireAuth(['OWNER']), (req, res) => {
@@ -14080,11 +17364,35 @@ async function startServer() {
           orderId: req.body?.orderId ? String(req.body.orderId) : undefined,
           status: req.body?.status ? String(req.body.status) : 'FINALIZED',
           walletRedeemAmount: req.body?.walletRedeemAmount !== undefined ? Number(req.body.walletRedeemAmount) : 0,
+          manualDiscountAmount: req.body?.manualDiscountAmount !== undefined ? Number(req.body.manualDiscountAmount) : 0,
+          gstEnabled: Boolean(req.body?.gstEnabled),
+          gstRate: req.body?.gstRate !== undefined ? Number(req.body.gstRate) : 0,
+          idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : undefined,
           performedBy: req.user?.username || 'owner',
         })
       );
-      if (result.discountRecord) void mirrorInvoiceDiscountToPostgres(result.discountRecord);
-      if (result.walletEntry) void mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      if (result.discountRecord) await mirrorInvoiceDiscountToPostgres(result.discountRecord);
+      if (result.walletEntry) await mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      {
+        const postStore = loadStore();
+        await mirrorSaleToPostgres(result.sale, result.saleItems);
+        const touchedIds = new Set(result.saleItems.map((it) => it.Product_ID));
+        const touchedProds = postStore.PRODUCTS.filter((p) => touchedIds.has(p.Product_ID));
+        if (touchedProds.length > 0) await syncProductsToPostgres(touchedProds, postStore.PRICING_VERSION, postStore.LAST_PRICE_UPDATED_AT);
+        for (const sr of postStore.BATTERY_SERIALS.filter((b) => b.Sale_ID === result.sale.Sale_ID)) {
+          await mirrorBatterySerialToPostgres(sr);
+        }
+        const movs = postStore.STOCK_MOVEMENTS.filter((m) => m.Reference_ID === result.sale.Sale_ID);
+        if (movs.length > 0) await mirrorStockMovementsToPostgres(movs);
+        logErpAuditEvent({
+          eventType: 'SALE_CREATED',
+          user: req.user,
+          ip: String(req.ip || ''),
+          endpoint: req.path,
+          recordId: result.sale.Sale_ID,
+          newValues: { Invoice_No: result.sale.Invoice_No, Total_Amount: result.sale.Total_Amount, Status: result.sale.Status },
+        });
+      }
       res.json({
         ok: true,
         sale: result.sale,
@@ -14105,6 +17413,69 @@ async function startServer() {
     }
   });
 
+  app.put('/api/owner/sales/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const result = await withStoreTransaction((store) =>
+        executeEditSaleTransaction(store, String(req.params.id || ''), {
+          items,
+          buyerType: req.body?.buyerType ? String(req.body.buyerType) : undefined,
+          buyerName: req.body?.buyerName !== undefined ? String(req.body.buyerName) : undefined,
+          buyerUserId: req.body?.buyerUserId !== undefined ? String(req.body.buyerUserId) : undefined,
+          buyerPhone: req.body?.buyerPhone !== undefined ? String(req.body.buyerPhone) : undefined,
+          paymentMode: req.body?.paymentMode ? String(req.body.paymentMode) : undefined,
+          creditStatus:
+            req.body?.creditStatus === 'PAID' || req.body?.creditStatus === 'PENDING'
+              ? req.body.creditStatus
+              : undefined,
+          invoiceNo: req.body?.invoiceNo !== undefined ? String(req.body.invoiceNo) : undefined,
+          saleDate: req.body?.saleDate !== undefined ? String(req.body.saleDate) : undefined,
+          manualDiscountAmount:
+            req.body?.manualDiscountAmount !== undefined ? Number(req.body.manualDiscountAmount) : undefined,
+          gstEnabled: req.body?.gstEnabled !== undefined ? Boolean(req.body.gstEnabled) : undefined,
+          gstRate: req.body?.gstRate !== undefined ? Number(req.body.gstRate) : undefined,
+          walletRedeemAmount:
+            req.body?.walletRedeemAmount !== undefined ? Number(req.body.walletRedeemAmount) : undefined,
+          performedBy: req.user?.username || 'owner',
+        })
+      );
+      if (result.discountRecord) await mirrorInvoiceDiscountToPostgres(result.discountRecord);
+      if (result.walletEntry) await mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      {
+        const postStore = loadStore();
+        await mirrorSaleToPostgres(result.sale, result.saleItems);
+        const touchedIds = new Set(result.saleItems.map((it) => it.Product_ID));
+        const touchedProds = postStore.PRODUCTS.filter((p) => touchedIds.has(p.Product_ID));
+        if (touchedProds.length > 0) await syncProductsToPostgres(touchedProds);
+        logErpAuditEvent({
+          eventType: 'SALE_UPDATED',
+          user: req.user,
+          ip: String(req.ip || ''),
+          endpoint: req.path,
+          recordId: result.sale.Sale_ID,
+          newValues: { Invoice_No: result.sale.Invoice_No, Total_Amount: result.sale.Total_Amount },
+        });
+      }
+      res.json({
+        ok: true,
+        sale: result.sale,
+        saleItems: result.saleItems,
+        ...(result.discountRecord ? { discountRecord: result.discountRecord } : {}),
+        ...(result.walletEntry ? { walletEntry: result.walletEntry } : {}),
+        ...(result.loyaltySummary ? { loyaltySummary: result.loyaltySummary } : {}),
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to update sale invoice.',
+      });
+    }
+  });
+
   app.post('/api/owner/sales/:saleId/finalize', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await withStoreTransaction((store) =>
@@ -14118,8 +17489,15 @@ async function startServer() {
           performedBy: req.user?.username || 'owner',
         })
       );
-      if (result.discountRecord) void mirrorInvoiceDiscountToPostgres(result.discountRecord);
-      if (result.walletEntry) void mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      if (result.discountRecord) await mirrorInvoiceDiscountToPostgres(result.discountRecord);
+      if (result.walletEntry) await mirrorRewardLedgerEntryToPostgres(result.walletEntry);
+      {
+        const postStore = loadStore();
+        await mirrorSaleToPostgres(result.sale, result.saleItems);
+        const touchedIds = new Set(result.saleItems.map((it) => it.Product_ID));
+        const touchedProds = postStore.PRODUCTS.filter((p) => touchedIds.has(p.Product_ID));
+        if (touchedProds.length > 0) await syncProductsToPostgres(touchedProds);
+      }
       res.json({
         ok: true,
         sale: result.sale,
@@ -14149,8 +17527,16 @@ async function startServer() {
         const revLedger = (store.MECHANIC_REWARD_LEDGER || []).find((e) => e.idempotencyKey === `WREV:${saleId}`);
         return { result: resTx, reversedDiscount: revDisc, reversalLedger: revLedger };
       });
-      if (reversedDiscount) void mirrorInvoiceDiscountToPostgres(reversedDiscount);
-      if (reversalLedger) void mirrorRewardLedgerEntryToPostgres(reversalLedger);
+      if (reversedDiscount) await mirrorInvoiceDiscountToPostgres(reversedDiscount);
+      if (reversalLedger) await mirrorRewardLedgerEntryToPostgres(reversalLedger);
+      {
+        const postStore = loadStore();
+        const items = postStore.SALE_ITEMS.filter((it) => it.Sale_ID === result.sale.Sale_ID);
+        await mirrorSaleToPostgres(result.sale, items);
+        const touchedIds = new Set(items.map((it) => it.Product_ID));
+        const touchedProds = postStore.PRODUCTS.filter((p) => touchedIds.has(p.Product_ID));
+        if (touchedProds.length > 0) await syncProductsToPostgres(touchedProds);
+      }
       res.json({
         ok: true,
         sale: result.sale,
@@ -14168,7 +17554,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/owner/sales/:saleId/settle', requireAuth(['OWNER']), async (req, res) => {
+  app.patch('/api/owner/sales/:saleId/settle', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     try {
       const updatedSale = await withStoreTransaction((store) => {
         const sale = store.SALES.find((s) => s.Sale_ID === req.params.saleId);
@@ -14198,6 +17584,17 @@ async function startServer() {
         }
         return sale;
       });
+      const postStore = loadStore();
+      const items = postStore.SALE_ITEMS.filter((it) => it.Sale_ID === updatedSale.Sale_ID);
+      await mirrorSaleToPostgres(updatedSale, items);
+      logErpAuditEvent({
+        eventType: 'SALE_CREDIT_SETTLED',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: updatedSale.Sale_ID,
+        newValues: { Credit_Status: updatedSale.Credit_Status, Credit_Settled_Mode: updatedSale.Credit_Settled_Mode },
+      });
       res.json({ ok: true, sale: updatedSale });
     } catch (err) {
       if (err instanceof TransactionError) {
@@ -14214,15 +17611,53 @@ async function startServer() {
   app.delete('/api/owner/sales/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
     try {
       const saleId = String(req.params.id || '');
+      const actor = req.user?.username || 'owner';
+      const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+      const preStore = loadStore();
+      const preSale = preStore.SALES.find((s) => s.Sale_ID === saleId);
+      const preItems = preStore.SALE_ITEMS.filter((it) => it.Sale_ID === saleId);
+
       const { result, reversedDiscount, reversalLedger } = await withStoreTransaction((store) => {
-        const resTx = executeDeleteSaleTransaction(store, saleId, req.user?.username || 'owner');
+        const resTx = executeDeleteSaleTransaction(store, saleId, actor);
         const revDisc = (store.MECHANIC_INVOICE_DISCOUNTS || []).find((d) => d.saleId === saleId);
         const revLedger = (store.MECHANIC_REWARD_LEDGER || []).find((e) => e.idempotencyKey === `WREV:${saleId}`);
+        if (preSale) {
+          archiveToRecycleBin(store, {
+            entityType: 'SALE',
+            id: preSale.Sale_ID,
+            label: `${preSale.Invoice_No} · ${preSale.Buyer_Name || 'Customer'}`,
+            sublabel: `${preSale.Payment_Mode} · ${preSale.Status || 'FINALIZED'}`,
+            deletedAt: new Date().toISOString(),
+            deletedBy: actor,
+            deletionReason: reason,
+            amount: Number(preSale.Total_Amount || 0),
+            hasLinkedHistory: false,
+            linkedSummary: [],
+            snapshot: { sale: preSale, items: preItems },
+          });
+        }
         return { result: resTx, reversedDiscount: revDisc, reversalLedger: revLedger };
       });
-      if (reversedDiscount) void mirrorInvoiceDiscountToPostgres(reversedDiscount);
-      if (reversalLedger) void mirrorRewardLedgerEntryToPostgres(reversalLedger);
-      res.json({ ok: true, restoredSerialCount: result.restoredSerialCount });
+      if (reversedDiscount) await mirrorInvoiceDiscountToPostgres(reversedDiscount);
+      if (reversalLedger) await mirrorRewardLedgerEntryToPostgres(reversalLedger);
+      {
+        const postStore = loadStore();
+        const touchedIds = new Set(preItems.map((it) => it.Product_ID));
+        const touchedProds = postStore.PRODUCTS.filter((p) => touchedIds.has(p.Product_ID));
+        if (touchedProds.length > 0) await syncProductsToPostgres(touchedProds);
+      }
+      await softDeleteEntityInPostgres('SALE', saleId, actor, reason);
+      logErpAuditEvent({
+        eventType: 'SALE_SOFT_DELETED',
+        severity: 'WARN',
+        user: req.user,
+        ip: String(req.ip || ''),
+        endpoint: req.path,
+        recordId: saleId,
+        previousValues: preSale ? { Invoice_No: preSale.Invoice_No, Total_Amount: preSale.Total_Amount } : undefined,
+        extra: { reason },
+      });
+      res.json({ ok: true, softDeleted: true, restoredSerialCount: result.restoredSerialCount });
     } catch (err) {
       if (err instanceof TransactionError) {
         res.status(err.status).json({ ok: false, error: err.message });
@@ -14354,6 +17789,7 @@ async function startServer() {
             performedBy: req.user?.username || 'owner',
           })
         );
+        void mirrorBatterySerialToPostgres(updated);
         const warranty = resolveWarrantyStatus(updated.Warranty_Expiry_Date, updated.Stock_Status);
         res.json({
           ok: true,
@@ -14415,7 +17851,7 @@ async function startServer() {
 
   app.get('/api/owner/users', requireAuth(['OWNER']), (_req, res) => {
     const store = loadStore();
-    const safeUsers = store.USERS.map((u) => ({
+    const safeUsers = store.USERS.filter((u) => !u.Is_Deleted).map((u) => ({
       User_ID: u.User_ID,
       Username: u.Username,
       Full_Name: u.Full_Name,
@@ -14510,8 +17946,9 @@ async function startServer() {
     };
     store.USERS.push(newUser);
     saveStore(store);
+    await upsertUserFullToPostgres(newUser);
     if (role === 'STAFF' && assignedStaffCode) {
-      void mirrorStaffUserToPostgres({
+      await mirrorStaffUserToPostgres({
         User_ID: newUser.User_ID,
         Staff_Code: assignedStaffCode,
         Username: newUser.Username,
@@ -14573,7 +18010,7 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/owner/users/:id', requireAuth(['OWNER']), (req, res) => {
+  app.patch('/api/owner/users/:id', requireAuth(['OWNER']), async (req, res) => {
     const store = loadStore();
     const user = store.USERS.find((u) => u.User_ID === req.params.id);
     if (!user) {
@@ -14581,18 +18018,248 @@ async function startServer() {
       return;
     }
     if (user.Role === 'OWNER') {
-      res.status(400).json({ ok: false, error: 'Owner account cannot be deactivated.' });
+      res.status(400).json({ ok: false, error: 'Owner account cannot be modified here.' });
       return;
     }
-    user.Active = Boolean(req.body?.active);
+
+    if (req.body?.fullName !== undefined) {
+      const nextName = String(req.body.fullName || '').trim();
+      if (!nextName) {
+        res.status(400).json({ ok: false, error: 'Full name cannot be empty.' });
+        return;
+      }
+      user.Full_Name = nextName.slice(0, 120);
+    }
+
+    if (req.body?.phone !== undefined) {
+      const rawPhone = String(req.body.phone || '').trim();
+      if (rawPhone) {
+        const normPhone = normalizeIndianMobile(rawPhone);
+        if (!normPhone) {
+          res.status(400).json({ ok: false, error: 'Enter a valid 10-digit mobile number.' });
+          return;
+        }
+        const dup = store.USERS.find(
+          (u) =>
+            u.User_ID !== user.User_ID &&
+            u.Role === user.Role &&
+            u.Phone &&
+            normalizeIndianMobile(u.Phone) === normPhone
+        );
+        if (dup) {
+          res.status(409).json({ ok: false, error: `Mobile number ${normPhone} is already registered to ${dup.Full_Name}.` });
+          return;
+        }
+        user.Phone = normPhone;
+      } else {
+        user.Phone = '';
+      }
+    }
+
+    if (req.body?.vehicleModel !== undefined) {
+      user.Vehicle_Model = String(req.body.vehicleModel || '').trim().slice(0, 120) || undefined;
+    }
+    if (req.body?.email !== undefined) {
+      const emailCheck = sanitizeOptionalEmail(req.body.email);
+      if (!emailCheck.ok) {
+        res.status(400).json({ ok: false, error: emailCheck.error });
+        return;
+      }
+      user.Email = emailCheck.email || undefined;
+    }
+    if (req.body?.address !== undefined) {
+      user.Address = sanitizeOptionalAddress(req.body.address) || undefined;
+    }
+
+    if (typeof req.body?.active === 'boolean') {
+      user.Active = req.body.active;
+      if (!user.Active) {
+        user.Session_Version = (user.Session_Version || 0) + 1;
+      }
+    }
+
+    let passwordReset = false;
+    if (req.body?.password !== undefined && String(req.body.password).length > 0) {
+      const nextPwd = String(req.body.password);
+      if (nextPwd.length < 4) {
+        res.status(400).json({ ok: false, error: 'New password must be at least 4 characters.' });
+        return;
+      }
+      const newSalt = crypto.randomBytes(16).toString('hex');
+      user.Salt = newSalt;
+      user.Password_Hash = hashPassword(nextPwd, newSalt);
+      user.Password_Changed_At = new Date().toISOString();
+      user.Session_Version = (user.Session_Version || 0) + 1;
+      passwordReset = true;
+    }
+
     user.Updated_At = new Date().toISOString();
     saveStore(store);
     if (user.Role === 'STAFF') {
-      void updateStaffUserStatusInPostgres(user.User_ID, user.Active);
+      await mirrorStaffUserToPostgres({
+        User_ID: user.User_ID,
+        Staff_Code: user.Staff_Code || '',
+        Username: user.Username,
+        Full_Name: user.Full_Name,
+        Phone: user.Phone,
+        Email: user.Email,
+        Address: user.Address,
+        Joining_Date: user.Joining_Date,
+        Designation: user.Designation,
+        Password_Hash: user.Password_Hash,
+        Salt: user.Salt,
+        Active: user.Active,
+        Last_Login_At: user.Last_Login_At,
+        Updated_By: user.Updated_By,
+      });
     } else {
-      void mirrorCustomerUserToPostgres(user);
+      await mirrorCustomerUserToPostgres(user);
     }
-    res.json({ ok: true });
+    await upsertUserFullToPostgres(user);
+    res.json({
+      ok: true,
+      passwordReset,
+      user: {
+        User_ID: user.User_ID,
+        Username: user.Username,
+        Full_Name: user.Full_Name,
+        Phone: user.Phone,
+        Role: user.Role,
+        Customer_Code: user.Customer_Code,
+        Vehicle_Model: user.Vehicle_Model,
+        Email: user.Email,
+        Address: user.Address,
+        Active: user.Active,
+        Created_At: user.Created_At,
+        Updated_At: user.Updated_At,
+      },
+    });
+  });
+
+  app.delete('/api/owner/users/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const userId = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
+    const actor = req.user?.username || 'OWNER';
+    const store = loadStore();
+    const target = store.USERS.find((u) => u.User_ID === userId && !u.Is_Deleted);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    if (target.Role === 'OWNER') {
+      res.status(400).json({ ok: false, error: 'Owner account cannot be deleted.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    target.Is_Deleted = true;
+    target.Active = false;
+    target.Deleted_At = nowIso;
+    target.Deleted_By = actor;
+    target.Deletion_Reason = reason;
+    target.Session_Version = (target.Session_Version || 0) + 1;
+    archiveToRecycleBin(store, {
+      entityType: 'USER',
+      id: target.User_ID,
+      label: `${target.Full_Name} (${target.Username})`,
+      sublabel: `${target.Role} · ${target.Phone || ''}`,
+      deletedAt: nowIso,
+      deletedBy: actor,
+      deletionReason: reason,
+      hasLinkedHistory: false,
+      linkedSummary: [],
+      snapshot: { ...target } as unknown as Record<string, unknown>,
+    });
+    saveStore(store);
+    await softDeleteEntityInPostgres('USER', target.User_ID, actor, reason);
+    logErpAuditEvent({
+      eventType: 'USER_SOFT_DELETED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: target.User_ID,
+      previousValues: { Username: target.Username, Role: target.Role },
+      extra: { reason },
+    });
+    res.json({ ok: true, softDeleted: true, deletedUserId: target.User_ID });
+  });
+
+  app.get('/api/owner/users/:id/history', requireAuth(['OWNER']), (req, res) => {
+    const store = loadStore();
+    const user = store.USERS.find((u) => u.User_ID === req.params.id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const normPhone = user.Phone ? normalizeIndianMobile(user.Phone) : '';
+    const invoices = store.SALES
+      .filter((s) => {
+        if (!isFinalizedSale(s)) return false;
+        if (s.Buyer_User_ID === user.User_ID) return true;
+        if (user.Role === 'MECHANIC' && s.Buyer_Type === 'MECHANIC' && normPhone && s.Buyer_Phone && normalizeIndianMobile(s.Buyer_Phone) === normPhone) {
+          return true;
+        }
+        if (user.Role === 'CUSTOMER' && s.Buyer_Type === 'CUSTOMER' && normPhone && s.Buyer_Phone && normalizeIndianMobile(s.Buyer_Phone) === normPhone) {
+          return true;
+        }
+        return false;
+      })
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)))
+      .map((s) => ({
+        saleId: s.Sale_ID,
+        invoiceNo: s.Invoice_No,
+        date: s.Date,
+        paymentMode: s.Payment_Mode,
+        creditStatus: s.Credit_Status,
+        subtotal: s.Subtotal,
+        gstAmount: s.Gst_Amount || 0,
+        invoiceDiscountAmount: s.Invoice_Discount_Amount || 0,
+        totalAmount: s.Total_Amount,
+        pointsEarned: s.Points_Earned || 0,
+        items: store.SALE_ITEMS
+          .filter((it) => it.Sale_ID === s.Sale_ID)
+          .map((it) => ({
+            productId: it.Product_ID,
+            productName: it.Product_Name,
+            sku: it.SKU,
+            quantity: it.Quantity,
+            unitPrice: it.Unit_Price,
+            lineTotal: it.Line_Total,
+          })),
+      }));
+
+    const totalSpend = roundCurrency(invoices.reduce((acc, inv) => acc + Number(inv.totalAmount || 0), 0), 2);
+    const totalPoints = invoices.reduce((acc, inv) => acc + Number(inv.pointsEarned || 0), 0);
+    const wallet = user.Role === 'MECHANIC' ? computeMechanicWalletSnapshot(store, user.User_ID) : null;
+    const rewardLedger = user.Role === 'MECHANIC'
+      ? (store.MECHANIC_REWARD_LEDGER || [])
+          .filter((e) => e.mechanicUserId === user.User_ID)
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+          .slice(0, 50)
+      : [];
+
+    res.json({
+      ok: true,
+      user: {
+        User_ID: user.User_ID,
+        Username: user.Username,
+        Full_Name: user.Full_Name,
+        Phone: user.Phone,
+        Role: user.Role,
+        Customer_Code: user.Customer_Code,
+        Vehicle_Model: user.Vehicle_Model,
+        Active: user.Active,
+      },
+      summary: {
+        invoicesCount: invoices.length,
+        totalSpend,
+        totalPoints,
+        rewardValueInr: roundCurrency(totalPoints * Number(store.SETTINGS.pointValueInr ?? 1), 2),
+      },
+      wallet,
+      rewardLedger,
+      invoices,
+    });
   });
 
   /* ---------- STAFF MANAGEMENT, REPORTS, INCENTIVES & DEDICATED STAFF PORTAL ---------- */
@@ -14642,7 +18309,8 @@ async function startServer() {
     const pgStaff = await listStaffUsersFromPostgres();
     let changed = false;
     for (const row of pgStaff) {
-      if (!store.USERS.some((u) => u.User_ID === row.userId)) {
+      const existing = store.USERS.find((u) => u.User_ID === row.userId);
+      if (!existing) {
         store.USERS.push({
           User_ID: row.userId,
           Staff_Code: row.staffCode || undefined,
@@ -14663,6 +18331,16 @@ async function startServer() {
           Updated_At: row.updatedAt ? row.updatedAt.toISOString() : undefined,
         });
         changed = true;
+      } else if (existing.Role === 'STAFF') {
+        if (!existing.Staff_Code && row.staffCode) {
+          existing.Staff_Code = row.staffCode;
+          changed = true;
+        }
+        if ((!existing.Password_Hash || !existing.Salt) && row.passwordHash && row.salt) {
+          existing.Password_Hash = row.passwordHash;
+          existing.Salt = row.salt;
+          changed = true;
+        }
       }
     }
     if (changed) {
@@ -14882,7 +18560,9 @@ async function startServer() {
         invoicesCount: stats.invoicesCount,
         totalSales: stats.totalSales,
       },
-      orders: [...stats.ordersForStaff].sort((a, b) => String(b.Date).localeCompare(String(a.Date))),
+      orders: normalizeCanonicalOrderList(stats.ordersForStaff).sort((a, b) =>
+        String(b.Date).localeCompare(String(a.Date))
+      ),
       sales: [...stats.salesForStaff].sort((a, b) => String(b.Date).localeCompare(String(a.Date))),
       incentives: payouts,
     });
@@ -14984,6 +18664,9 @@ async function startServer() {
           throw new TransactionError(404, 'Staff account not found.');
         }
         staff.Active = active;
+        if (!active) {
+          staff.Session_Version = Number(staff.Session_Version || 1) + 1;
+        }
         staff.Updated_At = new Date().toISOString();
         staff.Updated_By = req.user?.username || 'owner';
         return staff;
@@ -15035,7 +18718,9 @@ async function startServer() {
         const salt = crypto.randomBytes(16).toString('hex');
         staff.Salt = salt;
         staff.Password_Hash = hashPassword(newPassword, salt);
-        staff.Updated_At = new Date().toISOString();
+        staff.Password_Changed_At = new Date().toISOString();
+        staff.Session_Version = Number(staff.Session_Version || 1) + 1;
+        staff.Updated_At = staff.Password_Changed_At;
         staff.Updated_By = req.user?.username || 'owner';
         return staff;
       });
@@ -15257,52 +18942,96 @@ async function startServer() {
 
   /* ---------- DEDICATED STAFF PORTAL ENDPOINTS ---------- */
 
-  // Public Staff Login: accepts Username or 10-digit Mobile + Password (STRICTLY Role === 'STAFF')
-  app.post('/api/staff/login', async (req, res) => {
+  // Public Staff Login: accepts Username, Staff ID (KMS-ST-XXX), or 10-digit Mobile + Password (STRICTLY Role === 'STAFF')
+  const handleDedicatedStaffLogin = async (req: Request, res: Response) => {
     if (!isAllowedCookieOrigin(req)) {
       res.status(403).json({ ok: false, error: 'Cross-origin login request blocked.' });
       return;
     }
-    const rawIdentifier = cleanAuthInput(req.body?.username || req.body?.identifier);
+    const rawIdentifier = cleanAuthInput(
+      req.body?.username ??
+        req.body?.identifier ??
+        req.body?.staffId ??
+        req.body?.staffCode ??
+        req.body?.mobile ??
+        req.body?.phone ??
+        req.body?.loginId
+    );
     const password = String(req.body?.password ?? '');
+    const identifierKind: 'username' | 'phone' | 'unknown' = isAuthPhoneInput(rawIdentifier)
+      ? 'phone'
+      : rawIdentifier
+        ? 'username'
+        : 'unknown';
+
     if (!rawIdentifier || !password) {
-      res.status(400).json({ ok: false, error: 'Username (or 10-digit mobile number) and password are required.' });
+      logServerAuthDiagnostic('warn', {
+        endpoint: req.path || '/api/staff/login',
+        outcome: 'REJECTED',
+        reasonCode: 'MISSING_CREDENTIALS',
+        credentialSource: 'NONE',
+        expectedRole: 'STAFF',
+        identifierKind,
+      });
+      res.status(400).json({
+        ok: false,
+        error: 'Username, Staff ID, or 10-digit mobile number and password are required.',
+      });
       return;
     }
 
     const store = loadStore();
-    await syncMissingStaffFromPostgres(store);
+    await syncMissingStaffFromPostgres(store).catch(() => store.USERS.filter((u) => u.Role === 'STAFF'));
 
     const matching = store.USERS.filter(
       (u) => u.Role === 'STAFF' && matchesAuthIdentifier(u, rawIdentifier)
     );
     let verifiedStaff: UserRecord | undefined;
+    let verifiedInactiveStaff: UserRecord | undefined;
+
     if (matching.length === 0) {
       verifyPassword(password, DUMMY_PASSWORD_SALT, DUMMY_PASSWORD_HASH);
     } else {
       for (const candidate of matching) {
         if (verifyPassword(password, candidate.Salt, candidate.Password_Hash)) {
-          verifiedStaff = candidate;
-          break;
+          if (candidate.Active) {
+            verifiedStaff = candidate;
+            break;
+          }
+          if (!verifiedInactiveStaff) {
+            verifiedInactiveStaff = candidate;
+          }
         }
+      }
+      if (!verifiedStaff && verifiedInactiveStaff) {
+        verifiedStaff = verifiedInactiveStaff;
       }
     }
 
     if (!verifiedStaff) {
-      void recordSecurityAuditLog({
-        logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-        eventType: 'STAFF_LOGIN_FAILED',
-        severity: 'WARN',
-        ipAddress: String(req.ip || ''),
-        endpoint: '/api/staff/login',
-        outcome: 'FAILED',
+      logServerAuthDiagnostic('warn', {
+        endpoint: req.path || '/api/staff/login',
+        outcome: 'REJECTED',
         reasonCode: 'INVALID_CREDENTIALS',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'STAFF',
+        identifierKind,
+        localCandidates: matching.length,
       });
       res.status(401).json({ ok: false, error: 'Invalid Staff credentials.' });
       return;
     }
 
     if (!verifiedStaff.Active) {
+      logServerAuthDiagnostic('warn', {
+        endpoint: req.path || '/api/staff/login',
+        outcome: 'REJECTED',
+        reasonCode: 'STAFF_INACTIVE',
+        credentialSource: 'LOCAL_STORE',
+        expectedRole: 'STAFF',
+        identifierKind,
+        localCandidates: matching.length,
+      });
       res.status(403).json({
         ok: false,
         error: 'Your Staff account has been deactivated. Please contact the Owner.',
@@ -15310,8 +19039,24 @@ async function startServer() {
       return;
     }
 
-    verifiedStaff.Last_Login_At = new Date().toISOString();
-    saveStore(store);
+    const lastLoginAt = new Date().toISOString();
+    try {
+      const updated = await withStoreTransaction((txStore) => {
+        const target = txStore.USERS.find((u) => u.User_ID === verifiedStaff!.User_ID && u.Role === 'STAFF');
+        if (target) {
+          target.Last_Login_At = lastLoginAt;
+          return target;
+        }
+        return null;
+      });
+      if (updated) {
+        verifiedStaff = updated;
+      }
+    } catch {
+      verifiedStaff.Last_Login_At = lastLoginAt;
+      saveStore(store);
+    }
+
     void mirrorStaffUserToPostgres({
       User_ID: verifiedStaff.User_ID,
       Staff_Code: verifiedStaff.Staff_Code || '',
@@ -15341,10 +19086,21 @@ async function startServer() {
       fullName: verifiedStaff.Full_Name,
       role: 'STAFF',
       staffCode: verifiedStaff.Staff_Code,
+      sessionVersion: Number(verifiedStaff.Session_Version || 1),
       exp: Date.now() + SESSION_TTL_MS,
     };
     const token = signToken(payload);
     setSessionCookie(req, res, token);
+
+    logServerAuthDiagnostic('info', {
+      endpoint: req.path || '/api/staff/login',
+      outcome: 'SUCCESS',
+      reasonCode: 'OK',
+      credentialSource: 'LOCAL_STORE',
+      expectedRole: 'STAFF',
+      identifierKind,
+      localCandidates: matching.length,
+    });
 
     res.json({
       ok: true,
@@ -15358,7 +19114,12 @@ async function startServer() {
         staffCode: verifiedStaff.Staff_Code || '',
       },
     });
-  });
+  };
+
+  app.post('/api/staff/login', handleDedicatedStaffLogin);
+  app.post('/api/staff/auth/login', handleDedicatedStaffLogin);
+  app.post('/api/auth/staff/login', handleDedicatedStaffLogin);
+  app.post('/api/auth/staff-login', handleDedicatedStaffLogin);
 
   app.get('/api/staff/me', requireAuth(['STAFF']), (req: AuthenticatedRequest, res) => {
     const store = loadStore();
@@ -15587,12 +19348,14 @@ async function startServer() {
       to: req.query.to ? String(req.query.to) : undefined,
     };
     const hasDate = Boolean(dateOpts.preset || dateOpts.date || dateOpts.month || dateOpts.from || dateOpts.to);
-    const list = store.ORDERS.filter((o) => {
-      if (!isStaffResponsibleForOrder(o, { User_ID: req.user!.userId })) return false;
-      if (statusFilter && statusFilter !== 'ALL' && o.Status !== statusFilter) return false;
-      if (hasDate && !matchesDateRangeFilter(o.Date, dateOpts)) return false;
-      return true;
-    }).sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+    const list = normalizeCanonicalOrderList(store.ORDERS)
+      .filter((o) => {
+        if (!isStaffResponsibleForOrder(o, { User_ID: req.user!.userId })) return false;
+        if (statusFilter && statusFilter !== 'ALL' && o.Status !== statusFilter) return false;
+        if (hasDate && !matchesDateRangeFilter(o.Date, dateOpts)) return false;
+        return true;
+      })
+      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
     res.json({ ok: true, orders: list });
   });
 
@@ -15713,8 +19476,9 @@ async function startServer() {
         return order;
       });
 
-      void mirrorOrderToPostgres(createdOrder);
-      res.status(201).json({ ok: true, order: createdOrder });
+      const canonicalCreated = normalizeCanonicalOrderRecord(createdOrder) || createdOrder;
+      await mirrorOrderToPostgres(canonicalCreated);
+      res.status(201).json({ ok: true, order: canonicalCreated });
     } catch (err) {
       if (err instanceof TransactionError) {
         res.status(err.status).json({ ok: false, error: err.message });
@@ -15736,7 +19500,7 @@ async function startServer() {
     }
     try {
       const updated = await withStoreTransaction((store) => {
-        const order = store.ORDERS.find((o) => o.Order_ID === orderId || o.Order_No === orderId);
+        const order = store.ORDERS.find((o) => o && (o.Order_ID === orderId || o.Order_No === orderId));
         if (!order) {
           throw new TransactionError(404, 'Order not found.');
         }
@@ -15756,9 +19520,9 @@ async function startServer() {
         }
         order.Status = nextStatus;
         order.Updated_At = new Date().toISOString();
-        return order;
+        return normalizeCanonicalOrderRecord(order) || order;
       });
-      void mirrorOrderToPostgres(updated);
+      await mirrorOrderToPostgres(updated);
       res.json({ ok: true, order: updated });
     } catch (err) {
       if (err instanceof TransactionError) {
@@ -15896,14 +19660,24 @@ async function startServer() {
         if (idempotencyKey) {
           saleTx.sale.Idempotency_Key = idempotencyKey;
         }
-        return saleTx;
+        const linkedOrder = orderId
+          ? store.ORDERS.find((o) => o && (o.Order_ID === orderId || o.Order_No === orderId))
+          : undefined;
+        if (linkedOrder) {
+          linkedOrder.Updated_At = new Date().toISOString();
+        }
+        return { saleTx, linkedOrder: linkedOrder ? normalizeCanonicalOrderRecord(linkedOrder) : undefined };
       });
 
-      void mirrorSaleToPostgres(txResult.sale, txResult.saleItems);
+      await mirrorSaleToPostgres(txResult.saleTx.sale, txResult.saleTx.saleItems);
+      if (txResult.linkedOrder) {
+        await mirrorOrderToPostgres(txResult.linkedOrder);
+      }
       res.status(201).json({
         ok: true,
-        sale: toSafeStaffSale(txResult.sale),
-        saleItems: txResult.saleItems,
+        sale: toSafeStaffSale(txResult.saleTx.sale),
+        saleItems: txResult.saleTx.saleItems,
+        ...(txResult.linkedOrder ? { convertedOrder: txResult.linkedOrder } : {}),
       });
     } catch (err) {
       if (err instanceof TransactionError) {
@@ -16301,9 +20075,9 @@ async function startServer() {
           })),
       }));
 
-    const orderRequests = (store.ORDERS || [])
-      .filter((o) => {
-        if (o.Buyer_Type !== 'CUSTOMER') return false;
+    const orderRequests = normalizeCanonicalOrderList(
+      (store.ORDERS || []).filter((o) => {
+        if (!o || o.Buyer_Type !== 'CUSTOMER') return false;
         if (o.Buyer_User_ID === user.User_ID) return true;
         if (uCodeUpper && o.Customer_Code && String(o.Customer_Code).trim().toUpperCase() === uCodeUpper) {
           return true;
@@ -16311,7 +20085,7 @@ async function startServer() {
         if (normPhone && o.Contact_Phone && normalizeIndianMobile(o.Contact_Phone) === normPhone) return true;
         return false;
       })
-      .sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+    ).sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
 
     const notifications = allNotifs
       .filter((n) => matchesCustomerNotification(n, user))
@@ -16332,6 +20106,94 @@ async function startServer() {
       notifications,
       verificationAudit,
     });
+  });
+
+  app.patch('/api/owner/customers/:id', requireAuth(['OWNER']), async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    try {
+      const storeSnapshot = loadStore();
+      const unified = await getUnifiedCustomers(storeSnapshot);
+      const targetCustomer = findUnifiedCustomerByIdentifier(unified, id);
+      if (!targetCustomer) {
+        res.status(404).json({ ok: false, error: 'Customer not found.' });
+        return;
+      }
+
+      const nextName = req.body?.fullName !== undefined ? String(req.body.fullName || '').trim() : undefined;
+      if (nextName !== undefined && !nextName) {
+        res.status(400).json({ ok: false, error: 'Customer full name cannot be empty.' });
+        return;
+      }
+
+      let nextPhone: string | undefined;
+      if (req.body?.phone !== undefined) {
+        const rawPhone = String(req.body.phone || '').trim();
+        const norm = normalizeIndianMobile(rawPhone);
+        if (!norm) {
+          res.status(400).json({ ok: false, error: 'Enter a valid 10-digit Indian mobile number.' });
+          return;
+        }
+        const dup = unified.find(
+          (c) => c.User_ID !== targetCustomer.User_ID && c.Phone && normalizeIndianMobile(c.Phone) === norm
+        );
+        if (dup) {
+          res.status(409).json({
+            ok: false,
+            error: `Mobile number ${norm} is already linked to customer ${dup.Full_Name} (${dup.Customer_Code || dup.Username}).`,
+          });
+          return;
+        }
+        nextPhone = norm;
+      }
+
+      let nextEmail: string | undefined;
+      if (req.body?.email !== undefined) {
+        const emailCheck = sanitizeOptionalEmail(req.body.email);
+        if (!emailCheck.ok) {
+          res.status(400).json({ ok: false, error: emailCheck.error });
+          return;
+        }
+        nextEmail = emailCheck.email;
+      }
+      const nextAddress = req.body?.address !== undefined ? sanitizeOptionalAddress(req.body.address) : undefined;
+      const nextVehicleModel =
+        req.body?.vehicleModel !== undefined ? String(req.body.vehicleModel || '').trim().slice(0, 120) : undefined;
+
+      const updatedUser = await withStoreTransaction((store) => {
+        let localUser = findUnifiedCustomerByIdentifier(
+          store.USERS.filter((u) => u.Role === 'CUSTOMER'),
+          targetCustomer.User_ID
+        );
+        if (!localUser) {
+          localUser = {
+            ...targetCustomer,
+            Password_Hash: targetCustomer.Password_Hash || '',
+            Salt: targetCustomer.Salt || '',
+            Role: 'CUSTOMER',
+          };
+          store.USERS.push(localUser);
+        }
+        if (nextName !== undefined) localUser.Full_Name = nextName.slice(0, 120);
+        if (nextPhone !== undefined) localUser.Phone = nextPhone;
+        if (nextEmail !== undefined) localUser.Email = nextEmail || undefined;
+        if (nextAddress !== undefined) localUser.Address = nextAddress || undefined;
+        if (nextVehicleModel !== undefined) localUser.Vehicle_Model = nextVehicleModel || undefined;
+        localUser.Updated_At = new Date().toISOString();
+        return { ...localUser };
+      });
+
+      await mirrorCustomerUserToPostgres(updatedUser);
+      res.json({
+        ok: true,
+        customer: buildOwnerCustomerSummary(loadStore(), updatedUser),
+      });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update customer profile.' });
+    }
   });
 
   app.patch('/api/owner/customers/:id/status', requireAuth(['OWNER']), async (req, res) => {
@@ -16419,10 +20281,15 @@ async function startServer() {
           user.Salt = crypto.randomBytes(16).toString('hex');
         }
         const recoveryCode = String(crypto.randomInt(100000, 1000000));
+        const resetSalt = crypto.randomBytes(16).toString('hex');
         const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
-        user.Password_Reset_Token_Hash = hashPassword(recoveryCode, user.Salt);
+        user.Password_Reset_Salt = resetSalt;
+        user.Password_Reset_Token_Hash = hashPassword(recoveryCode, resetSalt);
         user.Password_Reset_Expires = expiresAt;
         user.Password_Reset_Attempts = 0;
+        user.Password_Reset_Issued_By = 'OWNER_ASSISTED';
+        user.Password_Reset_Verify_Token_Hash = undefined;
+        user.Password_Reset_Verify_Expires = undefined;
         user.Updated_At = new Date().toISOString();
         return {
           customerCode: user.Customer_Code || user.Username,
@@ -16512,6 +20379,18 @@ async function startServer() {
     if (saved.urlChanged) {
       invalidateAllAppsScriptCachesForUrlChange(saved.previousAppsScriptUrl || undefined);
     }
+
+    void upsertSettingsToPostgres({
+      appsScriptUrl: saved.settings.appsScriptUrl,
+      businessName: saved.settings.businessName,
+      subtitle: saved.settings.subtitle,
+      currency: saved.settings.currency,
+      customerPointsPer100: saved.settings.customerPointsPer100,
+      mechanicPointsPer100: saved.settings.mechanicPointsPer100,
+      pointValueInr: saved.settings.pointValueInr,
+      updatedAt: saved.settings.updatedAt,
+      settingsVersion: saved.settings.settingsVersion,
+    });
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -16850,6 +20729,9 @@ async function startServer() {
         if (store.VISITOR_EVENTS.length > 5000) {
           store.VISITOR_EVENTS = store.VISITOR_EVENTS.slice(-3000);
         }
+        return ev;
+      }).then((ev) => {
+        if (ev) void mirrorVisitorEventToPostgres(ev);
       });
       res.json({ ok: true });
     } catch {
@@ -17028,6 +20910,7 @@ async function startServer() {
           duplicate: false as const,
           leadId: lead.Lead_ID,
           unsubscribeToken: token,
+          lead,
         };
       });
 
@@ -17040,6 +20923,10 @@ async function startServer() {
             'This email address is already registered. Existing details and preferences were preserved and can only be updated by the subscriber through a verified link.',
         });
         return;
+      }
+
+      if (result.lead) {
+        void mirrorVisitorLeadToPostgres(result.lead);
       }
 
       const unsubscribeUrl = buildUnsubscribeUrl(req, result.unsubscribeToken);
@@ -17201,32 +21088,67 @@ async function startServer() {
   app.post('/api/public/enquiries', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      const cleanName = String(body.customerName || '').trim().slice(0, 120);
-      const cleanBusiness = String(body.businessName || '').trim().slice(0, 160);
-      const cleanEmail = String(body.email || '').trim().toLowerCase().slice(0, 160);
-      const cleanMobile = String(body.mobile || '').trim().slice(0, 24);
-      const cleanReq = String(body.requirement || '').trim().slice(0, 300);
-      const cleanMsg = String(body.message || '').trim().slice(0, 1500);
+      const cleanName = String(body.customerName ?? body.Customer_Name ?? '').trim().slice(0, 120);
+      const cleanBusiness = String(body.businessName ?? body.Business_Name ?? '').trim().slice(0, 160);
+      const cleanEmail = String(body.email ?? body.Email ?? '').trim().toLowerCase().slice(0, 160);
+      const cleanMobile = String(body.mobile ?? body.Mobile ?? '').trim().slice(0, 24);
+      const mobileDigits = cleanMobile.replace(/\D/g, '');
+      const cleanReq = String(body.requirement ?? body.Requirement ?? body.product ?? '').trim().slice(0, 300);
+      const cleanMsg = String(body.message ?? body.Message ?? '').trim().slice(0, 1500);
+      const idempotencyKey = String(body.idempotencyKey || '').trim().slice(0, 120);
 
       if (!cleanName || cleanName.length < 2) {
-        res.status(400).json({ ok: false, error: 'Customer Name is required.' });
+        res.status(400).json({ ok: false, error: 'Please enter customer name (minimum 2 characters).' });
         return;
       }
-      if (!LEAD_EMAIL_RE.test(cleanEmail)) {
-        res.status(400).json({ ok: false, error: 'A valid Email Address is required.' });
+      if (mobileDigits.length < 10 || mobileDigits.length > 15) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid 10-digit mobile number.' });
         return;
       }
-      if (cleanMobile.replace(/\D/g, '').length < 7) {
-        res.status(400).json({ ok: false, error: 'A valid Mobile Number is required.' });
+      if (cleanEmail && !LEAD_EMAIL_RE.test(cleanEmail)) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
         return;
       }
-      if (!cleanReq) {
-        res.status(400).json({ ok: false, error: 'Please specify the Product / Spare Parts Requirement.' });
+      if (!cleanReq || cleanReq.length < 2) {
+        res.status(400).json({ ok: false, error: 'Please enter the product or spare parts details.' });
+        return;
+      }
+      if (!cleanMsg || cleanMsg.length < 3) {
+        res.status(400).json({ ok: false, error: 'Please enter your enquiry message (minimum 3 characters).' });
         return;
       }
 
-      const enqId = await withStoreTransaction((store) => {
+      const createdEnq = await withStoreTransaction((store) => {
         if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) store.CUSTOMER_ENQUIRIES = [];
+
+        if (idempotencyKey) {
+          const dupKey = store.CUSTOMER_ENQUIRIES.find((e) => e && e.Idempotency_Key === idempotencyKey);
+          if (dupKey) {
+            throw new TransactionError(409, 'This enquiry has already been submitted.');
+          }
+        }
+
+        const nowMs = Date.now();
+        const canonicalMobile = mobileDigits.slice(-10);
+        const recentDup = store.CUSTOMER_ENQUIRIES.find((e) => {
+          if (!e) return false;
+          const existingDigits = String(e.Mobile || '').replace(/\D/g, '');
+          const sameMobile =
+            existingDigits === mobileDigits ||
+            (canonicalMobile.length === 10 && existingDigits.slice(-10) === canonicalMobile);
+          const sameReq = String(e.Requirement || '').trim().toLowerCase() === cleanReq.toLowerCase();
+          const sameMsg = String(e.Message || '').trim().toLowerCase() === cleanMsg.toLowerCase();
+          const createdAtMs = Date.parse(String(e.Date || ''));
+          const withinWindow = Number.isFinite(createdAtMs) && Math.abs(nowMs - createdAtMs) < 120_000;
+          return sameMobile && sameReq && sameMsg && withinWindow;
+        });
+        if (recentDup) {
+          throw new TransactionError(
+            409,
+            'A matching enquiry was just submitted. Please wait before submitting again.'
+          );
+        }
+
         const enq: CustomerEnquiryRecord = {
           Enquiry_ID: `ENQ-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           Customer_Name: cleanName,
@@ -17237,15 +21159,23 @@ async function startServer() {
           Message: cleanMsg,
           Status: 'NEW',
           Date: new Date().toISOString(),
+          ...(idempotencyKey ? { Idempotency_Key: idempotencyKey } : {}),
         };
         store.CUSTOMER_ENQUIRIES.unshift(enq);
         if (store.CUSTOMER_ENQUIRIES.length > 5000) {
           store.CUSTOMER_ENQUIRIES = store.CUSTOMER_ENQUIRIES.slice(0, 5000);
         }
-        return enq.Enquiry_ID;
+        return enq;
       });
-      res.json({ ok: true, enquiryId: enqId });
-    } catch {
+
+      await mirrorEnquiryToPostgres(createdEnq);
+      const safeEnquiry = normalizeEnquiryRecord(createdEnq) || createdEnq;
+      res.status(201).json({ ok: true, enquiryId: safeEnquiry.Enquiry_ID, enquiry: safeEnquiry });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
       res.status(500).json({ ok: false, error: 'Unable to submit enquiry right now.' });
     }
   });
@@ -17485,61 +21415,215 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/owner/leads/:id', requireAuth(['OWNER']), async (req, res) => {
-    const id = req.params.id;
+  app.delete('/api/owner/leads/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const actor = req.user?.username || 'OWNER';
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
     const removed = await withStoreTransaction((store) => {
-      if (!Array.isArray(store.VISITOR_LEADS)) return false;
+      if (!Array.isArray(store.VISITOR_LEADS)) return null;
       const idx = store.VISITOR_LEADS.findIndex((l) => l.Lead_ID === id);
-      if (idx === -1) return false;
-      store.VISITOR_LEADS.splice(idx, 1);
-      return true;
+      if (idx === -1) return null;
+      const [lead] = store.VISITOR_LEADS.splice(idx, 1);
+      archiveToRecycleBin(store, {
+        entityType: 'LEAD',
+        id: lead.Lead_ID,
+        label: `${lead.Name} (${lead.Email})`,
+        sublabel: lead.Mobile || lead.Subscription_Status || '',
+        deletedAt: new Date().toISOString(),
+        deletedBy: actor,
+        deletionReason: reason,
+        hasLinkedHistory: false,
+        linkedSummary: [],
+        snapshot: lead as unknown as Record<string, unknown>,
+      });
+      return lead;
     });
     if (!removed) {
       res.status(404).json({ ok: false, error: 'Lead not found.' });
       return;
     }
-    res.json({ ok: true });
+    await softDeleteEntityInPostgres('LEAD', id, actor, reason);
+    logErpAuditEvent({
+      eventType: 'LEAD_SOFT_DELETED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: id,
+      extra: { reason },
+    });
+    res.json({ ok: true, softDeleted: true });
   });
 
-  app.get('/api/owner/enquiries', requireAuth(['OWNER']), (_req, res) => {
-    const store = loadStore();
-    res.json({ ok: true, enquiries: store.CUSTOMER_ENQUIRIES || [] });
+  app.get('/api/owner/enquiries', requireAuth(['OWNER']), async (req, res) => {
+    try {
+      const all = await syncAndListEnquiries();
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase().replace(/[\s_]+/g, '-');
+      const filtered = all.filter((e) => {
+        if (statusFilter !== 'ALL' && e.Status !== statusFilter) return false;
+        if (!q) return true;
+        return `${e.Enquiry_ID} ${e.Customer_Name} ${e.Business_Name || ''} ${e.Email} ${e.Mobile} ${e.Requirement} ${e.Message || ''}`
+          .toLowerCase()
+          .includes(q);
+      });
+      res.json({ ok: true, enquiries: filtered });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to load enquiries.' });
+    }
+  });
+
+  app.patch('/api/owner/enquiries/:id', requireAuth(['OWNER']), async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+
+      const updated = await withStoreTransaction((store) => {
+        const list = store.CUSTOMER_ENQUIRIES || [];
+        const enq = list.find((e) => e && e.Enquiry_ID === id);
+        if (!enq) return null;
+
+        const nextName =
+          body.customerName !== undefined || body.Customer_Name !== undefined
+            ? String(body.customerName ?? body.Customer_Name ?? '').trim().slice(0, 120)
+            : enq.Customer_Name;
+        const nextBusiness =
+          body.businessName !== undefined || body.Business_Name !== undefined
+            ? String(body.businessName ?? body.Business_Name ?? '').trim().slice(0, 160)
+            : (enq.Business_Name || '');
+        const nextEmail =
+          body.email !== undefined || body.Email !== undefined
+            ? String(body.email ?? body.Email ?? '').trim().toLowerCase().slice(0, 160)
+            : enq.Email;
+        const nextMobile =
+          body.mobile !== undefined || body.Mobile !== undefined
+            ? String(body.mobile ?? body.Mobile ?? '').trim().slice(0, 24)
+            : enq.Mobile;
+        const nextReq =
+          body.requirement !== undefined || body.Requirement !== undefined
+            ? String(body.requirement ?? body.Requirement ?? '').trim().slice(0, 300)
+            : enq.Requirement;
+        const nextMsg =
+          body.message !== undefined || body.Message !== undefined
+            ? String(body.message ?? body.Message ?? '').trim().slice(0, 1500)
+            : enq.Message;
+        const rawStatus = body.status ?? body.Status;
+        let nextStatus = enq.Status;
+        if (rawStatus !== undefined) {
+          const normalizedCandidate = String(rawStatus).trim().toUpperCase().replace(/[\s_]+/g, '-');
+          if (!ENQUIRY_STATUSES.includes(normalizedCandidate as typeof ENQUIRY_STATUSES[number])) {
+            throw new TransactionError(400, 'Invalid enquiry status.');
+          }
+          nextStatus = normalizeEnquiryStatus(normalizedCandidate);
+        }
+
+        if (!nextName || nextName.length < 2) {
+          throw new TransactionError(400, 'Customer name must be at least 2 characters.');
+        }
+        const digits = nextMobile.replace(/\D/g, '');
+        if (digits.length < 10 || digits.length > 15) {
+          throw new TransactionError(400, 'Please enter a valid 10-digit mobile number.');
+        }
+        if (nextEmail && !LEAD_EMAIL_RE.test(nextEmail)) {
+          throw new TransactionError(400, 'Please enter a valid email address.');
+        }
+        if (!nextReq || nextReq.length < 2) {
+          throw new TransactionError(400, 'Product / spare parts details are required.');
+        }
+        if (!nextMsg || nextMsg.length < 3) {
+          throw new TransactionError(400, 'Enquiry message is required (minimum 3 characters).');
+        }
+
+        enq.Customer_Name = nextName;
+        enq.Business_Name = nextBusiness;
+        enq.Email = nextEmail;
+        enq.Mobile = nextMobile;
+        enq.Requirement = nextReq;
+        enq.Message = nextMsg;
+        enq.Status = nextStatus;
+        enq.Updated_At = new Date().toISOString();
+        return normalizeEnquiryRecord(enq) || { ...enq };
+      });
+
+      if (!updated) {
+        res.status(404).json({ ok: false, error: 'Enquiry not found.' });
+        return;
+      }
+      await mirrorEnquiryToPostgres(updated);
+      res.json({ ok: true, enquiry: updated });
+    } catch (err) {
+      if (err instanceof TransactionError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to update enquiry.' });
+    }
   });
 
   app.patch('/api/owner/enquiries/:id/status', requireAuth(['OWNER']), async (req, res) => {
-    const id = req.params.id;
-    const status = String(req.body?.status || '').trim().toUpperCase();
-    if (!['NEW', 'CONTACTED', 'CLOSED'].includes(status)) {
+    const id = String(req.params.id || '').trim();
+    const candidate = String(req.body?.status || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[\s_]+/g, '-');
+    if (!ENQUIRY_STATUSES.includes(candidate as typeof ENQUIRY_STATUSES[number])) {
       res.status(400).json({ ok: false, error: 'Invalid enquiry status.' });
       return;
     }
+    const nextStatus = normalizeEnquiryStatus(candidate);
     const updated = await withStoreTransaction((store) => {
-      const enq = (store.CUSTOMER_ENQUIRIES || []).find((e) => e.Enquiry_ID === id);
+      const enq = (store.CUSTOMER_ENQUIRIES || []).find((e) => e && e.Enquiry_ID === id);
       if (!enq) return null;
-      enq.Status = status as 'NEW' | 'CONTACTED' | 'CLOSED';
-      return { ...enq };
+      enq.Status = nextStatus;
+      enq.Updated_At = new Date().toISOString();
+      return normalizeEnquiryRecord(enq) || { ...enq };
     });
     if (!updated) {
       res.status(404).json({ ok: false, error: 'Enquiry not found.' });
       return;
     }
+    await mirrorEnquiryToPostgres(updated);
     res.json({ ok: true, enquiry: updated });
   });
 
-  app.delete('/api/owner/enquiries/:id', requireAuth(['OWNER']), async (req, res) => {
-    const id = req.params.id;
+  app.delete('/api/owner/enquiries/:id', requireAuth(['OWNER']), async (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const actor = req.user?.username || 'OWNER';
+    const reason = String(req.body?.reason || req.query?.reason || 'Soft deleted by owner').trim().slice(0, 200);
     const removed = await withStoreTransaction((store) => {
-      if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) return false;
-      const idx = store.CUSTOMER_ENQUIRIES.findIndex((e) => e.Enquiry_ID === id);
-      if (idx === -1) return false;
-      store.CUSTOMER_ENQUIRIES.splice(idx, 1);
-      return true;
+      if (!Array.isArray(store.CUSTOMER_ENQUIRIES)) return null;
+      const idx = store.CUSTOMER_ENQUIRIES.findIndex((e) => e && e.Enquiry_ID === id);
+      if (idx === -1) return null;
+      const [enq] = store.CUSTOMER_ENQUIRIES.splice(idx, 1);
+      archiveToRecycleBin(store, {
+        entityType: 'ENQUIRY',
+        id: enq.Enquiry_ID,
+        label: `${enq.Customer_Name} (${enq.Mobile})`,
+        sublabel: enq.Requirement,
+        deletedAt: new Date().toISOString(),
+        deletedBy: actor,
+        deletionReason: reason,
+        hasLinkedHistory: false,
+        linkedSummary: [],
+        snapshot: enq as unknown as Record<string, unknown>,
+      });
+      return enq;
     });
     if (!removed) {
       res.status(404).json({ ok: false, error: 'Enquiry not found.' });
       return;
     }
-    res.json({ ok: true });
+    await softDeleteEntityInPostgres('ENQUIRY', id, actor, reason);
+    logErpAuditEvent({
+      eventType: 'ENQUIRY_SOFT_DELETED',
+      severity: 'WARN',
+      user: req.user,
+      ip: String(req.ip || ''),
+      endpoint: req.path,
+      recordId: id,
+      extra: { reason },
+    });
+    res.json({ ok: true, softDeleted: true });
   });
 
   /* ---------- AUTOMATIC PRICING & GOOGLE SHEETS SYNCHRONIZATION ---------- */
@@ -19385,28 +23469,60 @@ async function startServer() {
 
   /* ---------- API 404 & JSON ERROR HANDLERS ---------- */
 
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
+  // Strict API 404 catch-all: NEVER allow any /api request to fall through to Vite dev or SPA static index.html!
+  app.all('/api*', (req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.status(404).json({
+      ok: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl || req.url}`,
+    });
   });
 
-  app.use((err: unknown, req: express.Request, res: express.Response, next: NextFunction) => {
-    if (res.headersSent) {
-      next(err);
-      return;
+  // Guard middleware: intercept any request containing /api/ or requesting JSON before Vite / SPA static fallback
+  app.use((req, res, next) => {
+    const isApiUrl =
+      req.originalUrl.startsWith('/api') ||
+      req.originalUrl.includes('/api/') ||
+      req.path.startsWith('/api') ||
+      req.path.includes('/api/');
+    const wantsJson = (req.headers.accept || '').includes('application/json');
+    if (isApiUrl || wantsJson) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.status(404).json({
+        ok: false,
+        error: `API endpoint not found: ${req.method} ${req.originalUrl || req.url}`,
+      });
     }
-    if (req.path.startsWith('/api')) {
-      const errObj = err as { status?: number; type?: string };
-      const status = typeof errObj?.status === 'number' ? errObj.status : 500;
-      const message =
-        errObj?.type === 'entity.too.large' || status === 413
-          ? 'Uploaded image is too large. Please select a smaller photo (under 8 MB).'
-          : err instanceof Error
-            ? err.message
-            : 'Unexpected server error.';
+    next();
+  });
+
+  // Universal error handler: guarantees JSON response for all API requests on error, preventing HTML error leaks
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const isApi =
+      req.originalUrl.startsWith('/api') ||
+      req.originalUrl.includes('/api/') ||
+      req.path.startsWith('/api') ||
+      req.path.includes('/api/') ||
+      (req.headers.accept || '').includes('application/json');
+    const errObj = err as { status?: number; type?: string };
+    const status = typeof errObj?.status === 'number' ? errObj.status : 500;
+    const message =
+      errObj?.type === 'entity.too.large' || status === 413
+        ? 'Uploaded image is too large. Please select a smaller photo (under 8 MB).'
+        : err instanceof Error
+          ? err.message
+          : 'Unexpected server error.';
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (isApi) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.status(status).json({ ok: false, error: message });
       return;
     }
-    next(err);
+    res.status(status).type('html').send(`<!doctype html><html><body><h1>Server Error</h1><p>${message}</p></body></html>`);
   });
 
   /* ---------- VITE DEV / STATIC PROD ---------- */
@@ -19469,6 +23585,125 @@ async function startServer() {
       resolve();
     });
   });
+
+  // Automated Daily / Weekly / Monthly Encrypted PostgreSQL Backups + Restore Verification + Integrity Monitoring Scheduler
+  if (hasPostgresEnv() && process.env.DISABLE_AUTO_BACKUP_SCHEDULER !== '1') {
+    const MASTER_DIR = path.resolve(process.env.KMS_BACKUP_DIR || '/app/backups/kms-erp');
+    const SEC_DIR = path.resolve(process.env.KMS_BACKUP_SECONDARY_DIR || path.join(BACKUPS_DIR));
+    const OFF_DIR = process.env.KMS_BACKUP_OFFSITE_DIR ? path.resolve(process.env.KMS_BACKUP_OFFSITE_DIR) : undefined;
+    const KEY_FILE = path.resolve(process.env.KMS_BACKUP_KEY_FILE || '/app/backups/.kms_backup_key');
+    let schedulerRunning = false;
+
+    const runScheduledBackupsCheck = async () => {
+      if (schedulerRunning) return;
+      schedulerRunning = true;
+      lastBackupSchedulerRunAt = new Date().toISOString();
+      try {
+        const pool = createPool();
+        const dbName = String(process.env.SQL_DB_NAME || 'cloud_sql_development_database');
+        const existingAll = listAllTierBackupManifests(MASTER_DIR);
+        const retention = getTierRetentionLimits();
+        const now = new Date();
+        const todayStr = now.toISOString().slice(0, 10);
+        const monthStr = now.toISOString().slice(0, 7);
+        const weekAgoMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+
+        const tiersNeeded: BackupTier[] = [];
+        if (!existingAll.some((m) => m.backupTier === 'DAILY' && m.createdAt.startsWith(todayStr) && m.verifiedOk)) {
+          tiersNeeded.push('DAILY');
+        }
+        if (!existingAll.some((m) => m.backupTier === 'WEEKLY' && Date.parse(m.createdAt) >= weekAgoMs && m.verifiedOk)) {
+          tiersNeeded.push('WEEKLY');
+        }
+        if (!existingAll.some((m) => m.backupTier === 'MONTHLY' && m.createdAt.startsWith(monthStr) && m.verifiedOk)) {
+          tiersNeeded.push('MONTHLY');
+        }
+
+        for (const tier of tiersNeeded) {
+          const targetDir = resolveTierBackupDir(MASTER_DIR, tier);
+          const manifest = await createEncryptedPostgresBackup({
+            pool,
+            primaryDir: targetDir,
+            secondaryDir: SEC_DIR,
+            offsiteDir: OFF_DIR,
+            gcsBucket: String(process.env.GCS_BACKUP_BUCKET || '').trim() || undefined,
+            gcsPrefix: String(process.env.GCS_BACKUP_PREFIX || 'kms-erp-backups').trim(),
+            keyFilePath: KEY_FILE,
+            databaseName: dbName,
+            backupTier: tier,
+          });
+          const report = await verifyEncryptedPostgresBackup({
+            backupFilePath: manifest.primaryPath,
+            expectedSha256: manifest.encryptedSha256,
+            expectedByteSize: manifest.encryptedByteSize,
+            keyFilePath: KEY_FILE,
+            pool,
+          });
+          const offsiteFailed = manifest.offsiteStatus === 'FAILED';
+          markManifestVerified(manifest, report.ok && !offsiteFailed, report.verifiedAt);
+          if (report.ok) {
+            applyBackupRetention(targetDir, retention[tier]);
+            applyBackupRetention(SEC_DIR, Math.max(retention.DAILY, 30));
+          }
+          await recordBackupLog({
+            backupId: manifest.backupId,
+            backupTier: tier,
+            action: report.ok && !offsiteFailed ? 'VERIFY_PASSED' : 'VERIFY_FAILED',
+            databaseName: manifest.databaseName,
+            tableCount: manifest.tableCount,
+            totalRows: manifest.totalRows,
+            encryptedByteSize: manifest.encryptedByteSize,
+            encryptedSha256: manifest.encryptedSha256,
+            primaryPath: manifest.primaryPath,
+            secondaryPath: manifest.secondaryPath,
+            verifiedOk: report.ok && !offsiteFailed,
+            restoreTestedAt: report.verifiedAt,
+            performedBy: `AUTO_SCHEDULER_${tier}`,
+            details: {
+              tier,
+              offsiteStatus: manifest.offsiteStatus,
+              offsiteDestination: manifest.offsiteDestination,
+              offsiteError: manifest.offsiteError,
+              encryptionKeyFingerprint: manifest.encryptionKeyFingerprint,
+              errors: report.errors,
+            },
+          });
+          if (offsiteFailed) {
+            await recordSecurityAuditLog({
+              logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+              eventType: 'OFFSITE_UPLOAD_FAILED',
+              severity: 'CRITICAL',
+              outcome: 'FAILED',
+              details: { backupId: manifest.backupId, error: manifest.offsiteError },
+            });
+          }
+        }
+
+        // Recurring read-only integrity check (never auto-deletes or modifies production records)
+        const integrity = await runPostgresIntegrityCheck(pool);
+        if (!integrity.ok || integrity.issues.some((i) => i.severity === 'critical')) {
+          await recordSecurityAuditLog({
+            logId: `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            eventType: 'INTEGRITY_CHECK_CRITICAL',
+            severity: 'CRITICAL',
+            outcome: 'WARNING',
+            details: { issueCodes: integrity.issues.map((i) => i.code) },
+          });
+        }
+      } catch (schedErr) {
+        console.warn('[AUTO BACKUP SCHEDULER WARN]', schedErr instanceof Error ? schedErr.message : schedErr);
+      } finally {
+        schedulerRunning = false;
+      }
+    };
+
+    setTimeout(() => {
+      void runScheduledBackupsCheck();
+    }, 15_000).unref();
+    setInterval(() => {
+      void runScheduledBackupsCheck();
+    }, BACKUP_SCHEDULER_INTERVAL_MS).unref();
+  }
 }
 
 process.on('uncaughtException', (err) => {

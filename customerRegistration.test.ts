@@ -559,7 +559,7 @@ async function run() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier: '9876543210', password: 'RameshPass!123', portalType: 'customer' }),
     });
-    assert.equal(deactLoginRes.status, 401, 'Deactivated account should be rejected');
+    assert.equal(deactLoginRes.status, 403, 'Deactivated account should be rejected with 403');
 
     // Reactivate
     const reactRes = await fetch(`${baseUrl}/api/owner/customers/${rameshUserId}/status`, {

@@ -3,6 +3,7 @@ import {
   Boxes,
   Calendar,
   ClipboardList,
+  Eye,
   FilePlus2,
   History,
   LayoutDashboard,
@@ -36,6 +37,7 @@ import type {
   UserSession,
 } from '../types';
 import { formatInr } from '../utils/currency';
+import { extractOrderPayload, normalizeOrderList } from '../utils/orderUtils';
 
 interface StaffDashboardViewProps {
   session: UserSession;
@@ -102,6 +104,8 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
   const [incentivesEnabled, setIncentivesEnabled] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Filters
@@ -135,6 +139,9 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
   const [printableOrder, setPrintableOrder] = useState<OrderRequestRecord | null>(null);
   const [printableSale, setPrintableSale] = useState<{ sale: SaleRecord; items: SaleItemRecord[] } | null>(null);
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [viewingOrder, setViewingOrder] = useState<OrderRequestRecord | null>(null);
+  const [linkedOrderId, setLinkedOrderId] = useState<string | null>(null);
+  const [linkedOrderNo, setLinkedOrderNo] = useState<string | null>(null);
 
   const authHeaders = useCallback((): Record<string, string> => {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -142,6 +149,22 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
     if (session.token) h.Authorization = `Bearer ${session.token}`;
     return h;
   }, [session.csrfToken, session.token]);
+
+  const parseJsonResponse = useCallback(async <T,>(res: Response): Promise<T & { ok?: boolean; error?: string }> => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    if (!contentType.includes('application/json')) {
+      if (res.status === 404) {
+        throw new Error('Requested Staff API endpoint was not found.');
+      }
+      throw new Error('Unexpected server response. Please refresh and try again.');
+    }
+    try {
+      return JSON.parse(rawText) as T & { ok?: boolean; error?: string };
+    } catch {
+      throw new Error('Invalid JSON response from server.');
+    }
+  }, []);
 
   const fetchJson = useCallback(
     async <T,>(url: string): Promise<T> => {
@@ -154,19 +177,26 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
         onLogout();
         throw new Error('Session expired. Please sign in again.');
       }
-      const data = (await res.json()) as T & { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<T>(res);
       if (!res.ok || data.ok === false) {
         throw new Error(data.error || 'Unable to load data.');
       }
       return data;
     },
-    [authHeaders, onLogout]
+    [authHeaders, onLogout, parseJsonResponse]
   );
 
   const loadDashboard = useCallback(async () => {
-    const data = await fetchJson<{ profile: StaffProfile; kpis: StaffDashboardKpis }>('/api/staff/dashboard');
-    setProfile(data.profile);
-    setKpis(data.kpis);
+    setDashboardError(null);
+    try {
+      const data = await fetchJson<{ profile?: StaffProfile; kpis?: StaffDashboardKpis }>('/api/staff/dashboard');
+      if (data.profile) setProfile(data.profile);
+      if (data.kpis) setKpis(data.kpis);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load dashboard KPIs.';
+      setDashboardError(msg);
+      throw err;
+    }
   }, [fetchJson]);
 
   const loadProducts = useCallback(async () => {
@@ -186,11 +216,19 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
   }, [fetchJson]);
 
   const loadOrders = useCallback(async () => {
-    const params = new URLSearchParams();
-    if (orderStatusFilter !== 'ALL') params.set('status', orderStatusFilter);
-    if (orderDatePreset !== 'all') params.set('preset', orderDatePreset);
-    const data = await fetchJson<{ orders: OrderRequestRecord[] }>(`/api/staff/orders?${params.toString()}`);
-    setOrders(Array.isArray(data.orders) ? data.orders : []);
+    setOrdersError(null);
+    try {
+      const params = new URLSearchParams();
+      if (orderStatusFilter !== 'ALL') params.set('status', orderStatusFilter);
+      if (orderDatePreset !== 'all') params.set('preset', orderDatePreset);
+      const data = await fetchJson<{ orders?: unknown }>(`/api/staff/orders?${params.toString()}`);
+      setOrders(normalizeOrderList(data.orders));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load orders.';
+      setOrdersError(msg);
+      setOrders([]);
+      throw err;
+    }
   }, [fetchJson, orderStatusFilter, orderDatePreset]);
 
   const loadSales = useCallback(
@@ -353,8 +391,8 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
           address: custAddress.trim(),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
+      const data = await parseJsonResponse<{ customer?: StaffCustomerOption }>(res);
+      if (!res.ok || !data.ok || !data.customer) {
         throw new Error(data.error || 'Could not register customer.');
       }
       const created: StaffCustomerOption = data.customer;
@@ -404,20 +442,90 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Order creation failed.');
-      setPrintableOrder(data.order);
+      const data = await parseJsonResponse<Record<string, unknown>>(res);
+      if (!res.ok || !data?.ok) throw new Error(data?.error || 'Order creation failed.');
+      const created = extractOrderPayload(data);
+      if (!created) {
+        throw new Error('Order was created, but the server returned an incomplete order record.');
+      }
+      setPrintableOrder(created);
+      setOrders((prev) => [created, ...prev.filter((o) => o && o.Order_ID !== created.Order_ID)]);
       setCartLines([]);
       setOrderNotes('');
       setBanner({
         type: 'ok',
-        text: `Order created: ${data.order.Order_No}. Stock is reserved only upon invoice finalization.`,
+        text: `Order created: ${created.Order_No}. Stock is reserved only upon invoice finalization.`,
       });
-      void loadDashboard();
+      void loadDashboard().catch(() => undefined);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Order failed.' });
     } finally {
       setSubmittingTx(false);
+    }
+  }
+
+  async function handleConvertOrderToSale(order: OrderRequestRecord) {
+    setBanner(null);
+    try {
+      let currentProducts = products;
+      let currentCustomers = customers;
+      if (currentProducts.length === 0 || currentCustomers.length === 0) {
+        const [prodData, custData] = await Promise.all([
+          fetchJson<{ products: StaffProduct[]; categories?: string[] }>('/api/staff/products'),
+          fetchJson<{ customers: StaffCustomerOption[] }>('/api/staff/customers'),
+        ]);
+        currentProducts = Array.isArray(prodData.products) ? prodData.products : [];
+        currentCustomers = Array.isArray(custData.customers) ? custData.customers : [];
+        setProducts(currentProducts);
+        setCustomers(currentCustomers);
+      }
+
+      const items = Array.isArray(order.Items) ? order.Items : [];
+      const nextCart: DraftLine[] = [];
+      const skipped: string[] = [];
+
+      for (const it of items) {
+        const prod = currentProducts.find((p) => p.Product_ID === it.Product_ID);
+        if (!prod || prod.Current_Stock <= 0) {
+          skipped.push(it.Product_Name || it.Product_ID);
+          continue;
+        }
+        const qty = Math.max(1, Math.min(prod.Current_Stock, Math.floor(it.Quantity || 1)));
+        nextCart.push({
+          product: prod,
+          quantity: qty,
+          unitPrice: Number(prod.Retail_Price || prod.MRP || it.Unit_Price || 0),
+        });
+      }
+
+      if (order.Buyer_User_ID && currentCustomers.some((c) => c.User_ID === order.Buyer_User_ID)) {
+        setSelectedCustomerId(order.Buyer_User_ID);
+        setWalkInName('');
+        setWalkInPhone('');
+      } else {
+        setSelectedCustomerId('');
+        setWalkInName(order.Buyer_Name || '');
+        setWalkInPhone(order.Contact_Phone || '');
+      }
+
+      setCartLines(nextCart);
+      setGstEnabled(Boolean(order.Gst_Enabled));
+      setLinkedOrderId(order.Order_ID);
+      setLinkedOrderNo(order.Order_No);
+      setViewingOrder(null);
+      setPrintableOrder(null);
+      setActiveMenu('invoice-create');
+      setBanner({
+        type: nextCart.length === 0 ? 'err' : 'ok',
+        text:
+          nextCart.length === 0
+            ? `Order ${order.Order_No} items are currently out of stock. Add available products manually.`
+            : skipped.length > 0
+              ? `Loaded Order ${order.Order_No} for billing (${skipped.join(', ')} skipped due to zero stock).`
+              : `Loaded Order ${order.Order_No} into Sales Invoice. Review and click Finalize Sales Invoice.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Unable to load order into billing.' });
     }
   }
 
@@ -444,6 +552,7 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
           gstEnabled,
           gstRatePct,
           idempotencyKey,
+          ...(linkedOrderId ? { orderId: linkedOrderId } : {}),
           items: cartLines.map((l) => ({
             productId: l.product.Product_ID,
             quantity: l.quantity,
@@ -451,13 +560,33 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Unable to create sales invoice.');
-      setPrintableSale({ sale: data.sale, items: data.saleItems || [] });
+      const data = await parseJsonResponse<{
+        sale?: SaleRecord;
+        saleItems?: SaleItemRecord[];
+        convertedOrder?: unknown;
+      }>(res);
+      if (!res.ok || !data?.ok || !data?.sale) {
+        throw new Error(data?.error || 'Unable to create sales invoice.');
+      }
+      setPrintableSale({
+        sale: data.sale,
+        items: Array.isArray(data.saleItems) ? data.saleItems : [],
+      });
+      const converted = extractOrderPayload(data.convertedOrder ? { order: data.convertedOrder } : null);
+      if (converted) {
+        setOrders((prev) =>
+          prev.map((o) => (o && o.Order_ID === converted.Order_ID ? converted : o)).filter(Boolean)
+        );
+      }
+      const wasOrderNo = linkedOrderNo;
+      setLinkedOrderId(null);
+      setLinkedOrderNo(null);
       setCartLines([]);
       setBanner({
         type: 'ok',
-        text: `Sales invoice finalized: ${data.sale.Invoice_No}. Stock updated.`,
+        text: wasOrderNo
+          ? `Sales invoice finalized: ${data.sale.Invoice_No}. Order ${wasOrderNo} marked COMPLETED.`
+          : `Sales invoice finalized: ${data.sale.Invoice_No}. Stock updated.`,
       });
       await Promise.all([loadDashboard(), loadProducts()]);
     } catch (err) {
@@ -477,11 +606,20 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
         credentials: 'same-origin',
         body: JSON.stringify({ status }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to update order status.');
-      setOrders((prev) => prev.map((o) => (o.Order_ID === orderId ? data.order : o)));
-      setBanner({ type: 'ok', text: `Order ${orderId} updated to ${status}.` });
-      void loadDashboard();
+      const data = await parseJsonResponse<Record<string, unknown>>(res);
+      if (!res.ok || !data?.ok) throw new Error(data?.error || 'Failed to update order status.');
+      const updated = extractOrderPayload(data);
+      if (updated) {
+        setOrders((prev) => prev.map((o) => (o && o.Order_ID === orderId ? updated : o)).filter(Boolean));
+        if (viewingOrder && viewingOrder.Order_ID === orderId) {
+          setViewingOrder(updated);
+        }
+        setBanner({ type: 'ok', text: `Order ${updated.Order_No} updated to ${updated.Status}.` });
+      } else {
+        await loadOrders();
+        setBanner({ type: 'ok', text: `Order ${orderId} updated to ${status}.` });
+      }
+      void loadDashboard().catch(() => undefined);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Update failed.' });
     } finally {
@@ -625,6 +763,31 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
               <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 text-xs text-[#12345A] dark:text-blue-200 font-medium">
                 Sales Entry &amp; Customer Order Portal — Purchase pricing, supplier costs, and profit reports are restricted to the Owner Portal.
               </div>
+              {dashboardError && (
+                <div className="p-4 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex items-center justify-between gap-3 text-xs">
+                  <span className="font-semibold text-red-700 dark:text-red-300">{dashboardError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshActive()}
+                    className="min-h-[32px] px-3 rounded-lg bg-red-600 text-white font-bold cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {loading && !kpis ? (
+                <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 animate-pulse space-y-2"
+                    >
+                      <div className="h-3 w-24 rounded bg-slate-200 dark:bg-zinc-800" />
+                      <div className="h-7 w-20 rounded bg-slate-200 dark:bg-zinc-800" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
               <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
                 {[
                   { label: "Today's Sales", value: formatInr(kpis?.todaySales ?? 0), accent: 'text-emerald-700 dark:text-emerald-400' },
@@ -645,6 +808,7 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
                   </div>
                 ))}
               </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <button
                   type="button"
@@ -866,9 +1030,27 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 print:hidden">
               <div className="lg:col-span-7 space-y-4">
                 <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-4 space-y-3">
-                  <h2 className="text-sm font-extrabold">
-                    {isOrderComposer ? 'Create Customer Order' : 'Create Sales Invoice'}
-                  </h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-sm font-extrabold">
+                      {isOrderComposer ? 'Create Customer Order' : 'Create Sales Invoice'}
+                    </h2>
+                    {isSaleComposer && linkedOrderId && linkedOrderNo && (
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                        <span>Billing Order {linkedOrderNo}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLinkedOrderId(null);
+                            setLinkedOrderNo(null);
+                          }}
+                          aria-label="Detach linked order"
+                          className="hover:opacity-75 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <select
                       value={selectedCustomerId}
@@ -1110,30 +1292,52 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
 
           {/* 8. MY ORDERS */}
           {activeMenu === 'my-orders' && (
-            <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden">
-              <div className="p-4 border-b border-slate-100 dark:border-zinc-800 flex flex-wrap gap-2.5 items-center">
-                <select
-                  value={orderDatePreset}
-                  onChange={(e) => setOrderDatePreset(e.target.value)}
-                  className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+            <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden print:hidden">
+              <div className="p-4 border-b border-slate-100 dark:border-zinc-800 flex flex-wrap gap-2.5 items-center justify-between">
+                <div className="flex flex-wrap gap-2.5 items-center">
+                  <select
+                    value={orderDatePreset}
+                    onChange={(e) => setOrderDatePreset(e.target.value)}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                  >
+                    <option value="all">All Dates</option>
+                    <option value="today">Today</option>
+                    <option value="yesterday">Yesterday</option>
+                    <option value="week">This Week</option>
+                    <option value="month">This Month</option>
+                  </select>
+                  <select
+                    value={orderStatusFilter}
+                    onChange={(e) => setOrderStatusFilter(e.target.value)}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
+                  >
+                    <option value="ALL">All Status</option>
+                    {ORDER_STATUSES.map((st) => (
+                      <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveMenu('order-create')}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#12345A] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <option value="all">All Dates</option>
-                  <option value="today">Today</option>
-                  <option value="yesterday">Yesterday</option>
-                  <option value="week">This Week</option>
-                  <option value="month">This Month</option>
-                </select>
-                <select
-                  value={orderStatusFilter}
-                  onChange={(e) => setOrderStatusFilter(e.target.value)}
-                  className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs"
-                >
-                  <option value="ALL">All Status</option>
-                  {ORDER_STATUSES.map((st) => (
-                    <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>
-                  ))}
-                </select>
+                  <Plus className="w-3.5 h-3.5" />
+                  New Order
+                </button>
               </div>
+              {ordersError && (
+                <div className="m-4 p-3.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 flex items-center justify-between gap-3 text-xs">
+                  <span className="font-semibold text-red-700 dark:text-red-300">{ordersError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadOrders().catch(() => undefined)}
+                    className="min-h-[30px] px-2.5 rounded-lg bg-red-600 text-white font-bold cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50 dark:bg-zinc-950 text-slate-500 uppercase tracking-wider">
@@ -1143,39 +1347,71 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
                       <th className="px-4 py-3 font-bold">Customer</th>
                       <th className="px-4 py-3 font-bold text-right">Total</th>
                       <th className="px-4 py-3 font-bold">Status</th>
+                      <th className="px-4 py-3 font-bold text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                    {orders.length === 0 ? (
+                    {loading && orders.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="px-4 py-10 text-center text-slate-500">No orders found.</td>
+                        <td colSpan={6} className="px-4 py-10 text-center text-slate-500">Loading orders...</td>
+                      </tr>
+                    ) : orders.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                          {ordersError ? 'Unable to load orders.' : 'No orders found yet. Create a customer order to see it here.'}
+                        </td>
                       </tr>
                     ) : (
-                      orders.map((o) => (
-                        <tr key={o.Order_ID}>
-                          <td className="px-4 py-3 font-mono font-bold text-[#065295]">{o.Order_No}</td>
-                          <td className="px-4 py-3 text-slate-500">{String(o.Date || '').slice(0, 10)}</td>
-                          <td className="px-4 py-3">
-                            <div className="font-semibold">{o.Buyer_Name}</div>
-                            <div className="text-[11px] text-slate-500">{o.Contact_Phone}</div>
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
-                            {formatInr(o.Total_Amount)}
-                          </td>
-                          <td className="px-4 py-3">
-                            <select
-                              value={o.Status}
-                              disabled={busyOrderId === o.Order_ID}
-                              onChange={(e) => void handleUpdateOrderStatus(o.Order_ID, e.target.value as OrderStatus)}
-                              className="min-h-[32px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-[11px] font-semibold"
-                            >
-                              {ORDER_STATUSES.map((st) => (
-                                <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>
-                              ))}
-                            </select>
-                          </td>
-                        </tr>
-                      ))
+                      orders.map((o) => {
+                        if (!o || !o.Order_No) return null;
+                        return (
+                          <tr key={o.Order_ID || o.Order_No} className="hover:bg-slate-50 dark:hover:bg-zinc-800/40">
+                            <td className="px-4 py-3 font-mono font-bold text-[#065295]">{o.Order_No}</td>
+                            <td className="px-4 py-3 text-slate-500">{String(o.Date || '').slice(0, 10)}</td>
+                            <td className="px-4 py-3">
+                              <div className="font-semibold">{o.Buyer_Name || 'Walk-in Customer'}</div>
+                              <div className="text-[11px] text-slate-500">{o.Contact_Phone || '—'}</div>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
+                              {formatInr(Number(o.Total_Amount || 0))}
+                            </td>
+                            <td className="px-4 py-3">
+                              <select
+                                value={o.Status}
+                                disabled={busyOrderId === o.Order_ID}
+                                onChange={(e) => void handleUpdateOrderStatus(o.Order_ID, e.target.value as OrderStatus)}
+                                className="min-h-[32px] px-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-[11px] font-semibold"
+                              >
+                                {ORDER_STATUSES.map((st) => (
+                                  <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingOrder(o)}
+                                  className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  View
+                                </button>
+                                {o.Status !== 'COMPLETED' && o.Status !== 'CANCELLED' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleConvertOrderToSale(o)}
+                                    className="min-h-[30px] px-2.5 rounded-lg bg-[#16A34A] hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Receipt className="w-3.5 h-3.5" />
+                                    Convert to Sale
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1340,6 +1576,145 @@ export function StaffDashboardView({ session, onLogout }: StaffDashboardViewProp
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* VIEW ORDER DETAILS MODAL */}
+          {viewingOrder && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+              <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl p-5 space-y-4">
+                <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
+                  <div>
+                    <div className="text-xs text-slate-500 font-semibold">Customer Order Details</div>
+                    <h3 className="text-lg font-extrabold font-mono text-[#065295] dark:text-[#5EA8EC]">
+                      {viewingOrder.Order_No}
+                    </h3>
+                    <div className="text-[11px] text-slate-500">
+                      {String(viewingOrder.Date || '').slice(0, 10)} · Status: <span className="font-bold">{viewingOrder.Status}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setViewingOrder(null)}
+                    aria-label="Close order details"
+                    className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 print:hidden cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-zinc-950 rounded-xl p-3.5">
+                  <div>
+                    <div className="text-slate-500">Customer</div>
+                    <div className="font-bold">{viewingOrder.Buyer_Name || 'Walk-in Customer'}</div>
+                    <div className="font-mono text-[11px] text-slate-500">
+                      {viewingOrder.Contact_Phone || 'No phone'}
+                      {viewingOrder.Customer_Code ? ` · ${viewingOrder.Customer_Code}` : ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Handled By</div>
+                    <div className="font-bold">{viewingOrder.Staff_Name || session.fullName}</div>
+                    <div className="font-mono text-[11px] text-slate-500">
+                      {viewingOrder.Staff_Code || staffCodeLabel}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-zinc-950 text-slate-500 uppercase tracking-wider">
+                      <tr>
+                        <th className="px-3 py-2.5 font-bold">Product</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Qty</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Retail Price</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Line Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                      {(Array.isArray(viewingOrder.Items) ? viewingOrder.Items : []).length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="px-3 py-4 text-center text-slate-500">
+                            No line items recorded on this order.
+                          </td>
+                        </tr>
+                      ) : (
+                        viewingOrder.Items.map((it, idx) => (
+                          <tr key={`${it.Product_ID || idx}`}>
+                            <td className="px-3 py-2.5">
+                              <div className="font-semibold">{it.Product_Name}</div>
+                              {it.SKU && <div className="text-[11px] font-mono text-slate-500">{it.SKU}</div>}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">{it.Quantity}</td>
+                            <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                              {formatInr(Number(it.Unit_Price || 0))}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold">
+                              {formatInr(Number(it.Line_Total || 0))}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {viewingOrder.Notes && (
+                  <div className="text-xs bg-slate-50 dark:bg-zinc-950 rounded-xl p-3">
+                    <span className="font-bold">Notes: </span>
+                    {viewingOrder.Notes}
+                  </div>
+                )}
+
+                <div className="text-xs font-mono tabular-nums space-y-1 border-t border-slate-100 dark:border-zinc-800 pt-3">
+                  {viewingOrder.Subtotal !== undefined && (
+                    <div className="flex justify-between text-slate-500">
+                      <span>Subtotal</span>
+                      <span>{formatInr(viewingOrder.Subtotal)}</span>
+                    </div>
+                  )}
+                  {viewingOrder.Gst_Amount !== undefined && viewingOrder.Gst_Amount > 0 && (
+                    <div className="flex justify-between text-slate-500">
+                      <span>GST</span>
+                      <span>{formatInr(viewingOrder.Gst_Amount)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-sm font-extrabold">
+                    <span>Grand Total</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      {formatInr(Number(viewingOrder.Total_Amount || 0))}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap justify-end gap-2 pt-2 print:hidden">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="min-h-[38px] px-3.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Receipt
+                  </button>
+                  {viewingOrder.Status !== 'COMPLETED' && viewingOrder.Status !== 'CANCELLED' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleConvertOrderToSale(viewingOrder)}
+                      className="min-h-[38px] px-3.5 rounded-lg bg-[#16A34A] hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      Convert to Sales Invoice
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setViewingOrder(null)}
+                    className="min-h-[38px] px-3.5 rounded-lg bg-[#12345A] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </main>

@@ -20,12 +20,13 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   CustomerEnquiryRecord,
-  EnquiryStatus,
   LeadConsentAuditRecord,
   SubscriptionStatus,
   VisitorAnalyticsData,
   VisitorLeadRecord,
 } from '../types';
+import { normalizeEnquiryList } from '../utils/enquiryUtils';
+import { OwnerEnquiriesPanel } from './OwnerEnquiriesPanel';
 
 interface VisitorAnalyticsPanelProps {
   authHeaders: () => Record<string, string>;
@@ -87,13 +88,6 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
   const [confirmDeleteLeadId, setConfirmDeleteLeadId] = useState<string | null>(null);
   const [deletingLeadId, setDeletingLeadId] = useState<string | null>(null);
 
-  // Enquiries filters & actions
-  const [enqQuery, setEnqQuery] = useState('');
-  const [enqStatusFilter, setEnqStatusFilter] = useState<'ALL' | EnquiryStatus>('ALL');
-  const [updatingEnqId, setUpdatingEnqId] = useState<string | null>(null);
-  const [confirmDeleteEnqId, setConfirmDeleteEnqId] = useState<string | null>(null);
-  const [deletingEnqId, setDeletingEnqId] = useState<string | null>(null);
-
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -123,7 +117,7 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
 
       setAnalytics(aJson.analytics);
       setLeads(Array.isArray(lJson.leads) ? lJson.leads : []);
-      setEnquiries(Array.isArray(eJson.enquiries) ? eJson.enquiries : []);
+      setEnquiries(normalizeEnquiryList(Array.isArray(eJson.enquiries) ? eJson.enquiries : []));
       setConsentAudit(auditRes.ok && Array.isArray(auditJson.audit) ? auditJson.audit : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load analytics and leads.');
@@ -160,47 +154,10 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
     });
   }, [leads, leadQuery, consentFilter]);
 
-  const filteredEnquiries = useMemo(() => {
-    const q = enqQuery.trim().toLowerCase();
-    return enquiries.filter((e) => {
-      if (enqStatusFilter !== 'ALL' && e.Status !== enqStatusFilter) return false;
-      if (!q) return true;
-      return `${e.Customer_Name} ${e.Business_Name || ''} ${e.Email} ${e.Mobile} ${e.Requirement} ${e.Message || ''}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [enquiries, enqQuery, enqStatusFilter]);
-
   const newEnquiriesCount = useMemo(
     () => enquiries.filter((e) => e.Status === 'NEW').length,
     [enquiries]
   );
-
-  const handleUpdateEnquiryStatus = async (enquiryId: string, nextStatus: EnquiryStatus) => {
-    setUpdatingEnqId(enquiryId);
-    setError(null);
-    try {
-      const res = await fetch(`/api/owner/enquiries/${encodeURIComponent(enquiryId)}/status`, {
-        method: 'PATCH',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      if (res.status === 401) {
-        onUnauthorized?.();
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Could not update enquiry status.');
-      setEnquiries((prev) =>
-        prev.map((item) => (item.Enquiry_ID === enquiryId ? { ...item, Status: nextStatus } : item))
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Status update failed.');
-    } finally {
-      setUpdatingEnqId(null);
-    }
-  };
 
   const handleRevokeLeadConsent = async (leadId: string) => {
     setRevokingLeadId(leadId);
@@ -262,30 +219,6 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
     }
   };
 
-  const handleDeleteEnquiry = async (enquiryId: string) => {
-    setDeletingEnqId(enquiryId);
-    setError(null);
-    try {
-      const res = await fetch(`/api/owner/enquiries/${encodeURIComponent(enquiryId)}`, {
-        method: 'DELETE',
-        headers: authHeaders(),
-        credentials: 'same-origin',
-      });
-      if (res.status === 401) {
-        onUnauthorized?.();
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Could not delete enquiry.');
-      setEnquiries((prev) => prev.filter((e) => e.Enquiry_ID !== enquiryId));
-      setConfirmDeleteEnqId(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete enquiry.');
-    } finally {
-      setDeletingEnqId(null);
-    }
-  };
-
   const handleExportLeadsCsv = () => {
     downloadCsvFile(
       `KMS_Email_Leads_${new Date().toISOString().slice(0, 10)}.csv`,
@@ -316,23 +249,6 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
     );
   };
 
-  const handleExportEnquiriesCsv = () => {
-    downloadCsvFile(
-      `KMS_Customer_Enquiries_${new Date().toISOString().slice(0, 10)}.csv`,
-      ['Customer Name', 'Business Name', 'Email', 'Mobile', 'Requirement', 'Message', 'Status', 'Date'],
-      filteredEnquiries.map((e) => [
-        e.Customer_Name,
-        e.Business_Name || '',
-        e.Email,
-        e.Mobile,
-        e.Requirement,
-        e.Message || '',
-        e.Status,
-        e.Date,
-      ])
-    );
-  };
-
   const dailySeries = analytics?.dailyGraph || [];
   const maxDailyValue = Math.max(
     1,
@@ -349,16 +265,6 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
     if (label === 'Mobile') return Smartphone;
     if (label === 'Tablet') return Tablet;
     return Monitor;
-  };
-
-  const getStatusBadgeClass = (status: EnquiryStatus) => {
-    if (status === 'NEW') {
-      return 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900';
-    }
-    if (status === 'CONTACTED') {
-      return 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-900';
-    }
-    return 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900';
   };
 
   return (
@@ -973,162 +879,12 @@ export function VisitorAnalyticsPanel({ authHeaders, onUnauthorized }: VisitorAn
           )}
         </div>
       ) : (
-        <section className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold">Customer Enquiries ({filteredEnquiries.length})</h2>
-              <p className="text-xs text-slate-500 dark:text-zinc-400">
-                Manage spare parts and business enquiries submitted from the homepage and customer portal.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleExportEnquiriesCsv}
-              disabled={filteredEnquiries.length === 0}
-              className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 text-xs font-semibold flex items-center gap-2 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export CSV
-            </button>
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={enqQuery}
-                onChange={(e) => setEnqQuery(e.target.value)}
-                placeholder="Search enquiries by name, business, email, mobile, or part..."
-                className="w-full min-h-[40px] pl-9 pr-9 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-600"
-              />
-              {enqQuery && (
-                <button
-                  type="button"
-                  onClick={() => setEnqQuery('')}
-                  aria-label="Clear enquiry search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(['ALL', 'NEW', 'CONTACTED', 'CLOSED'] as const).map((status) => (
-                <button
-                  key={status}
-                  type="button"
-                  onClick={() => setEnqStatusFilter(status)}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap ${
-                    enqStatusFilter === status
-                      ? 'bg-emerald-700 text-white'
-                      : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
-                  }`}
-                >
-                  {status}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {filteredEnquiries.length === 0 ? (
-            <p className="text-xs text-slate-500 dark:text-zinc-400 py-8 text-center">
-              No customer enquiries matched your filter.
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {filteredEnquiries.map((enq) => (
-                <div
-                  key={enq.Enquiry_ID}
-                  className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/50 space-y-2.5"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-sm text-slate-900 dark:text-white">
-                          {enq.Customer_Name}
-                        </span>
-                        {enq.Business_Name && (
-                          <span className="text-xs text-slate-500 dark:text-zinc-400">
-                            ({enq.Business_Name})
-                          </span>
-                        )}
-                        <span
-                          className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${getStatusBadgeClass(
-                            enq.Status
-                          )}`}
-                        >
-                          {enq.Status}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-600 dark:text-zinc-400 font-mono">
-                        {enq.Email} · {enq.Mobile} · {formatDateTime(enq.Date)}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <select
-                        aria-label={`Status for enquiry ${enq.Customer_Name}`}
-                        value={enq.Status}
-                        disabled={updatingEnqId === enq.Enquiry_ID}
-                        onChange={(e) =>
-                          void handleUpdateEnquiryStatus(
-                            enq.Enquiry_ID,
-                            e.target.value as EnquiryStatus
-                          )
-                        }
-                        className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-semibold cursor-pointer"
-                      >
-                        <option value="NEW">New</option>
-                        <option value="CONTACTED">Contacted</option>
-                        <option value="CLOSED">Closed</option>
-                      </select>
-
-                      {confirmDeleteEnqId === enq.Enquiry_ID ? (
-                        <span className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={deletingEnqId === enq.Enquiry_ID}
-                            onClick={() => void handleDeleteEnquiry(enq.Enquiry_ID)}
-                            className="px-2 py-1.5 rounded bg-red-600 text-white text-xs font-semibold cursor-pointer"
-                          >
-                            Delete
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteEnqId(null)}
-                            className="px-2 py-1.5 rounded border border-slate-300 dark:border-zinc-700 text-xs cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteEnqId(enq.Enquiry_ID)}
-                          aria-label={`Delete enquiry from ${enq.Customer_Name}`}
-                          className="p-2 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="text-xs">
-                    <span className="font-semibold text-slate-700 dark:text-zinc-300">Requirement: </span>
-                    <span className="text-slate-900 dark:text-zinc-100">{enq.Requirement}</span>
-                  </div>
-                  {enq.Message && (
-                    <div className="text-xs text-slate-600 dark:text-zinc-400 whitespace-pre-wrap">
-                      {enq.Message}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+        <OwnerEnquiriesPanel
+          authHeaders={authHeaders}
+          onUnauthorized={onUnauthorized}
+          onEnquiriesChange={setEnquiries}
+          embedded
+        />
       )}
     </div>
   );

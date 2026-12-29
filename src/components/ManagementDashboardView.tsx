@@ -25,6 +25,7 @@ import type {
 } from '../types';
 import { formatInr } from '../utils/currency';
 import { PORTAL_TEXT, usePortalLanguage } from '../utils/i18n';
+import { extractOrderPayload, normalizeOrderList } from '../utils/orderUtils';
 import { LanguageToggle } from './LanguageToggle';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -131,8 +132,8 @@ export function ManagementDashboardView({
           const data = await fetchJson<{ products: ManagementProductRow[] }>(url);
           setProducts(data.products || []);
         } else if (tab === 'orders') {
-          const data = await fetchJson<{ orders: OrderRequestRecord[] }>('/api/management/orders');
-          setOrders(data.orders || []);
+          const data = await fetchJson<{ orders?: unknown }>('/api/management/orders');
+          setOrders(normalizeOrderList(data.orders));
         } else if (tab === 'sales') {
           const data = await fetchJson<{ sales: SaleRecord[] }>('/api/management/sales');
           setSales(data.sales || []);
@@ -181,11 +182,16 @@ export function ManagementDashboardView({
         onLogout();
         return;
       }
-      const data = (await res.json()) as { ok?: boolean; error?: string; order?: OrderRequestRecord };
-      if (!res.ok || !data.ok || !data.order) {
+      const data = (await res.json()) as { ok?: boolean; error?: string; order?: unknown };
+      const updated = extractOrderPayload(data);
+      if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Could not update order status');
       }
-      setOrders((prev) => prev.map((o) => (o.Order_ID === orderId ? data.order! : o)));
+      if (updated) {
+        setOrders((prev) => prev.map((o) => (o && o.Order_ID === orderId ? updated : o)).filter(Boolean));
+      } else {
+        await loadTabData('orders');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update order status');
     } finally {

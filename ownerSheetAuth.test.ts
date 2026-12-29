@@ -540,6 +540,7 @@ globalThis.fetch = async (input, init) => {
     env.NODE_ENV = 'production';
     env.PORT = String(port);
     env.KMS_DATA_DIR = dataDir;
+    env.SKIP_DB_SYNC = '1';
     const child = spawn(tsxBin, ['--import', preloadFile, 'server.ts'], {
       cwd: process.cwd(),
       env,

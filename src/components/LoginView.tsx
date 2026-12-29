@@ -71,14 +71,17 @@ export function LoginView({
   // Customer Forgot Password state
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
-  const [recoveryStep, setRecoveryStep] = useState<'REQUEST' | 'VERIFY'>('REQUEST');
+  const [recoveryStep, setRecoveryStep] = useState<'REQUEST' | 'VERIFY' | 'RESET'>('REQUEST');
   const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryAuthToken, setRecoveryAuthToken] = useState('');
   const [recoveryNewPass, setRecoveryNewPass] = useState('');
   const [recoveryConfirmPass, setRecoveryConfirmPass] = useState('');
+  const [showRecoveryPassword, setShowRecoveryPassword] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryRequiresAssisted, setRecoveryRequiresAssisted] = useState(false);
+  const [loginSuccessBanner, setLoginSuccessBanner] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -173,6 +176,7 @@ export function LoginView({
     setRecoveryBusy(true);
     setRecoveryError(null);
     setRecoveryNotice(null);
+    setRecoveryRequiresAssisted(false);
     try {
       const res = await fetch('/api/customer/auth/forgot-password', {
         method: 'POST',
@@ -187,10 +191,50 @@ export function LoginView({
         }
         throw new Error(data.error || 'Unable to request password recovery.');
       }
+      setRecoveryCode('');
+      setRecoveryAuthToken('');
       setRecoveryStep('VERIFY');
-      setRecoveryNotice(data.message || 'Recovery code generated.');
+      setRecoveryNotice(data.message || 'Recovery code sent. Enter the 6-digit code below to verify.');
     } catch (err) {
       setRecoveryError(err instanceof Error ? err.message : 'Recovery request failed.');
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
+
+  async function handleVerifyRecoveryCode(e: FormEvent) {
+    e.preventDefault();
+    setRecoveryBusy(true);
+    setRecoveryError(null);
+    setRecoveryNotice(null);
+    try {
+      const cleanId = recoveryIdentifier.trim();
+      const cleanCode = recoveryCode.replace(/\D/g, '').slice(0, 6);
+      if (!cleanId) {
+        throw new Error('Customer ID, Username, or 10-digit Mobile number is required.');
+      }
+      if (!/^\d{6}$/.test(cleanCode)) {
+        throw new Error('Please enter the 6-digit recovery code.');
+      }
+      const res = await fetch('/api/customer/auth/verify-reset-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          identifier: cleanId,
+          recoveryCode: cleanCode,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok || !data.resetAuthToken) {
+        throw new Error(data.error || 'Invalid recovery code.');
+      }
+      setRecoveryAuthToken(String(data.resetAuthToken));
+      setRecoveryCode('');
+      setRecoveryStep('RESET');
+      setRecoveryNotice(data.message || 'Recovery code verified. Please set your new password.');
+    } catch (err) {
+      setRecoveryError(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
       setRecoveryBusy(false);
     }
@@ -201,6 +245,9 @@ export function LoginView({
     setRecoveryBusy(true);
     setRecoveryError(null);
     try {
+      if (recoveryNewPass.length < 6) {
+        throw new Error('New password must be at least 6 characters.');
+      }
       if (recoveryNewPass !== recoveryConfirmPass) {
         throw new Error('New passwords do not match.');
       }
@@ -210,7 +257,7 @@ export function LoginView({
         credentials: 'same-origin',
         body: JSON.stringify({
           identifier: recoveryIdentifier.trim(),
-          recoveryCode: recoveryCode.trim(),
+          resetAuthToken: recoveryAuthToken,
           newPassword: recoveryNewPass,
           confirmNewPassword: recoveryConfirmPass,
         }),
@@ -221,12 +268,18 @@ export function LoginView({
       }
       setShowForgotPassword(false);
       setUsername(recoveryIdentifier.trim());
+      setPassword('');
       setError(null);
+      setLoginSuccessBanner(
+        data.message || 'Password reset successfully. Please sign in with your new password.'
+      );
       setRecoveryNotice(null);
       setRecoveryStep('REQUEST');
       setRecoveryCode('');
+      setRecoveryAuthToken('');
       setRecoveryNewPass('');
       setRecoveryConfirmPass('');
+      setRecoveryRequiresAssisted(false);
     } catch (err) {
       setRecoveryError(err instanceof Error ? err.message : 'Password reset failed.');
     } finally {
@@ -238,6 +291,7 @@ export function LoginView({
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    setLoginSuccessBanner(null);
     try {
       const cleanUsername = username.replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').trim();
       const endpoint = isFirstOwnerSetup
@@ -266,6 +320,9 @@ export function LoginView({
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       const rawText = await res.text();
       if (!contentType.includes('application/json')) {
+        if (res.status === 404) {
+          throw new Error('Authentication API endpoint not found. Please refresh the app or contact the Owner.');
+        }
         throw new Error(t.unexpectedResponse);
       }
       const data = JSON.parse(rawText) as {
@@ -283,6 +340,9 @@ export function LoginView({
         };
       };
       if (!res.ok || !data.ok || !data.user) {
+        if (res.status === 404) {
+          throw new Error(data.error || 'Authentication API endpoint not found.');
+        }
         throw new Error(data.error || t.authFailed);
       }
       onAuthenticated({
@@ -717,7 +777,7 @@ export function LoginView({
                 <input
                   type="text"
                   required
-                  minLength={3}
+                  minLength={2}
                   autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -768,6 +828,10 @@ export function LoginView({
                         setRecoveryIdentifier(username.trim());
                         setRecoveryError(null);
                         setRecoveryNotice(null);
+                        setRecoveryCode('');
+                        setRecoveryAuthToken('');
+                        setRecoveryNewPass('');
+                        setRecoveryConfirmPass('');
                         setRecoveryStep('REQUEST');
                         setRecoveryRequiresAssisted(false);
                         setShowForgotPassword(true);
@@ -799,6 +863,16 @@ export function LoginView({
                   </button>
                 </div>
               </div>
+
+              {loginSuccessBanner && (
+                <div
+                  role="status"
+                  className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-xs text-emerald-800 dark:text-emerald-300 flex items-start gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{loginSuccessBanner}</span>
+                </div>
+              )}
 
               {error && (
                 <div
@@ -855,6 +929,12 @@ export function LoginView({
                       setShowForgotPassword(false);
                       setRecoveryError(null);
                       setRecoveryNotice(null);
+                      setRecoveryCode('');
+                      setRecoveryAuthToken('');
+                      setRecoveryNewPass('');
+                      setRecoveryConfirmPass('');
+                      setRecoveryStep('REQUEST');
+                      setRecoveryRequiresAssisted(false);
                     }}
                     className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
                   >
@@ -869,29 +949,22 @@ export function LoginView({
                 )}
 
                 {recoveryError && (
-                  <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300">
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300"
+                  >
                     {recoveryError}
                   </div>
                 )}
 
                 {recoveryRequiresAssisted && (
-                  <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 leading-relaxed space-y-2">
+                  <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 leading-relaxed space-y-1.5">
                     <p className="font-semibold">
-                      Account Security Policy: Unverified mobile numbers cannot be reset without store assistance.
+                      Store-Assisted Recovery Available
                     </p>
                     <p>
-                      Please visit the KMS Auto Traders counter or contact Owner support with your Customer ID/Mobile. The store will verify your identity and generate a 6-digit recovery code.
+                      Visit the KMS Auto Traders counter or contact Owner support with your Customer ID/Mobile to receive a 6-digit recovery code. Any existing store-provided code remains valid.
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRecoveryStep('VERIFY');
-                        setRecoveryRequiresAssisted(false);
-                      }}
-                      className="text-xs font-bold text-[#2563EB] dark:text-blue-400 underline cursor-pointer"
-                    >
-                      I already have a store-provided recovery code →
-                    </button>
                   </div>
                 )}
 
@@ -899,14 +972,14 @@ export function LoginView({
                   <form onSubmit={handleRequestRecovery} className="space-y-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1.5">
-                        {t.customerMobileLabel} or {t.customerIdLabel}
+                        {t.customerIdLabel}
                       </label>
                       <input
                         type="text"
                         required
                         value={recoveryIdentifier}
                         onChange={(e) => setRecoveryIdentifier(e.target.value)}
-                        placeholder="e.g. 9876543210 or KMS-C-1001"
+                        placeholder="e.g. KMS-C-1001 or 9876543210"
                         className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600"
                       />
                     </div>
@@ -919,9 +992,40 @@ export function LoginView({
                       {recoveryBusy && <Loader2 className="w-4 h-4 animate-spin" />}
                       Check Verification &amp; Request Code
                     </button>
+
+                    <div className="pt-1 border-t border-slate-100 dark:border-zinc-800 text-center">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryError(null);
+                          setRecoveryNotice(null);
+                          setRecoveryRequiresAssisted(false);
+                          setRecoveryCode('');
+                          setRecoveryAuthToken('');
+                          setRecoveryStep('VERIFY');
+                        }}
+                        className="text-xs font-bold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        I already have a store-provided recovery code →
+                      </button>
+                    </div>
                   </form>
-                ) : (
-                  <form onSubmit={handleResetPassword} className="space-y-3.5">
+                ) : recoveryStep === 'VERIFY' ? (
+                  <form onSubmit={handleVerifyRecoveryCode} className="space-y-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1">
+                        {t.customerIdLabel}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={recoveryIdentifier}
+                        onChange={(e) => setRecoveryIdentifier(e.target.value)}
+                        placeholder="e.g. KMS-C-1001 or 9876543210"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      />
+                    </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1">
                         {t.customerRecoveryCodeLabel} (6 Digits)
@@ -932,6 +1036,7 @@ export function LoginView({
                         maxLength={6}
                         pattern="\d{6}"
                         inputMode="numeric"
+                        autoFocus
                         value={recoveryCode}
                         onChange={(e) => setRecoveryCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                         placeholder="Enter 6-digit code"
@@ -939,19 +1044,53 @@ export function LoginView({
                       />
                     </div>
 
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryError(null);
+                          setRecoveryStep('REQUEST');
+                        }}
+                        className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={recoveryBusy}
+                        className="flex-1 min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {recoveryBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                        {recoveryBusy ? 'Verifying...' : 'Verify Recovery Code'}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleResetPassword} className="space-y-3.5">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1">
                         New Password
                       </label>
-                      <input
-                        type="password"
-                        required
-                        minLength={6}
-                        value={recoveryNewPass}
-                        onChange={(e) => setRecoveryNewPass(e.target.value)}
-                        placeholder="Min 6 characters"
-                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                      />
+                      <div className="relative">
+                        <input
+                          type={showRecoveryPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoFocus
+                          value={recoveryNewPass}
+                          onChange={(e) => setRecoveryNewPass(e.target.value)}
+                          placeholder="Min 6 characters"
+                          className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRecoveryPassword((prev) => !prev)}
+                          aria-label={showRecoveryPassword ? t.hidePassword : t.showPassword}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-200 cursor-pointer"
+                        >
+                          {showRecoveryPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
                     </div>
 
                     <div>
@@ -959,7 +1098,7 @@ export function LoginView({
                         Confirm New Password
                       </label>
                       <input
-                        type="password"
+                        type={showRecoveryPassword ? 'text' : 'password'}
                         required
                         minLength={6}
                         value={recoveryConfirmPass}
@@ -972,10 +1111,17 @@ export function LoginView({
                     <div className="flex items-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setRecoveryStep('REQUEST')}
+                        onClick={() => {
+                          setRecoveryError(null);
+                          setRecoveryNotice(null);
+                          setRecoveryAuthToken('');
+                          setRecoveryNewPass('');
+                          setRecoveryConfirmPass('');
+                          setRecoveryStep('REQUEST');
+                        }}
                         className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer"
                       >
-                        Back
+                        Cancel
                       </button>
                       <button
                         type="submit"

@@ -9,6 +9,13 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 
+const softDeleteColumns = {
+  isDeleted: boolean('is_deleted').notNull().default(false),
+  deletedAt: text('deleted_at'),
+  deletedBy: text('deleted_by'),
+  deletionReason: text('deletion_reason'),
+};
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   firebaseUid: text('firebase_uid').unique(),
@@ -26,9 +33,12 @@ export const users = pgTable('users', {
   designation: text('designation').default(''),
   passwordHash: text('password_hash'),
   salt: text('salt'),
+  sessionVersion: integer('session_version').notNull().default(1),
+  passwordChangedAt: text('password_changed_at'),
   lastLoginAt: text('last_login_at'),
   updatedBy: text('updated_by'),
   active: boolean('active').notNull().default(true),
+  ...softDeleteColumns,
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
@@ -51,36 +61,76 @@ export const products = pgTable('products', {
   gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
   pricingVersion: integer('pricing_version').notNull().default(1),
   lastPriceUpdatedAt: timestamp('last_price_updated_at').defaultNow(),
+  ...softDeleteColumns,
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const purchases = pgTable('purchases', {
   purchaseId: text('purchase_id').primaryKey(),
   date: text('date').notNull(),
-  productId: text('product_id').notNull(),
+  invoiceNo: text('invoice_no').default(''),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   productName: text('product_name').notNull(),
   sku: text('sku').default(''),
   quantity: integer('quantity').notNull(),
   purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }).notNull().default('0'),
+  taxableAmount: numeric('taxable_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
+  gstAmount: numeric('gst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   supplier: text('supplier').default(''),
   brand: text('brand').default(''),
   notes: text('notes').default(''),
   createdBy: text('created_by').default(''),
+  updatedBy: text('updated_by'),
+  rawRecord: jsonb('raw_record'),
+  ...softDeleteColumns,
   createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const purchaseItems = pgTable('purchase_items', {
+  purchaseItemId: text('purchase_item_id').primaryKey(),
+  purchaseId: text('purchase_id')
+    .notNull()
+    .references(() => purchases.purchaseId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  productName: text('product_name').notNull(),
+  sku: text('sku').default(''),
+  quantity: integer('quantity').notNull(),
+  purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }).notNull().default('0'),
+  gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
+  gstAmount: numeric('gst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  lineTotal: numeric('line_total', { precision: 12, scale: 2 }).notNull().default('0'),
+  serialNumbers: jsonb('serial_numbers'),
+  ...softDeleteColumns,
 });
 
 export const sales = pgTable('sales', {
   saleId: text('sale_id').primaryKey(),
   invoiceNumber: text('invoice_number').notNull(),
   date: text('date').notNull(),
+  buyerUserId: text('buyer_user_id').references(() => users.userId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
   customerName: text('customer_name').default(''),
   customerPhone: text('customer_phone').default(''),
   customerCode: text('customer_code'),
   buyerType: text('buyer_type').notNull().default('CUSTOMER'), // CUSTOMER | MECHANIC
-  paymentMode: text('payment_mode').notNull().default('CASH'), // CASH | UPI | CREDIT
+  paymentMode: text('payment_mode').notNull().default('CASH'), // CASH | UPI | CREDIT | BANK | CARD
+  creditStatus: text('credit_status'), // PENDING | PAID
+  creditPaidAt: text('credit_paid_at'),
+  creditSettledMode: text('credit_settled_mode'),
   isGstInvoice: boolean('is_gst_invoice').notNull().default(false),
   gstNumber: text('gst_number').default(''),
+  gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
+  taxableAmount: numeric('taxable_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  manualDiscountAmount: numeric('manual_discount_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   subtotalAmount: numeric('subtotal_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   gstAmount: numeric('gst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull().default('0'),
@@ -90,18 +140,28 @@ export const sales = pgTable('sales', {
   pointsEarned: numeric('points_earned', { precision: 12, scale: 2 }).notNull().default('0'),
   pointsRedeemed: numeric('points_redeemed', { precision: 12, scale: 2 }).notNull().default('0'),
   createdBy: text('created_by').default(''),
-  staffUserId: text('staff_user_id'),
+  updatedBy: text('updated_by'),
+  staffUserId: text('staff_user_id').references(() => users.userId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
   staffCode: text('staff_code'),
   staffName: text('staff_name'),
   idempotencyKey: text('idempotency_key'),
   rawRecord: jsonb('raw_record'),
+  ...softDeleteColumns,
   createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const saleItems = pgTable('sale_items', {
   saleItemId: text('sale_item_id').primaryKey(),
-  saleId: text('sale_id').notNull(),
-  productId: text('product_id').notNull(),
+  saleId: text('sale_id')
+    .notNull()
+    .references(() => sales.saleId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   productName: text('product_name').notNull(),
   sku: text('sku').default(''),
   quantity: integer('quantity').notNull(),
@@ -109,46 +169,80 @@ export const saleItems = pgTable('sale_items', {
   gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
   lineTotal: numeric('line_total', { precision: 12, scale: 2 }).notNull().default('0'),
   serialNumbers: jsonb('serial_numbers'),
+  warrantyMonths: integer('warranty_months'),
+  warrantyStartDate: text('warranty_start_date'),
+  warrantyExpiryDate: text('warranty_expiry_date'),
+  ...softDeleteColumns,
 });
 
 export const stockMovements = pgTable('stock_movements', {
   movementId: text('movement_id').primaryKey(),
   date: text('date').notNull(),
-  productId: text('product_id').notNull(),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   productName: text('product_name').notNull(),
   sku: text('sku').default(''),
   movementType: text('movement_type').notNull(),
   quantityChange: integer('quantity_change').notNull(),
+  stockBefore: integer('stock_before').notNull().default(0),
+  stockAfter: integer('stock_after').notNull().default(0),
   referenceId: text('reference_id').default(''),
   notes: text('notes').default(''),
   createdBy: text('created_by').default(''),
+  ...softDeleteColumns,
 });
 
 export const batterySerials = pgTable('battery_serials', {
   serialRecordId: text('serial_record_id').primaryKey(),
   serialNumber: text('serial_number').notNull().unique(),
-  productId: text('product_id').notNull(),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   productName: text('product_name').notNull(),
   sku: text('sku').default(''),
   brand: text('brand').default(''),
-  purchaseId: text('purchase_id'),
-  saleId: text('sale_id'),
+  purchaseId: text('purchase_id').references(() => purchases.purchaseId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  purchaseInvoiceNumber: text('purchase_invoice_number'),
+  purchaseDate: text('purchase_date'),
+  supplier: text('supplier'),
+  purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }),
+  saleId: text('sale_id').references(() => sales.saleId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
   invoiceNumber: text('invoice_number'),
   customerName: text('customer_name'),
   customerPhone: text('customer_phone'),
   warrantyMonths: integer('warranty_months').default(0),
   warrantyStartDate: text('warranty_start_date'),
   warrantyEndDate: text('warranty_end_date'),
+  notes: text('notes'),
   status: text('status').notNull().default('IN_STOCK'),
   rawRecord: jsonb('raw_record'),
+  ...softDeleteColumns,
+  createdAt: text('created_at'),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const batterySerialAudit = pgTable('battery_serial_audit', {
   auditId: text('audit_id').primaryKey(),
+  serialId: text('serial_id').default(''),
   serialNumber: text('serial_number').notNull(),
-  productId: text('product_id').notNull(),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  sku: text('sku').default(''),
   action: text('action').notNull(),
+  statusBefore: text('status_before').default(''),
+  statusAfter: text('status_after').default(''),
+  referenceId: text('reference_id').default(''),
+  invoiceNo: text('invoice_no'),
+  partyName: text('party_name'),
+  partyMobile: text('party_mobile'),
   actor: text('actor').default(''),
   timestamp: text('timestamp').notNull(),
   details: jsonb('details'),
@@ -162,8 +256,14 @@ export const orders = pgTable('orders', {
   customerName: text('customer_name').default(''),
   contactPhone: text('contact_phone').default(''),
   customerCode: text('customer_code'),
-  buyerUserId: text('buyer_user_id'),
-  staffUserId: text('staff_user_id'),
+  buyerUserId: text('buyer_user_id').references(() => users.userId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  staffUserId: text('staff_user_id').references(() => users.userId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
   staffCode: text('staff_code'),
   staffName: text('staff_name'),
   status: text('status').notNull().default('NEW'),
@@ -175,8 +275,65 @@ export const orders = pgTable('orders', {
   notes: text('notes').default(''),
   items: jsonb('items'),
   idempotencyKey: text('idempotency_key'),
+  ...softDeleteColumns,
   updatedAt: timestamp('updated_at').defaultNow(),
   createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const payments = pgTable('payments', {
+  paymentId: text('payment_id').primaryKey(),
+  paymentType: text('payment_type').notNull(), // SALE_RECEIPT | CREDIT_SETTLEMENT | PURCHASE_PAYMENT | REFUND
+  saleId: text('sale_id').references(() => sales.saleId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  purchaseId: text('purchase_id').references(() => purchases.purchaseId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  customerUserId: text('customer_user_id').references(() => users.userId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  partyName: text('party_name').default(''),
+  paymentMode: text('payment_mode').notNull().default('CASH'),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  paymentDate: text('payment_date').notNull(),
+  referenceNo: text('reference_no').default(''),
+  status: text('status').notNull().default('COMPLETED'), // COMPLETED | PENDING | REVERSED | VOIDED
+  notes: text('notes').default(''),
+  createdBy: text('created_by').default(''),
+  ...softDeleteColumns,
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const gstRecords = pgTable('gst_records', {
+  gstRecordId: text('gst_record_id').primaryKey(),
+  recordType: text('record_type').notNull(), // OUTPUT_SALE | INPUT_PURCHASE | CREDIT_NOTE
+  saleId: text('sale_id').references(() => sales.saleId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  purchaseId: text('purchase_id').references(() => purchases.purchaseId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  invoiceNumber: text('invoice_number').notNull(),
+  invoiceDate: text('invoice_date').notNull(),
+  partyName: text('party_name').default(''),
+  gstNumber: text('gst_number').default(''),
+  taxableAmount: numeric('taxable_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
+  cgstAmount: numeric('cgst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  sgstAmount: numeric('sgst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  igstAmount: numeric('igst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  totalGstAmount: numeric('total_gst_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  totalInvoiceAmount: numeric('total_invoice_amount', { precision: 12, scale: 2 }).notNull().default('0'),
+  status: text('status').notNull().default('ACTIVE'), // ACTIVE | CANCELLED | ADJUSTED
+  ...softDeleteColumns,
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const settings = pgTable('settings', {
@@ -211,11 +368,14 @@ export const visitorLeads = pgTable('visitor_leads', {
   consentUpdatedAt: text('consent_updated_at'),
   unsubscribeTokenHash: text('unsubscribe_token_hash'),
   unsubscribeTokenExpiresAt: text('unsubscribe_token_expires_at'),
+  ...softDeleteColumns,
 });
 
 export const leadConsentAudit = pgTable('lead_consent_audit', {
   auditId: text('audit_id').primaryKey(),
-  leadId: text('lead_id').notNull(),
+  leadId: text('lead_id')
+    .notNull()
+    .references(() => visitorLeads.leadId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   email: text('email').notNull(),
   action: text('action').notNull(),
   previousConsent: boolean('previous_consent'),
@@ -237,6 +397,9 @@ export const customerEnquiries = pgTable('customer_enquiries', {
   message: text('message').default(''),
   status: text('status').notNull().default('NEW'),
   date: text('date').notNull(),
+  idempotencyKey: text('idempotency_key'),
+  updatedAt: text('updated_at'),
+  ...softDeleteColumns,
 });
 
 export const pricingSettings = pgTable('pricing_settings', {
@@ -273,7 +436,9 @@ export const pricingBrandMargins = pgTable('pricing_brand_margins', {
 });
 
 export const pricingProductMargins = pgTable('pricing_product_margins', {
-  productId: text('product_id').primaryKey(),
+  productId: text('product_id')
+    .primaryKey()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   sku: text('sku').default(''),
   productName: text('product_name').default(''),
   retailMarginPct: numeric('retail_margin_pct', { precision: 6, scale: 2 }).notNull(),
@@ -319,7 +484,9 @@ export const pricingVersions = pgTable('pricing_versions', {
 export const priceHistoryAudit = pgTable('price_history_audit', {
   historyId: text('history_id').primaryKey(),
   batchId: text('batch_id').default(''),
-  productId: text('product_id').notNull(),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   productName: text('product_name').notNull(),
   sku: text('sku').default(''),
   brand: text('brand').default(''),
@@ -363,13 +530,16 @@ export const mechanicLoyaltySlabs = pgTable('mechanic_loyalty_slabs', {
   rewardExpiryDays: integer('reward_expiry_days').notNull().default(90),
   enabled: boolean('enabled').notNull().default(true),
   updatedBy: text('updated_by').default(''),
+  ...softDeleteColumns,
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const mechanicMonthlySummaries = pgTable('mechanic_monthly_summaries', {
   summaryKey: text('summary_key').primaryKey(), // `${mechanicUserId}:${monthKey}`
   monthKey: text('month_key').notNull(),
-  mechanicUserId: text('mechanic_user_id').notNull(),
+  mechanicUserId: text('mechanic_user_id')
+    .notNull()
+    .references(() => users.userId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   mechanicName: text('mechanic_name').notNull(),
   totalNetPurchases: numeric('total_net_purchases', { precision: 12, scale: 2 }).notNull().default('0'),
   invoiceCount: integer('invoice_count').notNull().default(0),
@@ -390,9 +560,14 @@ export const mechanicMonthlySummaries = pgTable('mechanic_monthly_summaries', {
 
 export const mechanicInvoiceDiscounts = pgTable('mechanic_invoice_discounts', {
   discountId: text('discount_id').primaryKey(),
-  saleId: text('sale_id').notNull().unique(),
+  saleId: text('sale_id')
+    .notNull()
+    .unique()
+    .references(() => sales.saleId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   invoiceNo: text('invoice_no').notNull(),
-  mechanicUserId: text('mechanic_user_id').notNull(),
+  mechanicUserId: text('mechanic_user_id')
+    .notNull()
+    .references(() => users.userId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   monthKey: text('month_key').notNull(),
   grossAmount: numeric('gross_amount', { precision: 12, scale: 2 }).notNull().default('0'),
   discountPct: numeric('discount_pct', { precision: 6, scale: 2 }).notNull().default('0'),
@@ -408,7 +583,9 @@ export const mechanicInvoiceDiscounts = pgTable('mechanic_invoice_discounts', {
 export const mechanicRewardLedger = pgTable('mechanic_reward_ledger', {
   ledgerId: text('ledger_id').primaryKey(),
   idempotencyKey: text('idempotency_key').notNull().unique(),
-  mechanicUserId: text('mechanic_user_id').notNull(),
+  mechanicUserId: text('mechanic_user_id')
+    .notNull()
+    .references(() => users.userId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   monthKey: text('month_key').default(''),
   entryType: text('entry_type').notNull(), // MONTHLY_REWARD_CREDIT | WALLET_REDEMPTION | MANUAL_ADJUSTMENT | CREDIT_NOTE | EXPIRY
   direction: text('direction').notNull(), // CREDIT | DEBIT
@@ -428,7 +605,9 @@ export const mechanicRewardSettlements = pgTable('mechanic_reward_settlements', 
   settlementId: text('settlement_id').primaryKey(),
   idempotencyKey: text('idempotency_key').notNull().unique(),
   monthKey: text('month_key').notNull(),
-  mechanicUserId: text('mechanic_user_id').notNull(),
+  mechanicUserId: text('mechanic_user_id')
+    .notNull()
+    .references(() => users.userId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   settlementMethod: text('settlement_method').notNull(), // WALLET_CREDIT | CREDIT_NOTE
   amount: numeric('amount', { precision: 12, scale: 2 }).notNull().default('0'),
   creditNoteNumber: text('credit_note_number').default(''),
@@ -437,6 +616,7 @@ export const mechanicRewardSettlements = pgTable('mechanic_reward_settlements', 
   approvedBy: text('approved_by').notNull(),
   approvedAt: text('approved_at').notNull(),
   notes: text('notes').default(''),
+  ...softDeleteColumns,
 });
 
 export const expenses = pgTable('expenses', {
@@ -451,6 +631,7 @@ export const expenses = pgTable('expenses', {
   notes: text('notes').default(''),
   status: text('status').notNull().default('RECORDED'),
   createdBy: text('created_by').notNull().default(''),
+  ...softDeleteColumns,
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
@@ -473,13 +654,16 @@ export const securityAuditLogs = pgTable('security_audit_logs', {
 export const backupLogs = pgTable('backup_logs', {
   backupId: text('backup_id').primaryKey(),
   action: text('action').notNull(),
+  backupTier: text('backup_tier').notNull().default('MANUAL'), // DAILY | WEEKLY | MONTHLY | PRE_DEPLOY | PRE_MIGRATION | MANUAL
   databaseName: text('database_name').notNull(),
   tableCount: integer('table_count').notNull().default(0),
   totalRows: integer('total_rows').notNull().default(0),
   encryptedByteSize: integer('encrypted_byte_size').notNull().default(0),
   encryptedSha256: text('encrypted_sha256').default(''),
   primaryPath: text('primary_path').default(''),
+  secondaryPath: text('secondary_path').default(''),
   verifiedOk: boolean('verified_ok').notNull().default(false),
+  restoreTestedAt: text('restore_tested_at'),
   performedBy: text('performed_by').notNull().default('SYSTEM'),
   details: jsonb('details'),
   createdAt: timestamp('created_at').defaultNow(),
@@ -505,7 +689,9 @@ export const staffIncentiveSettings = pgTable('staff_incentive_settings', {
 export const staffIncentiveApprovals = pgTable('staff_incentive_approvals', {
   approvalId: text('approval_id').primaryKey(),
   monthKey: text('month_key').notNull(),
-  staffUserId: text('staff_user_id').notNull(),
+  staffUserId: text('staff_user_id')
+    .notNull()
+    .references(() => users.userId, { onDelete: 'restrict', onUpdate: 'cascade' }),
   staffCode: text('staff_code').notNull(),
   staffName: text('staff_name').notNull(),
   invoiceCount: integer('invoice_count').notNull().default(0),
@@ -518,5 +704,46 @@ export const staffIncentiveApprovals = pgTable('staff_incentive_approvals', {
   approvedBy: text('approved_by').default(''),
   approvedAt: text('approved_at'),
   notes: text('notes').default(''),
+  ...softDeleteColumns,
   updatedAt: timestamp('updated_at').defaultNow(),
 });
+
+export const specialOffers = pgTable('special_offers', {
+  offerId: text('offer_id').primaryKey(),
+  productId: text('product_id')
+    .notNull()
+    .unique()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  displayOrder: integer('display_order').notNull().default(1),
+  active: boolean('active').notNull().default(true),
+  published: boolean('published').notNull().default(false),
+  publishedAt: text('published_at'),
+  publishedBy: text('published_by').default(''),
+  updatedBy: text('updated_by').default(''),
+  ...softDeleteColumns,
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const specialOfferLeads = pgTable('special_offer_leads', {
+  leadId: text('lead_id').primaryKey(),
+  offerId: text('offer_id').references(() => specialOffers.offerId, {
+    onDelete: 'restrict',
+    onUpdate: 'cascade',
+  }),
+  productId: text('product_id')
+    .notNull()
+    .references(() => products.productId, { onDelete: 'restrict', onUpdate: 'cascade' }),
+  productName: text('product_name').notNull(),
+  customerMobile: text('customer_mobile').notNull(),
+  enquiryAt: text('enquiry_at').notNull(),
+  leadStatus: text('lead_status').notNull().default('New'), // New | Contacted | Completed
+  source: text('source').notNull().default('Special Offers'),
+  statusNotes: text('status_notes').default(''),
+  statusHistory: jsonb('status_history'),
+  updatedBy: text('updated_by').default(''),
+  ...softDeleteColumns,
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+

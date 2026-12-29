@@ -11,6 +11,7 @@ import {
   Mail,
   MapPin,
   MessageSquare,
+  Pencil,
   Phone,
   RefreshCw,
   Settings,
@@ -31,6 +32,7 @@ import type {
   OwnerNotificationsResponse,
 } from '../types';
 import { formatInr } from '../utils/currency';
+import { normalizeOrderList } from '../utils/orderUtils';
 import { EmptyState, LoadingState, PageHeader, SearchBar, StatusBadge } from './erp';
 
 interface OwnerCustomersPanelProps {
@@ -90,6 +92,55 @@ export function OwnerCustomersPanel({
   const [smsEnabled, setSmsEnabled] = useState(true);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [markingRead, setMarkingRead] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState<OwnerCustomerSummary | null>(null);
+  const [editFullName, setEditFullName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editAddress, setEditAddress] = useState('');
+  const [editVehicleModel, setEditVehicleModel] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  function openEditCustomer(c: OwnerCustomerSummary) {
+    setEditingCustomer(c);
+    setEditFullName(c.Full_Name || '');
+    setEditPhone(c.Phone || '');
+    setEditEmail(c.Email || '');
+    setEditAddress(c.Address || '');
+    setEditVehicleModel((c as OwnerCustomerSummary & { Vehicle_Model?: string }).Vehicle_Model || '');
+  }
+
+  async function handleSaveCustomerEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!editingCustomer) return;
+    setSavingEdit(true);
+    try {
+      const res = await fetch(`/api/owner/customers/${encodeURIComponent(editingCustomer.User_ID)}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          fullName: editFullName.trim(),
+          phone: editPhone.trim(),
+          email: editEmail.trim(),
+          address: editAddress.trim(),
+          vehicleModel: editVehicleModel.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Could not update customer.');
+      onBanner({ type: 'ok', text: `Customer ${editingCustomer.Customer_Code} updated permanently.` });
+      const editedId = editingCustomer.User_ID;
+      setEditingCustomer(null);
+      await loadCustomers();
+      if (selectedCustomerId === editedId) {
+        await loadCustomerDetail(editedId);
+      }
+    } catch (err) {
+      onBanner({ type: 'err', text: err instanceof Error ? err.message : 'Unable to update customer.' });
+    } finally {
+      setSavingEdit(false);
+    }
+  }
 
   useEffect(() => {
     if (!notificationsData?.prefs) return;
@@ -233,7 +284,10 @@ export function OwnerCustomersPanel({
         if (!res.ok || !data.ok) {
           throw new Error(data.error || 'Failed to load customer profile.');
         }
-        setDetail(data);
+        setDetail({
+          ...data,
+          orderRequests: normalizeOrderList(data.orderRequests),
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to load customer profile.';
         setDetail(null);
@@ -889,6 +943,14 @@ export function OwnerCustomersPanel({
                         </button>
                         <button
                           type="button"
+                          onClick={() => openEditCustomer(c)}
+                          className="min-h-[32px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-900 text-[#2563EB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
                           disabled={togglingId === c.User_ID}
                           onClick={() => void handleToggleStatus(c)}
                           className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-50 ${
@@ -1065,6 +1127,15 @@ export function OwnerCustomersPanel({
 
                       <button
                         type="button"
+                        onClick={() => openEditCustomer(detail.customer)}
+                        className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border border-blue-200 dark:border-blue-900 text-[#2563EB] dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Edit Details
+                      </button>
+
+                      <button
+                        type="button"
                         disabled={generatingResetCode}
                         onClick={() => void handleGenerateResetCode(detail.customer.User_ID)}
                         className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer bg-blue-50 text-[#2563EB] dark:bg-blue-950/40 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50"
@@ -1087,7 +1158,7 @@ export function OwnerCustomersPanel({
                           </span>
                         </div>
                         <p className="text-[11px] text-blue-700 dark:text-blue-300">
-                          Provide this 6-digit code to the customer. Valid until {formatDateTime(generatedResetCode.expiresAt)}. Customer enters this on the login Forgot Password screen to set a new password.
+                          Provide this 6-digit code to the customer. Valid until {formatDateTime(generatedResetCode.expiresAt)}. Customer clicks <strong>Forgot Password? → &quot;I already have a store-provided recovery code →&quot;</strong> to verify and set a new password.
                         </p>
                       </div>
                     )}
@@ -1308,6 +1379,104 @@ export function OwnerCustomersPanel({
                 className="min-h-[38px] px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
               >
                 {verifyingId === rejectTarget.User_ID ? 'Rejecting...' : 'Confirm Reject'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingCustomer && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Customer Profile"
+          className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSaveCustomerEdit}
+            className="w-full max-w-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-slate-200 dark:border-zinc-800 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Edit Customer Details
+                </h3>
+                <p className="text-xs font-mono text-emerald-700 dark:text-emerald-400">
+                  {editingCustomer.Customer_Code} (ID preserved)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCustomer(null)}
+                aria-label="Close edit customer modal"
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editFullName}
+                  onChange={(e) => setEditFullName(e.target.value)}
+                  className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Mobile Number (10-digit)</label>
+                <input
+                  type="tel"
+                  required
+                  value={editPhone}
+                  onChange={(e) => setEditPhone(e.target.value)}
+                  className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Email (Optional)</label>
+                <input
+                  type="email"
+                  value={editEmail}
+                  onChange={(e) => setEditEmail(e.target.value)}
+                  className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Address (Optional)</label>
+                <input
+                  type="text"
+                  value={editAddress}
+                  onChange={(e) => setEditAddress(e.target.value)}
+                  className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Vehicle Model (Optional)</label>
+                <input
+                  type="text"
+                  value={editVehicleModel}
+                  onChange={(e) => setEditVehicleModel(e.target.value)}
+                  className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditingCustomer(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="min-h-[38px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+              >
+                {savingEdit ? 'Saving...' : 'Save Customer'}
               </button>
             </div>
           </form>

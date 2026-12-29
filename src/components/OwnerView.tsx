@@ -22,6 +22,7 @@ import {
   IndianRupee,
   Link2,
   Loader2,
+  MessageSquare,
   Package,
   Phone,
   Plus,
@@ -97,11 +98,18 @@ import {
   type SidebarNavItem,
 } from './erp';
 import { broadcastPriceApproval } from '../utils/pricingSync';
+import { extractOrderPayload, normalizeOrderList } from '../utils/orderUtils';
 import { MechanicPriceImportModal } from './MechanicPriceImportModal';
 import { OwnerCustomersPanel } from './OwnerCustomersPanel';
+import { OwnerDataSafetyPanel } from './OwnerDataSafetyPanel';
+import { OwnerEnquiriesPanel } from './OwnerEnquiriesPanel';
+import { OwnerExpensesSection } from './OwnerExpensesSection';
 import { OwnerHomeOffersPanel } from './OwnerHomeOffersPanel';
 import { OwnerLoyaltyPanel } from './OwnerLoyaltyPanel';
+import { OwnerPurchaseEditModal } from './OwnerPurchaseEditModal';
+import { OwnerSaleEditModal } from './OwnerSaleEditModal';
 import { OwnerStaffPanel } from './OwnerStaffPanel';
+import { OwnerUserEditModal, OwnerUserHistoryModal } from './OwnerUserEditModals';
 import { PrintableSaleInvoiceModal } from './PrintableSaleInvoiceModal';
 import { ProductThumb } from './ProductThumb';
 import { PublicHomeVisibilityPanel } from './PublicHomeVisibilityPanel';
@@ -116,6 +124,7 @@ interface OwnerViewProps {
 type OwnerTab =
   | 'overview'
   | 'orders'
+  | 'enquiries'
   | 'products'
   | 'batteries'
   | 'purchases'
@@ -128,7 +137,8 @@ type OwnerTab =
   | 'home-offers'
   | 'customers'
   | 'staff'
-  | 'users';
+  | 'users'
+  | 'data-safety';
 
 export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [tab, setTab] = useState<OwnerTab>('overview');
@@ -152,6 +162,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [users, setUsers] = useState<SafeUser[]>([]);
   const [userQuery, setUserQuery] = useState('');
   const [orders, setOrders] = useState<OrderRequestRecord[]>([]);
+  const [newEnquiriesCount, setNewEnquiriesCount] = useState(0);
   const [customerSearches, setCustomerSearches] = useState<CustomerSearchLeadRecord[]>([]);
   const [orderFilter, setOrderFilter] = useState<'ALL' | 'NEW' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED'>('ALL');
   const [orderBuyerFilter, setOrderBuyerFilter] = useState<'ALL' | 'MECHANIC' | 'CUSTOMER'>('ALL');
@@ -332,11 +343,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       setLoading(true);
       setDashboardError(null);
       try {
-        const [dashRes, setRes, ordRes, chartsRes] = await Promise.all([
+        const [dashRes, setRes, ordRes, chartsRes, enqRes] = await Promise.all([
           fetchJson('/api/owner/dashboard?omitImages=1'),
           fetchJson('/api/owner/settings'),
           fetchJson('/api/owner/orders'),
           fetchJson('/api/owner/overview-charts').catch(() => ({ ok: false })),
+          fetchJson('/api/owner/enquiries').catch(() => ({ ok: false })),
         ]);
         if (dashRes.ok) {
           setSummary(dashRes.summary);
@@ -347,6 +359,13 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         }
         if (chartsRes && chartsRes.ok) {
           setOverviewCharts(chartsRes as OverviewChartsResponse);
+        }
+        if (enqRes && enqRes.ok && Array.isArray(enqRes.enquiries)) {
+          setNewEnquiriesCount(
+            enqRes.enquiries.filter(
+              (item: { Status?: unknown }) => String(item?.Status || '').toUpperCase() === 'NEW'
+            ).length
+          );
         }
         if (setRes.ok) {
           const authoritativeUrl = String(setRes.settings?.appsScriptUrl || '').trim();
@@ -365,8 +384,8 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           setPointValInput(String(pVal));
         }
         if (ordRes.ok) {
-          setOrders(ordRes.orders || []);
-          setCustomerSearches(ordRes.customerSearches || []);
+          setOrders(normalizeOrderList(ordRes.orders));
+          setCustomerSearches(Array.isArray(ordRes.customerSearches) ? ordRes.customerSearches : []);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to load owner dashboard.';
@@ -581,7 +600,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     loadedSecondaryTabsRef.current.clear();
     const currentTab = activeTabRef.current;
     await Promise.all([loadDashboardSummary(), refreshNotificationsOnly()]);
-    if (currentTab !== 'overview' && currentTab !== 'orders' && currentTab !== 'analytics' && currentTab !== 'customers') {
+    if (currentTab !== 'overview' && currentTab !== 'orders' && currentTab !== 'enquiries' && currentTab !== 'analytics' && currentTab !== 'customers') {
       await loadTabSecondaryData(currentTab, true);
     } else if (hasLoadedProductsRef.current) {
       void loadProducts({ refresh: true });
@@ -590,15 +609,28 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   const refreshOrdersOnly = useCallback(async () => {
     try {
-      const res = await fetch('/api/owner/orders', { headers: authHeaders(), cache: 'no-store' });
+      const [res, enqRes] = await Promise.all([
+        fetch('/api/owner/orders', { headers: authHeaders(), cache: 'no-store' }),
+        fetch('/api/owner/enquiries', { headers: authHeaders(), cache: 'no-store' }).catch(() => null),
+      ]);
       if (res.status === 401 || res.status === 403) {
         onLogout();
         return;
       }
-      const ordRes = await res.json();
-      if (ordRes.ok) {
-        setOrders(ordRes.orders || []);
-        setCustomerSearches(ordRes.customerSearches || []);
+      const ordRes = await safeJson<{ ok?: boolean; orders?: any[]; customerSearches?: any[] }>(res).catch(() => null);
+      if (ordRes?.ok) {
+        setOrders(normalizeOrderList(ordRes.orders));
+        setCustomerSearches(Array.isArray(ordRes.customerSearches) ? ordRes.customerSearches : []);
+      }
+      if (enqRes && enqRes.ok) {
+        const enqJson = await safeJson<{ ok?: boolean; enquiries?: any[] }>(enqRes).catch(() => null);
+        if (enqJson?.ok && Array.isArray(enqJson.enquiries)) {
+          setNewEnquiriesCount(
+            enqJson.enquiries.filter(
+              (item: { Status?: unknown }) => String(item?.Status || '').toUpperCase() === 'NEW'
+            ).length
+          );
+        }
       }
     } catch {
       // Silent background poll
@@ -610,7 +642,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }, [loadDashboardSummary, loadSheetsAuthStatus, refreshNotificationsOnly]);
 
   useEffect(() => {
-    if (tab !== 'overview' && tab !== 'orders' && tab !== 'analytics' && tab !== 'customers') {
+    if (tab !== 'overview' && tab !== 'orders' && tab !== 'enquiries' && tab !== 'analytics' && tab !== 'customers') {
       void loadTabSecondaryData(tab);
     }
   }, [tab, loadTabSecondaryData]);
@@ -662,7 +694,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   useEffect(() => {
     if (tab === 'orders') {
       refreshOrdersOnly();
-    } else if (tab === 'users') {
+    } else if (tab === 'users' || tab === 'data-safety') {
       void refreshSettingsFromServer();
     }
   }, [tab, refreshOrdersOnly, refreshSettingsFromServer]);
@@ -2162,6 +2194,10 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const [salesQuery, setSalesQuery] = useState('');
   const [settlingSaleId, setSettlingSaleId] = useState<string | null>(null);
   const [printingSale, setPrintingSale] = useState<SaleRecord | null>(null);
+  const [editingPurchase, setEditingPurchase] = useState<PurchaseRecord | null>(null);
+  const [editingSale, setEditingSale] = useState<SaleRecord | null>(null);
+  const [editingUser, setEditingUser] = useState<SafeUser | null>(null);
+  const [historyUser, setHistoryUser] = useState<SafeUser | null>(null);
   const [cancelConfirmSaleId, setCancelConfirmSaleId] = useState<string | null>(null);
   const [cancellingSale, setCancellingSale] = useState(false);
 
@@ -2549,18 +2585,27 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
   async function handleUpdateOrderStatus(orderId: string, status: OrderRequestRecord['Status']) {
     setBanner(null);
-    const res = await fetch(`/api/owner/orders/${orderId}`, {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (!data.ok) {
-      setBanner({ type: 'err', text: data.error || 'Failed to update order status' });
-      return;
+    try {
+      const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setBanner({ type: 'err', text: data?.error || 'Failed to update order status' });
+        return;
+      }
+      const updated = extractOrderPayload(data);
+      const displayNo = updated?.Order_No || orderId;
+      setBanner({ type: 'ok', text: `Order ${displayNo} marked as ${updated?.Status || status}.` });
+      loadAll();
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update order status',
+      });
     }
-    setBanner({ type: 'ok', text: `Order ${data.order.Order_No} marked as ${status}.` });
-    loadAll();
   }
 
   async function handleClearSearchLeads() {
@@ -2585,14 +2630,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   }
 
   function handleBillOrderInSales(order: OrderRequestRecord) {
+    if (!order || !order.Order_ID) return;
     setSaleBuyerType(order.Buyer_Type);
     setSaleBuyerUserId(order.Buyer_User_ID || '');
     setSaleBuyerName(
       order.Contact_Phone ? `${order.Buyer_Name} (${order.Contact_Phone})` : order.Buyer_Name
     );
     setSaleBuyerPhone(order.Contact_Phone || '');
+    const orderItems = Array.isArray(order.Items) ? order.Items : [];
     setSaleCart(
-      order.Items.map((it) => {
+      orderItems.map((it) => {
         const prod = products.find((p) => p.Product_ID === it.Product_ID);
         const isBattery = Boolean(prod && isBatteryProduct(prod));
         return {
@@ -2606,7 +2653,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     setTab('sales');
     setBanner({
       type: 'ok',
-      text: `Loaded Order ${order.Order_No} into Sales billing. Review items and click Complete Sale.`,
+      text: `Loaded Order ${order.Order_No || order.Order_ID} into Sales billing. Review items and click Complete Sale.`,
     });
   }
 
@@ -3520,6 +3567,12 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         icon: Inbox,
         badgeCount: newOrdersCount,
       },
+      {
+        id: 'enquiries',
+        label: 'Enquiries & Leads',
+        icon: MessageSquare,
+        badgeCount: newEnquiriesCount,
+      },
       { id: 'products', label: 'Products & Categories', icon: Package },
       { id: 'batteries', label: 'Battery Serials', icon: BatteryCharging },
       { id: 'purchases', label: 'Purchases', icon: Truck },
@@ -3538,8 +3591,9 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       },
       { id: 'staff', label: 'Staff & Incentives', icon: Award },
       { id: 'users', label: 'Users & Settings', icon: Users },
+      { id: 'data-safety', label: 'Data Safety & Backups', icon: ShieldCheck },
     ],
-    [newOrdersCount, unreadCustomerCount]
+    [newOrdersCount, newEnquiriesCount, unreadCustomerCount]
   );
 
   const notifications = useMemo<NotificationItem[]>(() => {
@@ -3582,6 +3636,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         onAction: () => setTab('orders'),
       });
     }
+    if (newEnquiriesCount > 0) {
+      list.push({
+        id: 'new-enquiries',
+        title: `${newEnquiriesCount} New Customer Enquir${newEnquiriesCount === 1 ? 'y' : 'ies'}`,
+        detail: 'Public spare part & business enquiries awaiting response.',
+        tone: 'info',
+        actionLabel: 'View Enquiries',
+        onAction: () => setTab('enquiries'),
+      });
+    }
     if ((summary?.lowStockCount ?? 0) > 0) {
       list.push({
         id: 'low-stock',
@@ -3621,6 +3685,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
     authHeaders,
     refreshNotificationsOnly,
     newOrdersCount,
+    newEnquiriesCount,
     summary?.lowStockCount,
     overviewCharts,
     sheetsAuthStatus?.expired,
@@ -3663,15 +3728,16 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
       }
     }
     for (const ord of orders) {
+      if (!ord || !ord.Order_No) continue;
       if (
         ord.Order_No.toLowerCase().includes(q) ||
-        ord.Buyer_Name.toLowerCase().includes(q) ||
-        ord.Contact_Phone.toLowerCase().includes(q)
+        (ord.Buyer_Name || '').toLowerCase().includes(q) ||
+        (ord.Contact_Phone || '').toLowerCase().includes(q)
       ) {
         results.push({
           id: `ord-${ord.Order_ID}`,
-          label: `${ord.Order_No} · ${ord.Buyer_Name}`,
-          meta: `${ord.Status} · ₹${ord.Total_Amount.toFixed(2)}`,
+          label: `${ord.Order_No} · ${ord.Buyer_Name || 'Customer'}`,
+          meta: `${ord.Status} · ₹${Number(ord.Total_Amount || 0).toFixed(2)}`,
           group: 'Order',
           onSelect: () => {
             setOrderQuery(ord.Order_No);
@@ -4323,18 +4389,20 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
   const filteredOrders = useMemo(() => {
     const q = orderQuery.trim().toLowerCase();
     return orders.filter((o) => {
+      if (!o || !o.Order_No) return false;
       if (orderFilter !== 'ALL' && o.Status !== orderFilter) return false;
       if (orderBuyerFilter !== 'ALL' && o.Buyer_Type !== orderBuyerFilter) return false;
       if (!q) return true;
+      const items = Array.isArray(o.Items) ? o.Items : [];
       return (
         o.Order_No.toLowerCase().includes(q) ||
-        o.Buyer_Name.toLowerCase().includes(q) ||
-        o.Contact_Phone.toLowerCase().includes(q) ||
+        (o.Buyer_Name || '').toLowerCase().includes(q) ||
+        (o.Contact_Phone || '').toLowerCase().includes(q) ||
         (o.Search_Query || '').toLowerCase().includes(q) ||
         (o.Notes || '').toLowerCase().includes(q) ||
-        o.Items.some(
+        items.some(
           (it) =>
-            it.Product_Name.toLowerCase().includes(q) || it.SKU.toLowerCase().includes(q)
+            (it.Product_Name || '').toLowerCase().includes(q) || (it.SKU || '').toLowerCase().includes(q)
         )
       );
     });
@@ -4559,7 +4627,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
               </div>
               <div className="divide-y divide-slate-100 dark:divide-zinc-800">
                 {orders
-                  .filter((o) => o.Status === 'NEW')
+                  .filter((o) => o && o.Order_No && o.Status === 'NEW')
                   .slice(0, 4)
                   .map((ord) => (
                     <div key={ord.Order_ID} className="py-2.5 flex items-center justify-between gap-3 text-xs">
@@ -4569,7 +4637,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         <span className="font-semibold text-slate-700 dark:text-zinc-200 truncate">{ord.Buyer_Name}</span>
                       </div>
                       <span className="font-mono font-bold tabular-nums shrink-0 text-[#12345A] dark:text-blue-300">
-                        ₹{ord.Total_Amount.toFixed(2)}
+                        ₹{Number(ord.Total_Amount || 0).toFixed(2)}
                       </span>
                     </div>
                   ))}
@@ -4759,24 +4827,24 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
 
                         <div className="text-left sm:text-right shrink-0 font-mono tabular-nums">
                           <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
-                            ₹{ord.Total_Amount.toFixed(2)}
+                            ₹{Number(ord.Total_Amount || 0).toFixed(2)}
                           </div>
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
-                            Est. +{ord.Estimated_Points} pts
+                            Est. +{Number(ord.Estimated_Points || 0)} pts
                           </div>
                         </div>
                       </div>
 
-                      {ord.Items.length > 0 && (
+                      {Array.isArray(ord.Items) && ord.Items.length > 0 && (
                         <div className="text-xs text-slate-700 dark:text-zinc-300 space-y-1 pl-3 border-l border-slate-200 dark:border-zinc-700">
-                          {ord.Items.map((it) => (
-                            <div key={it.Product_ID} className="flex items-center justify-between gap-2">
+                          {ord.Items.map((it, idx) => (
+                            <div key={`${it.Product_ID || idx}`} className="flex items-center justify-between gap-2">
                               <span className="truncate">
                                 <span className="font-semibold">{it.Product_Name}</span>{' '}
                                 <span className="font-mono text-slate-500 dark:text-zinc-400">({it.SKU})</span>
                               </span>
                               <span className="font-mono tabular-nums shrink-0">
-                                {it.Quantity} × ₹{it.Unit_Price.toFixed(2)} = ₹{it.Line_Total.toFixed(2)}
+                                {it.Quantity} × ₹{Number(it.Unit_Price || 0).toFixed(2)} = ₹{Number(it.Line_Total || 0).toFixed(2)}
                               </span>
                             </div>
                           ))}
@@ -4799,7 +4867,7 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                       )}
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {ord.Items.length > 0 && ord.Status !== 'COMPLETED' && ord.Status !== 'CANCELLED' && (
+                        {Array.isArray(ord.Items) && ord.Items.length > 0 && ord.Status !== 'COMPLETED' && ord.Status !== 'CANCELLED' && (
                           <button
                             type="button"
                             onClick={() => handleBillOrderInSales(ord)}
@@ -6665,6 +6733,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           />
         )}
 
+        {/* 2B-2. CUSTOMER ENQUIRIES & LEADS TAB */}
+        {tab === 'enquiries' && (
+          <OwnerEnquiriesPanel
+            authHeaders={authHeaders}
+            onUnauthorized={onLogout}
+            onBanner={setBanner}
+            onEnquiriesChange={(list) =>
+              setNewEnquiriesCount(list.filter((e) => e.Status === 'NEW').length)
+            }
+          />
+        )}
+
         {/* 2C. WEBSITE VISITOR ANALYTICS, EMAIL LEADS & CUSTOMER ENQUIRIES TAB */}
         {tab === 'analytics' && (
           <VisitorAnalyticsPanel
@@ -7058,12 +7138,22 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                 subtitle="Stock inward bills, batch serial intake, and supplier invoices."
                 icon={<Truck className="w-5 h-5" />}
                 actions={
-                  <div className="text-right font-mono">
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
-                      Total Recorded Inflow
-                    </div>
-                    <div className="text-sm font-extrabold text-[#12345A] dark:text-blue-300 tabular-nums">
-                      ₹{purchases.reduce((sum, p) => sum + Number(p.Total_Amount || 0), 0).toFixed(2)}
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void loadAll()}
+                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
+                      Refresh
+                    </button>
+                    <div className="text-right font-mono">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                        Total Recorded Inflow
+                      </div>
+                      <div className="text-sm font-extrabold text-[#12345A] dark:text-blue-300 tabular-nums">
+                        ₹{purchases.reduce((sum, p) => sum + Number(p.Total_Amount || 0), 0).toFixed(2)}
+                      </div>
                     </div>
                   </div>
                 }
@@ -7104,7 +7194,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                               +{pur.Quantity} units
                             </div>
                             <div className="text-xs text-slate-500">₹{pur.Total_Amount.toFixed(2)}</div>
+                            {(pur.Gst_Amount || 0) > 0 && (
+                              <div className="text-[10px] text-slate-400">incl. {pur.Gst_Rate}% GST</div>
+                            )}
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => setEditingPurchase(pur)}
+                            className="min-h-[38px] px-3 rounded-lg border border-blue-200 dark:border-blue-900 text-[#2563EB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeletePurchase({ id: pur.Purchase_ID, invoiceNo: pur.Invoice_No })}
@@ -7128,8 +7229,18 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           <div className="space-y-6">
             <PageHeader
               title="Sales & Invoices"
-              subtitle="Create retail and mechanic trade invoices, manage battery warranty serials, drafts, and credit settlements."
+              subtitle="Create retail and mechanic trade invoices, edit items/GST/discounts, manage battery warranty serials, drafts, and credit settlements."
               icon={<ShoppingCart className="w-5 h-5" />}
+              actions={
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
+                  Refresh Invoices
+                </button>
+              }
             />
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <form
@@ -7782,8 +7893,19 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                               className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                             >
                               <Printer className="w-3 h-3" />
-                              Print Invoice
+                              View / Print
                             </button>
+
+                            {!isCancelled && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingSale(s)}
+                                className="min-h-[32px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-900 text-[#2563EB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                Edit
+                              </button>
+                            )}
 
                             {isDraft && (
                               <button
@@ -8531,6 +8653,13 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                   </div>
                 </div>
 
+                {/* Operating Expenses Management */}
+                <OwnerExpensesSection
+                  authHeaders={authHeaders}
+                  onBanner={setBanner}
+                  onExpensesChanged={() => void loadAll()}
+                />
+
                 {/* Day Book */}
                 <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -9137,17 +9266,35 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
                         </div>
                       </div>
                       {u.Role !== 'OWNER' ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleUserActive(u)}
-                          className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer shrink-0 ${
-                            u.Active
-                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400'
-                              : 'bg-slate-100 dark:bg-zinc-800 text-slate-500'
-                          }`}
-                        >
-                          {u.Active ? 'Active' : 'Disabled'}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setHistoryUser(u)}
+                            className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <History className="w-3 h-3" />
+                            History
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingUser(u)}
+                            className="min-h-[34px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-900 text-[#2563EB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleUserActive(u)}
+                            className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                              u.Active
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400'
+                                : 'bg-slate-100 dark:bg-zinc-800 text-slate-500'
+                            }`}
+                          >
+                            {u.Active ? 'Active' : 'Disabled'}
+                          </button>
+                        </div>
                       ) : (
                         <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0">
                           <Check className="w-3.5 h-3.5" /> Owner
@@ -9811,6 +9958,17 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
           )}
           </div>
         )}
+
+        {tab === 'data-safety' && (
+          <OwnerDataSafetyPanel
+            authHeaders={authHeaders}
+            appsScriptUrl={appsScriptUrl}
+            onRestoredOrImported={() => {
+              void loadAll();
+            }}
+            onBanner={setBanner}
+          />
+        )}
         <MechanicPriceImportModal
           open={showMechanicImportModal}
           appsScriptUrl={appsScriptUrl}
@@ -10122,6 +10280,62 @@ export function OwnerView({ session, onLogout }: OwnerViewProps) {
         onCancel={() => !clearingLeads && setConfirmClearLeads(false)}
         onConfirm={() => void handleClearSearchLeads()}
       />
+
+      {editingPurchase && (
+        <OwnerPurchaseEditModal
+          key={editingPurchase.Purchase_ID}
+          purchase={editingPurchase}
+          products={products}
+          authHeaders={authHeaders}
+          onClose={() => setEditingPurchase(null)}
+          onSaved={(msg) => {
+            setBanner({ type: 'ok', text: msg });
+            void loadAll();
+          }}
+          onError={(msg) => setBanner({ type: 'err', text: msg })}
+        />
+      )}
+
+      {editingSale && (
+        <OwnerSaleEditModal
+          key={editingSale.Sale_ID}
+          sale={editingSale}
+          initialItems={saleItems.filter((it) => it.Sale_ID === editingSale.Sale_ID)}
+          products={products}
+          customers={activeCustomers}
+          mechanics={activeMechanics}
+          authHeaders={authHeaders}
+          onClose={() => setEditingSale(null)}
+          onSaved={(msg) => {
+            setBanner({ type: 'ok', text: msg });
+            void loadAll();
+          }}
+          onError={(msg) => setBanner({ type: 'err', text: msg })}
+        />
+      )}
+
+      {editingUser && (
+        <OwnerUserEditModal
+          key={editingUser.User_ID}
+          user={editingUser}
+          authHeaders={authHeaders}
+          onClose={() => setEditingUser(null)}
+          onSaved={(msg) => {
+            setBanner({ type: 'ok', text: msg });
+            void loadAll();
+          }}
+          onError={(msg) => setBanner({ type: 'err', text: msg })}
+        />
+      )}
+
+      {historyUser && (
+        <OwnerUserHistoryModal
+          key={historyUser.User_ID}
+          user={historyUser}
+          authHeaders={authHeaders}
+          onClose={() => setHistoryUser(null)}
+        />
+      )}
     </DashboardLayout>
   );
 }

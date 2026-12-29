@@ -389,6 +389,7 @@ async function runServerEndToEndAuthTest(): Promise<void> {
         PORT: String(appPort),
         NODE_ENV: 'production',
         KMS_DATA_DIR: tmpDir,
+        SKIP_DB_SYNC: '1',
         SESSION_SECRET: 'test-session-secret-users-auth',
       },
       stdio: ['ignore', 'pipe', 'pipe'],

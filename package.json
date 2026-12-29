@@ -9,7 +9,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "backup:pre-deploy": "tsx scripts/backupCli.ts pre-deploy",
+    "backup:pre-migration": "tsx scripts/backupCli.ts pre-migration",
+    "deploy:safety-check": "tsx scripts/deploySafetyCheck.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

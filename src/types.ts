@@ -169,11 +169,16 @@ export interface PurchaseRecord {
   Brand?: string;
   Quantity: number;
   Purchase_Price: number;
+  Taxable_Amount?: number;
+  Gst_Rate?: number;
+  Gst_Amount?: number;
   Total_Amount: number;
   Serial_Numbers?: string[];
   Warranty_Months?: number;
   Notes: string;
   Entered_By: string;
+  Updated_At?: string;
+  Updated_By?: string;
 }
 
 export interface PointsRules {
@@ -216,7 +221,10 @@ export interface SaleRecord {
   Buyer_User_ID: string;
   Buyer_Phone?: string;
   Gross_Amount?: number;
+  Taxable_Amount?: number;
+  Gst_Rate?: number;
   Gst_Amount?: number;
+  Manual_Discount_Amount?: number;
   Invoice_Discount_Pct?: number;
   Invoice_Discount_Amount?: number;
   Wallet_Redeemed_Amount?: number;
@@ -239,6 +247,8 @@ export interface SaleRecord {
   Staff_Name?: string;
   Customer_Code?: string;
   Gst_Enabled?: boolean;
+  Updated_At?: string;
+  Updated_By?: string;
 }
 
 export interface SaleItemRecord {
@@ -756,7 +766,7 @@ export interface MechanicPriceImportResultResponse {
   error?: string;
 }
 
-export type EnquiryStatus = 'NEW' | 'CONTACTED' | 'CLOSED';
+export type EnquiryStatus = 'NEW' | 'CONTACTED' | 'FOLLOW-UP' | 'CONVERTED' | 'CLOSED';
 
 export interface VisitorAnalyticsData {
   totalVisits: number;
@@ -832,6 +842,7 @@ export interface CustomerEnquiryRecord {
   Message: string;
   Status: EnquiryStatus;
   Date: string;
+  Updated_At?: string;
 }
 
 export type MarginSource = 'PRODUCT' | 'CATEGORY' | 'BRAND' | 'GLOBAL';
@@ -1350,6 +1361,80 @@ export interface PublicHomeOfferCard {
 export interface PublicHomeOffersResponse {
   ok: boolean;
   offers: PublicHomeOfferCard[];
+}
+
+export interface SpecialOfferItem {
+  offerId: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  brand: string;
+  category: string;
+  imageUrl: string;
+  displayOrder: number;
+  active: boolean;
+  published: boolean;
+  publishedAt?: string;
+  publishedBy?: string;
+  updatedAt?: string;
+}
+
+export interface PublicSpecialOfferCard {
+  offerId: string;
+  productName: string;
+  imageUrl: string;
+  displayOrder: number;
+}
+
+export interface PublicSpecialOffersResponse {
+  ok: boolean;
+  offers: PublicSpecialOfferCard[];
+}
+
+export type SpecialOfferLeadStatus = 'New' | 'Contacted' | 'Completed';
+
+export interface SpecialOfferLeadHistoryEntry {
+  status: SpecialOfferLeadStatus;
+  note: string;
+  changedBy: string;
+  changedAt: string;
+}
+
+export interface SpecialOfferLeadRecord {
+  leadId: string;
+  offerId: string | null;
+  productId: string;
+  productName: string;
+  customerMobile: string;
+  enquiryAt: string;
+  leadStatus: SpecialOfferLeadStatus;
+  source: string;
+  statusNotes: string;
+  statusHistory: SpecialOfferLeadHistoryEntry[];
+  updatedBy: string;
+}
+
+export interface SpecialOfferLeadsSummary {
+  total: number;
+  newCount: number;
+  contactedCount: number;
+  completedCount: number;
+}
+
+export interface OwnerSpecialOffersResponse {
+  ok: boolean;
+  offers: SpecialOfferItem[];
+  products: OwnerHomeOfferProductOption[];
+  publishedCount: number;
+  activeCount: number;
+  isPublished: boolean;
+  leadsSummary: SpecialOfferLeadsSummary;
+}
+
+export interface OwnerSpecialOfferLeadsResponse {
+  ok: boolean;
+  leads: SpecialOfferLeadRecord[];
+  summary: SpecialOfferLeadsSummary;
 }
 
 export interface ExternalChannelDeliveryStatus {

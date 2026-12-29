@@ -405,3 +405,163 @@ export function buildStaffReportsCsv(
 
   return [header, ...lines].join('\r\n');
 }
+
+export interface CanonicalOrderItemShape {
+  Product_ID: string;
+  Product_Name: string;
+  SKU: string;
+  Quantity: number;
+  Unit_Price: number;
+  Line_Total: number;
+}
+
+export interface CanonicalOrderShape {
+  Order_ID: string;
+  Order_No: string;
+  Date: string;
+  Buyer_Type: 'CUSTOMER' | 'MECHANIC';
+  Buyer_Name: string;
+  Contact_Phone: string;
+  Buyer_User_ID: string;
+  Customer_Code?: string;
+  Request_Kind: 'ORDER' | 'SEARCH_ENQUIRY';
+  Search_Query?: string;
+  Notes: string;
+  Items: CanonicalOrderItemShape[];
+  Subtotal?: number;
+  Gst_Amount?: number;
+  Gst_Enabled?: boolean;
+  Total_Qty?: number;
+  Total_Amount: number;
+  Estimated_Points: number;
+  Status: StaffOrderStatus;
+  Staff_User_ID?: string;
+  Staff_Code?: string;
+  Staff_Name?: string;
+  Idempotency_Key?: string;
+  Updated_At?: string;
+}
+
+const VALID_CANONICAL_ORDER_STATUSES = new Set<StaffOrderStatus>([
+  'NEW',
+  'PENDING',
+  'CONFIRMED',
+  'PROCESSING',
+  'READY_FOR_DELIVERY',
+  'COMPLETED',
+  'CANCELLED',
+]);
+
+export function normalizeCanonicalOrderRecord(raw: unknown): CanonicalOrderShape | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const orderIdRaw = String(r.Order_ID ?? r.orderId ?? '').trim();
+  const orderNoRaw = String(r.Order_No ?? r.orderNo ?? '').trim();
+  const orderId = orderIdRaw || orderNoRaw;
+  const orderNo = orderNoRaw || orderIdRaw;
+  if (!orderId || !orderNo) return null;
+
+  const buyerTypeRaw = String(r.Buyer_Type ?? r.buyerType ?? 'CUSTOMER').trim().toUpperCase();
+  const buyerType: 'CUSTOMER' | 'MECHANIC' = buyerTypeRaw === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER';
+
+  const rawStatus = String(r.Status ?? r.status ?? 'NEW').trim().toUpperCase() as StaffOrderStatus;
+  const status: StaffOrderStatus = VALID_CANONICAL_ORDER_STATUSES.has(rawStatus) ? rawStatus : 'NEW';
+
+  const rawItems = Array.isArray(r.Items ?? r.items) ? ((r.Items ?? r.items) as unknown[]) : [];
+  const items: CanonicalOrderItemShape[] = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue;
+    const it = entry as Record<string, unknown>;
+    const qtyRaw = Number(it.Quantity ?? it.quantity ?? 1);
+    const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.floor(qtyRaw) : 1;
+    const unitRaw = Number(it.Unit_Price ?? it.unitPrice ?? 0);
+    const unitPrice = Number.isFinite(unitRaw) && unitRaw >= 0 ? unitRaw : 0;
+    const lineRaw = Number(it.Line_Total ?? it.lineTotal ?? unitPrice * qty);
+    const lineTotal = Number.isFinite(lineRaw) && lineRaw >= 0 ? lineRaw : unitPrice * qty;
+    items.push({
+      Product_ID: String(it.Product_ID ?? it.productId ?? '').trim(),
+      Product_Name: String(it.Product_Name ?? it.productName ?? it.SKU ?? it.sku ?? 'Spare Part').trim(),
+      SKU: String(it.SKU ?? it.sku ?? '').trim(),
+      Quantity: qty,
+      Unit_Price: unitPrice,
+      Line_Total: lineTotal,
+    });
+  }
+
+  const itemsSummary = String(r.Items_Summary ?? r.itemsSummary ?? '').trim();
+  const notesRaw = String(r.Notes ?? r.notes ?? '').trim();
+  const notes = notesRaw || (items.length === 0 && itemsSummary ? itemsSummary : '');
+  const reqKindRaw = String(r.Request_Kind ?? r.requestKind ?? '').trim().toUpperCase();
+  const requestKind: 'ORDER' | 'SEARCH_ENQUIRY' =
+    reqKindRaw === 'SEARCH_ENQUIRY' || (reqKindRaw !== 'ORDER' && items.length === 0 && !itemsSummary && !r.Staff_User_ID)
+      ? 'SEARCH_ENQUIRY'
+      : 'ORDER';
+
+  const totalAmountRaw = Number(r.Total_Amount ?? r.totalAmount ?? 0);
+  const totalAmount = Number.isFinite(totalAmountRaw) && totalAmountRaw >= 0 ? totalAmountRaw : 0;
+  const estPointsRaw = Number(r.Estimated_Points ?? r.estimatedPoints ?? 0);
+  const estimatedPoints =
+    Number.isFinite(estPointsRaw) && estPointsRaw >= 0 ? Math.floor(estPointsRaw) : 0;
+
+  const subtotalRaw = r.Subtotal ?? r.subtotal;
+  const gstAmountRaw = r.Gst_Amount ?? r.gstAmount;
+  const totalQtyRaw = r.Total_Qty ?? r.totalQty;
+
+  return {
+    Order_ID: orderId,
+    Order_No: orderNo,
+    Date: String(r.Date ?? r.date ?? new Date().toISOString()).trim(),
+    Buyer_Type: buyerType,
+    Buyer_Name:
+      String(r.Buyer_Name ?? r.buyerName ?? r.Customer_Name ?? r.customerName ?? 'Customer').trim() ||
+      'Customer',
+    Contact_Phone: String(r.Contact_Phone ?? r.contactPhone ?? r.Customer_Phone ?? r.customerPhone ?? '').trim(),
+    Buyer_User_ID: String(r.Buyer_User_ID ?? r.buyerUserId ?? '').trim(),
+    ...(String(r.Customer_Code ?? r.customerCode ?? '').trim()
+      ? { Customer_Code: String(r.Customer_Code ?? r.customerCode).trim() }
+      : {}),
+    Request_Kind: requestKind,
+    ...(String(r.Search_Query ?? r.searchQuery ?? '').trim()
+      ? { Search_Query: String(r.Search_Query ?? r.searchQuery).trim() }
+      : {}),
+    Notes: notes,
+    Items: items,
+    ...(subtotalRaw !== undefined && Number.isFinite(Number(subtotalRaw)) ? { Subtotal: Number(subtotalRaw) } : {}),
+    ...(gstAmountRaw !== undefined && Number.isFinite(Number(gstAmountRaw)) ? { Gst_Amount: Number(gstAmountRaw) } : {}),
+    ...(r.Gst_Enabled !== undefined || r.gstEnabled !== undefined
+      ? { Gst_Enabled: Boolean(r.Gst_Enabled ?? r.gstEnabled) }
+      : {}),
+    ...(totalQtyRaw !== undefined && Number.isFinite(Number(totalQtyRaw))
+      ? { Total_Qty: Math.max(0, Math.floor(Number(totalQtyRaw))) }
+      : {}),
+    Total_Amount: totalAmount,
+    Estimated_Points: estimatedPoints,
+    Status: status,
+    ...(String(r.Staff_User_ID ?? r.staffUserId ?? '').trim()
+      ? { Staff_User_ID: String(r.Staff_User_ID ?? r.staffUserId).trim() }
+      : {}),
+    ...(String(r.Staff_Code ?? r.staffCode ?? '').trim()
+      ? { Staff_Code: String(r.Staff_Code ?? r.staffCode).trim() }
+      : {}),
+    ...(String(r.Staff_Name ?? r.staffName ?? '').trim()
+      ? { Staff_Name: String(r.Staff_Name ?? r.staffName).trim() }
+      : {}),
+    ...(String(r.Idempotency_Key ?? r.idempotencyKey ?? '').trim()
+      ? { Idempotency_Key: String(r.Idempotency_Key ?? r.idempotencyKey).trim() }
+      : {}),
+    ...(String(r.Updated_At ?? r.updatedAt ?? '').trim()
+      ? { Updated_At: String(r.Updated_At ?? r.updatedAt).trim() }
+      : {}),
+  };
+}
+
+export function normalizeCanonicalOrderList(rawList: unknown): CanonicalOrderShape[] {
+  if (!Array.isArray(rawList)) return [];
+  const list: CanonicalOrderShape[] = [];
+  for (const raw of rawList) {
+    const rec = normalizeCanonicalOrderRecord(raw);
+    if (rec) list.push(rec);
+  }
+  return list;
+}
+

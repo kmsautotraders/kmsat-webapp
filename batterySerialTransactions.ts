@@ -42,6 +42,10 @@ export interface TxProductRecord {
   Minimum_Stock: number;
   Status: 'ACTIVE' | 'INACTIVE';
   Image_URL?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 export interface TxUserRecord {
@@ -52,6 +56,10 @@ export interface TxUserRecord {
   Role: 'OWNER' | 'ADMIN' | 'STAFF' | 'MECHANIC' | 'CUSTOMER';
   Customer_Code?: string;
   Active: boolean;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 export interface TxPurchaseRecord {
@@ -65,11 +73,20 @@ export interface TxPurchaseRecord {
   Brand?: string;
   Quantity: number;
   Purchase_Price: number;
+  Taxable_Amount?: number;
+  Gst_Rate?: number;
+  Gst_Amount?: number;
   Total_Amount: number;
   Serial_Numbers?: string[];
   Warranty_Months?: number;
   Notes: string;
   Entered_By: string;
+  Updated_At?: string;
+  Updated_By?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 export interface TxSaleRecord {
@@ -82,7 +99,10 @@ export interface TxSaleRecord {
   Buyer_User_ID: string;
   Buyer_Phone?: string;
   Gross_Amount?: number;
+  Taxable_Amount?: number;
+  Gst_Rate?: number;
   Gst_Amount?: number;
+  Manual_Discount_Amount?: number;
   Invoice_Discount_Pct?: number;
   Invoice_Discount_Amount?: number;
   Wallet_Redeemed_Amount?: number;
@@ -106,6 +126,12 @@ export interface TxSaleRecord {
   Customer_Code?: string;
   Gst_Enabled?: boolean;
   Idempotency_Key?: string;
+  Updated_At?: string;
+  Updated_By?: string;
+  Is_Deleted?: boolean;
+  Deleted_At?: string;
+  Deleted_By?: string;
+  Deletion_Reason?: string;
 }
 
 export interface TxSaleItemRecord {
@@ -140,7 +166,9 @@ export interface TxStockMovementRecord {
 
 export interface TxOrderRecord {
   Order_ID: string;
+  Order_No?: string;
   Status: 'NEW' | 'PENDING' | 'CONFIRMED' | 'PROCESSING' | 'READY_FOR_DELIVERY' | 'COMPLETED' | 'CANCELLED';
+  Is_Deleted?: boolean;
 }
 
 export interface BatteryTxStoreShape {
@@ -193,6 +221,7 @@ export interface PurchaseTransactionInput {
   productId: string;
   quantity: number;
   purchasePrice: number;
+  gstRate?: number;
   supplierName: string;
   invoiceNo?: string;
   purchaseDate?: string;
@@ -220,7 +249,7 @@ export function executePurchaseTransaction(
     throw new TransactionError(400, 'Select a product and enter a quantity greater than 0.');
   }
 
-  const product = store.PRODUCTS.find((p) => p.Product_ID === productId);
+  const product = store.PRODUCTS.find((p) => p.Product_ID === productId && !p.Is_Deleted);
   if (!product) {
     throw new TransactionError(404, 'Product not found.');
   }
@@ -293,6 +322,12 @@ export function executePurchaseTransaction(
     product.Purchase_Price = purchasePriceInput;
   }
 
+  const gstRateRaw = Number(input.gstRate ?? 0);
+  const gstRate = Number.isFinite(gstRateRaw) && gstRateRaw > 0 ? Math.min(28, roundCurrency(gstRateRaw, 2)) : 0;
+  const taxableAmount = roundCurrency(qty * effectivePrice, 2);
+  const gstAmount = gstRate > 0 ? roundCurrency((taxableAmount * gstRate) / 100, 2) : 0;
+  const totalAmount = roundCurrency(taxableAmount + gstAmount, 2);
+
   const purchaseId = makeTxId('PUR');
   const purchase: TxPurchaseRecord = {
     Purchase_ID: purchaseId,
@@ -305,7 +340,10 @@ export function executePurchaseTransaction(
     ...(isBattery ? { Brand: resolvedBrand } : {}),
     Quantity: qty,
     Purchase_Price: effectivePrice,
-    Total_Amount: qty * effectivePrice,
+    Taxable_Amount: taxableAmount,
+    Gst_Rate: gstRate,
+    Gst_Amount: gstAmount,
+    Total_Amount: totalAmount,
     ...(isBattery ? { Serial_Numbers: normalizedSerials } : {}),
     ...(isBattery && warrantyMonths ? { Warranty_Months: warrantyMonths } : {}),
     Notes: notes,
@@ -472,6 +510,10 @@ export interface SaleTransactionInput {
   orderId?: string;
   status?: string;
   walletRedeemAmount?: number;
+  manualDiscountAmount?: number;
+  gstEnabled?: boolean;
+  gstRate?: number;
+  idempotencyKey?: string;
   performedBy: string;
 }
 
@@ -510,7 +552,7 @@ function resolveSaleLinesAndValidate(
   }
 
   for (const [pid, totalReqQty] of requestedPerProduct.entries()) {
-    const prod = store.PRODUCTS.find((p) => p.Product_ID === pid);
+    const prod = store.PRODUCTS.find((p) => p.Product_ID === pid && !p.Is_Deleted);
     if (!prod) {
       throw new TransactionError(404, `Product ${pid} not found.`);
     }
@@ -933,6 +975,29 @@ export function executeSaleTransaction(
     String(input.invoiceNo || '').trim() ||
     `${isDraft ? 'KMS-DRF-' : 'KMS-INV-'}${String(Date.now()).slice(-6)}`;
 
+  const idempotencyKey = String(input.idempotencyKey || '').trim().slice(0, 120);
+  if (idempotencyKey && store.SALES.some((s) => s.Idempotency_Key === idempotencyKey)) {
+    throw new TransactionError(409, 'Duplicate sale invoice prevented (matching request key).');
+  }
+
+  const manualDiscountRaw = Number(input.manualDiscountAmount ?? 0);
+  const manualDiscountAmount =
+    Number.isFinite(manualDiscountRaw) && manualDiscountRaw > 0
+      ? Math.min(roundCurrency(subtotalAfterDiscount, 2), roundCurrency(manualDiscountRaw, 2))
+      : 0;
+  const taxableAfterManualDiscount = roundCurrency(
+    Math.max(0, subtotalAfterDiscount - manualDiscountAmount),
+    2
+  );
+  const gstRateRaw = Number(input.gstRate ?? 0);
+  const gstEnabled = Boolean(input.gstEnabled && Number.isFinite(gstRateRaw) && gstRateRaw > 0);
+  const gstRate = gstEnabled ? Math.min(28, roundCurrency(gstRateRaw, 2)) : 0;
+  const gstAmount = gstEnabled ? roundCurrency((taxableAfterManualDiscount * gstRate) / 100, 2) : 0;
+  const finalTotalAmount = gstEnabled
+    ? roundCurrency(Math.max(0, taxableAfterManualDiscount + gstAmount - walletRedeemedAmount), 2)
+    : roundCurrency(Math.max(0, totalAmount - manualDiscountAmount), 2);
+  const finalPointsEarned = isDraft ? 0 : calcSalePoints(finalTotalAmount, pointsRate);
+
   const saleRecord: TxSaleRecord = {
     Sale_ID: saleId,
     Date: saleIso,
@@ -942,20 +1007,26 @@ export function executeSaleTransaction(
     Buyer_Name: resolvedBuyerName,
     Buyer_User_ID: linkedBuyer ? linkedBuyer.User_ID : '',
     Buyer_Phone: buyerPhone || undefined,
+    Gross_Amount: roundCurrency(grossSubtotal, 2),
+    Taxable_Amount: taxableAfterManualDiscount,
+    Gst_Enabled: gstEnabled,
+    Gst_Rate: gstRate,
+    Gst_Amount: gstAmount,
+    ...(manualDiscountAmount > 0 ? { Manual_Discount_Amount: manualDiscountAmount } : {}),
     ...(buyerType === 'MECHANIC'
       ? {
-          Gross_Amount: roundCurrency(grossSubtotal, 2),
           Invoice_Discount_Pct: invoiceDiscountPct,
           Invoice_Discount_Amount: invoiceDiscountAmount,
           Wallet_Redeemed_Amount: walletRedeemedAmount,
           ...(appliedSlabId ? { Applied_Slab_Id: appliedSlabId, Applied_Slab_Label: appliedSlabLabel } : {}),
         }
       : {}),
-    Subtotal: subtotalAfterDiscount,
-    Total_Amount: totalAmount,
-    Points_Earned: pointsEarned,
+    Subtotal: taxableAfterManualDiscount,
+    Total_Amount: finalTotalAmount,
+    Points_Earned: finalPointsEarned,
     Payment_Mode: paymentMode,
     Credit_Status: !isDraft && paymentMode === 'CREDIT' ? 'PENDING' : undefined,
+    ...(idempotencyKey ? { Idempotency_Key: idempotencyKey } : {}),
     Entered_By: performedBy,
   };
 
@@ -1006,7 +1077,9 @@ export function executeSaleTransaction(
 
   const sourceOrderId = String(input.orderId || '').trim();
   if (sourceOrderId) {
-    const linkedOrder = store.ORDERS.find((o) => o.Order_ID === sourceOrderId);
+    const linkedOrder = store.ORDERS.find(
+      (o) => o && (o.Order_ID === sourceOrderId || o.Order_No === sourceOrderId)
+    );
     if (linkedOrder) {
       linkedOrder.Status = 'COMPLETED';
     }
@@ -1454,4 +1527,450 @@ export function executeUpdateBatteryWarrantyTransaction(
   });
 
   return rec;
+}
+
+export interface EditPurchaseTransactionInput {
+  productId?: string;
+  quantity?: number;
+  purchasePrice?: number;
+  gstRate?: number;
+  supplierName?: string;
+  invoiceNo?: string;
+  purchaseDate?: string;
+  brand?: string;
+  notes?: string;
+  performedBy: string;
+}
+
+export function executeEditPurchaseTransaction(
+  store: BatteryTxStoreShape,
+  purchaseId: string,
+  input: EditPurchaseTransactionInput
+): { purchase: TxPurchaseRecord; currentStock: number } {
+  const pur = store.PURCHASES.find((p) => p.Purchase_ID === purchaseId && !p.Is_Deleted);
+  if (!pur) {
+    throw new TransactionError(404, 'Purchase record not found.');
+  }
+
+  const actor = String(input.performedBy || 'owner').trim() || 'owner';
+  const nowIso = new Date().toISOString();
+  const oldProductId = pur.Product_ID;
+  const oldQty = Math.floor(Number(pur.Quantity || 0));
+
+  const targetProductId = String(input.productId || oldProductId).trim();
+  const newProduct = store.PRODUCTS.find((p) => p.Product_ID === targetProductId && !p.Is_Deleted);
+  if (!newProduct) {
+    throw new TransactionError(404, 'Selected product not found.');
+  }
+
+  const newQty = input.quantity !== undefined ? Math.floor(Number(input.quantity)) : oldQty;
+  if (!Number.isFinite(newQty) || newQty <= 0) {
+    throw new TransactionError(400, 'Quantity must be a positive whole number.');
+  }
+
+  const newPrice =
+    input.purchasePrice !== undefined ? Number(input.purchasePrice) : Number(pur.Purchase_Price || 0);
+  if (!Number.isFinite(newPrice) || newPrice <= 0) {
+    throw new TransactionError(400, 'Purchase rate must be greater than zero.');
+  }
+
+  const linkedSerials = store.BATTERY_SERIALS.filter((s) => s.Purchase_ID === pur.Purchase_ID);
+  const soldSerials = linkedSerials.filter((s) => s.Stock_Status === 'SOLD');
+  if (soldSerials.length > 0 && (targetProductId !== oldProductId || newQty !== oldQty)) {
+    throw new TransactionError(
+      409,
+      `Cannot change product or quantity on ${pur.Invoice_No}: ${soldSerials.length} battery serial(s) are already sold. You can still update supplier, invoice number, date, rate, GST, and notes.`
+    );
+  }
+  if (linkedSerials.length > 0 && (targetProductId !== oldProductId || newQty !== oldQty)) {
+    throw new TransactionError(
+      400,
+      'This purchase tracks unique battery serial numbers. To change the product or quantity, delete this purchase and record a new entry with matching serial numbers.'
+    );
+  }
+
+  const oldProduct = store.PRODUCTS.find((p) => p.Product_ID === oldProductId);
+  if (targetProductId === oldProductId) {
+    const qtyDelta = newQty - oldQty;
+    if (qtyDelta !== 0 && oldProduct) {
+      const nextStock = oldProduct.Current_Stock + qtyDelta;
+      if (nextStock < 0) {
+        throw new TransactionError(
+          400,
+          `Cannot reduce purchase quantity to ${newQty}: current stock is ${oldProduct.Current_Stock} and negative stock is blocked.`
+        );
+      }
+      const before = oldProduct.Current_Stock;
+      oldProduct.Current_Stock = nextStock;
+      store.STOCK_MOVEMENTS.unshift({
+        Movement_ID: makeTxId('MOV'),
+        Date: nowIso,
+        Product_ID: oldProduct.Product_ID,
+        Product_Name: oldProduct.Product_Name,
+        SKU: oldProduct.SKU,
+        Movement_Type: 'ADJUSTMENT',
+        Reference_ID: pur.Purchase_ID,
+        Qty_Change: qtyDelta,
+        Stock_Before: before,
+        Stock_After: nextStock,
+        Notes: `Edited purchase ${input.invoiceNo || pur.Invoice_No}: qty ${oldQty} -> ${newQty}`,
+        Performed_By: actor,
+      });
+    }
+  } else {
+    if (oldProduct) {
+      const afterOld = oldProduct.Current_Stock - oldQty;
+      if (afterOld < 0) {
+        throw new TransactionError(
+          400,
+          `Cannot move purchase off ${oldProduct.Product_Name}: reversing ${oldQty} unit(s) would make stock negative (current: ${oldProduct.Current_Stock}).`
+        );
+      }
+      const beforeOld = oldProduct.Current_Stock;
+      oldProduct.Current_Stock = afterOld;
+      store.STOCK_MOVEMENTS.unshift({
+        Movement_ID: makeTxId('MOV'),
+        Date: nowIso,
+        Product_ID: oldProduct.Product_ID,
+        Product_Name: oldProduct.Product_Name,
+        SKU: oldProduct.SKU,
+        Movement_Type: 'ADJUSTMENT',
+        Reference_ID: pur.Purchase_ID,
+        Qty_Change: -oldQty,
+        Stock_Before: beforeOld,
+        Stock_After: afterOld,
+        Notes: `Edited purchase ${input.invoiceNo || pur.Invoice_No}: reversed old product`,
+        Performed_By: actor,
+      });
+    }
+    const beforeNew = newProduct.Current_Stock;
+    const afterNew = beforeNew + newQty;
+    newProduct.Current_Stock = afterNew;
+    store.STOCK_MOVEMENTS.unshift({
+      Movement_ID: makeTxId('MOV'),
+      Date: nowIso,
+      Product_ID: newProduct.Product_ID,
+      Product_Name: newProduct.Product_Name,
+      SKU: newProduct.SKU,
+      Movement_Type: 'PURCHASE',
+      Reference_ID: pur.Purchase_ID,
+      Qty_Change: newQty,
+      Stock_Before: beforeNew,
+      Stock_After: afterNew,
+      Notes: `Edited purchase ${input.invoiceNo || pur.Invoice_No}: applied new product`,
+      Performed_By: actor,
+    });
+  }
+
+  const nextSupplier =
+    input.supplierName !== undefined ? String(input.supplierName).trim() || pur.Supplier_Name : pur.Supplier_Name;
+  const nextInvoiceNo =
+    input.invoiceNo !== undefined ? String(input.invoiceNo).trim() || pur.Invoice_No : pur.Invoice_No;
+  const nextDateIso = input.purchaseDate
+    ? (() => {
+        const parsed = new Date(input.purchaseDate);
+        return Number.isNaN(parsed.getTime()) ? pur.Date : parsed.toISOString();
+      })()
+    : pur.Date;
+  const nextNotes = input.notes !== undefined ? String(input.notes).trim() : pur.Notes;
+  const nextBrand = input.brand !== undefined ? String(input.brand).trim() : pur.Brand;
+  const gstRateRaw = input.gstRate !== undefined ? Number(input.gstRate) : Number(pur.Gst_Rate ?? 0);
+  const nextGstRate =
+    Number.isFinite(gstRateRaw) && gstRateRaw > 0 ? Math.min(28, roundCurrency(gstRateRaw, 2)) : 0;
+  const taxableAmount = roundCurrency(newQty * newPrice, 2);
+  const gstAmount = nextGstRate > 0 ? roundCurrency((taxableAmount * nextGstRate) / 100, 2) : 0;
+  const totalAmount = roundCurrency(taxableAmount + gstAmount, 2);
+
+  pur.Product_ID = newProduct.Product_ID;
+  pur.Product_Name = newProduct.Product_Name;
+  pur.SKU = newProduct.SKU;
+  if (nextBrand) pur.Brand = nextBrand;
+  pur.Supplier_Name = nextSupplier;
+  pur.Invoice_No = nextInvoiceNo;
+  pur.Date = nextDateIso;
+  pur.Quantity = newQty;
+  pur.Purchase_Price = roundCurrency(newPrice, 2);
+  pur.Taxable_Amount = taxableAmount;
+  pur.Gst_Rate = nextGstRate;
+  pur.Gst_Amount = gstAmount;
+  pur.Total_Amount = totalAmount;
+  pur.Notes = nextNotes;
+  pur.Updated_At = nowIso;
+  pur.Updated_By = actor;
+
+  // Keep linked unsold battery serial metadata synchronized
+  const nextDateYmd = toDateOnlyString(nextDateIso);
+  for (const s of linkedSerials) {
+    s.Supplier = nextSupplier;
+    s.Purchase_Invoice_Number = nextInvoiceNo;
+    s.Purchase_Date = nextDateYmd;
+    s.Purchase_Price = roundCurrency(newPrice, 2);
+    if (nextNotes) s.Notes = nextNotes;
+    s.Updated_At = nowIso;
+  }
+
+  return { purchase: pur, currentStock: newProduct.Current_Stock };
+}
+
+export interface EditSaleTransactionInput {
+  items: SaleLineInput[];
+  buyerType?: string;
+  buyerName?: string;
+  buyerUserId?: string;
+  buyerPhone?: string;
+  paymentMode?: string;
+  creditStatus?: 'PENDING' | 'PAID';
+  invoiceNo?: string;
+  saleDate?: string;
+  manualDiscountAmount?: number;
+  gstEnabled?: boolean;
+  gstRate?: number;
+  walletRedeemAmount?: number;
+  performedBy: string;
+}
+
+export function executeEditSaleTransaction(
+  store: BatteryTxStoreShape,
+  saleId: string,
+  input: EditSaleTransactionInput
+): {
+  sale: TxSaleRecord;
+  saleItems: TxSaleItemRecord[];
+  discountRecord?: MechanicInvoiceDiscountRecord;
+  walletEntry?: MechanicRewardLedgerRecord;
+  loyaltySummary?: ReturnType<typeof previewMechanicInvoiceLoyalty>;
+} {
+  const sale = store.SALES.find((s) => s.Sale_ID === saleId && !s.Is_Deleted);
+  if (!sale) {
+    throw new TransactionError(404, 'Sale invoice not found.');
+  }
+  if (sale.Status === 'CANCELLED') {
+    throw new TransactionError(400, `Cancelled invoice ${sale.Invoice_No} cannot be edited.`);
+  }
+
+  const actor = String(input.performedBy || 'owner').trim() || 'owner';
+  const nowIso = new Date().toISOString();
+  const isDraft = sale.Status === 'DRAFT';
+  const nextInvoiceNo = input.invoiceNo !== undefined ? String(input.invoiceNo).trim() : sale.Invoice_No;
+  if (!nextInvoiceNo) {
+    throw new TransactionError(400, 'Invoice number cannot be empty.');
+  }
+  if (
+    nextInvoiceNo !== sale.Invoice_No &&
+    store.SALES.some((s) => s.Sale_ID !== sale.Sale_ID && s.Invoice_No === nextInvoiceNo)
+  ) {
+    throw new TransactionError(409, `Invoice number "${nextInvoiceNo}" already exists.`);
+  }
+
+  // Restore old finalized stock, battery serials, and clear old loyalty entries BEFORE validating the new lines.
+  // Any thrown TransactionError rolls back the entire transaction via withStoreTransaction().
+  if (!isDraft) {
+    restoreFinalizedSaleInventoryAndSerials(store, sale, actor, 'Edited sale invoice (reversed previous)');
+    if (Array.isArray(store.MECHANIC_INVOICE_DISCOUNTS)) {
+      store.MECHANIC_INVOICE_DISCOUNTS = store.MECHANIC_INVOICE_DISCOUNTS.filter(
+        (d) => d.saleId !== sale.Sale_ID
+      );
+    }
+    if (Array.isArray(store.MECHANIC_REWARD_LEDGER)) {
+      store.MECHANIC_REWARD_LEDGER = store.MECHANIC_REWARD_LEDGER.filter(
+        (e) => e.idempotencyKey !== `WRED:${sale.Sale_ID}` && e.idempotencyKey !== `WREV:${sale.Sale_ID}`
+      );
+    }
+  }
+
+  const buyerTypeRaw = String(input.buyerType || sale.Buyer_Type || 'CUSTOMER').trim().toUpperCase();
+  const buyerType: 'CUSTOMER' | 'MECHANIC' = buyerTypeRaw === 'MECHANIC' ? 'MECHANIC' : 'CUSTOMER';
+  const rawPaymentMode = String(input.paymentMode || sale.Payment_Mode || 'CASH').trim().toUpperCase();
+  const paymentMode =
+    rawPaymentMode === 'UPI' || rawPaymentMode === 'CREDIT' || rawPaymentMode === 'BANK' || rawPaymentMode === 'CARD'
+      ? rawPaymentMode
+      : 'CASH';
+
+  const nextBuyerUserId = input.buyerUserId !== undefined ? String(input.buyerUserId).trim() : sale.Buyer_User_ID;
+  const linkedBuyer = nextBuyerUserId ? store.USERS.find((u) => u.User_ID === nextBuyerUserId) : undefined;
+  const linkedMechanic = linkedBuyer && linkedBuyer.Role === 'MECHANIC' ? linkedBuyer : undefined;
+  const nextBuyerName =
+    input.buyerName !== undefined
+      ? String(input.buyerName).trim() || (linkedBuyer ? linkedBuyer.Full_Name : sale.Buyer_Name)
+      : sale.Buyer_Name;
+  const nextBuyerPhone =
+    input.buyerPhone !== undefined
+      ? String(input.buyerPhone).trim()
+      : sale.Buyer_Phone || (linkedBuyer ? linkedBuyer.Phone : '');
+  const nextDateIso = input.saleDate
+    ? (() => {
+        const parsed = new Date(input.saleDate);
+        return Number.isNaN(parsed.getTime()) ? sale.Date : parsed.toISOString();
+      })()
+    : sale.Date;
+  const saleDateYmd = toDateOnlyString(nextDateIso);
+
+  const rawItems = Array.isArray(input.items) ? input.items : [];
+  const { subtotal: grossSubtotal, preparedLines } = resolveSaleLinesAndValidate(
+    store,
+    rawItems,
+    buyerType,
+    isDraft,
+    saleDateYmd
+  );
+
+  // Loyalty discount / wallet calculation for linked mechanics
+  let loyaltySummary: ReturnType<typeof previewMechanicInvoiceLoyalty> | undefined;
+  let invoiceDiscountPct = 0;
+  let invoiceDiscountAmount = 0;
+  let walletRedeemedAmount = 0;
+  let subtotalAfterLoyalty = roundCurrency(grossSubtotal, 2);
+  let appliedSlabId = '';
+  let appliedSlabLabel = '';
+
+  const requestedWallet = Number(input.walletRedeemAmount ?? sale.Wallet_Redeemed_Amount ?? 0);
+  if (buyerType === 'MECHANIC' && linkedMechanic && !isDraft) {
+    loyaltySummary = previewMechanicInvoiceLoyalty(store, {
+      mechanicUserId: linkedMechanic.User_ID,
+      saleDate: nextDateIso,
+      lines: preparedLines.map((l) => ({
+        productId: l.product.Product_ID,
+        quantity: l.qty,
+        unitPrice: l.unitPrice,
+      })),
+      requestedWalletRedeem: requestedWallet,
+    });
+    if (requestedWallet > 0 && loyaltySummary.walletRejectedReason) {
+      throw new TransactionError(400, loyaltySummary.walletRejectedReason);
+    }
+    invoiceDiscountPct = loyaltySummary.invoiceDiscountPct;
+    invoiceDiscountAmount = loyaltySummary.invoiceDiscountAmount;
+    walletRedeemedAmount = loyaltySummary.appliedWalletRedeem;
+    subtotalAfterLoyalty = loyaltySummary.subtotalAfterDiscount;
+    appliedSlabId = loyaltySummary.appliedSlabId;
+    appliedSlabLabel = loyaltySummary.appliedSlabLabel;
+  }
+
+  const manualDiscountRaw =
+    input.manualDiscountAmount !== undefined
+      ? Number(input.manualDiscountAmount)
+      : Number(sale.Manual_Discount_Amount ?? 0);
+  const manualDiscountAmount =
+    Number.isFinite(manualDiscountRaw) && manualDiscountRaw > 0
+      ? Math.min(subtotalAfterLoyalty, roundCurrency(manualDiscountRaw, 2))
+      : 0;
+  const taxableAmount = roundCurrency(Math.max(0, subtotalAfterLoyalty - manualDiscountAmount), 2);
+
+  const gstRateRaw = input.gstRate !== undefined ? Number(input.gstRate) : Number(sale.Gst_Rate ?? 0);
+  const gstEnabled =
+    input.gstEnabled !== undefined
+      ? Boolean(input.gstEnabled && Number.isFinite(gstRateRaw) && gstRateRaw > 0)
+      : Boolean(sale.Gst_Enabled && Number.isFinite(gstRateRaw) && gstRateRaw > 0);
+  const gstRate = gstEnabled ? Math.min(28, roundCurrency(gstRateRaw, 2)) : 0;
+  const gstAmount = gstEnabled ? roundCurrency((taxableAmount * gstRate) / 100, 2) : 0;
+  const totalAmount = roundCurrency(Math.max(0, taxableAmount + gstAmount - walletRedeemedAmount), 2);
+
+  const pointsRate =
+    buyerType === 'MECHANIC' ? store.SETTINGS.mechanicPointsPer100 : store.SETTINGS.customerPointsPer100;
+  const pointsEarned = isDraft ? 0 : calcSalePoints(totalAmount, pointsRate);
+
+  sale.Invoice_No = nextInvoiceNo;
+  sale.Date = nextDateIso;
+  sale.Buyer_Type = buyerType;
+  sale.Buyer_Name = nextBuyerName;
+  sale.Buyer_User_ID = linkedBuyer ? linkedBuyer.User_ID : '';
+  sale.Buyer_Phone = nextBuyerPhone || undefined;
+  sale.Customer_Code = linkedBuyer?.Customer_Code || (buyerType === 'CUSTOMER' ? sale.Customer_Code : undefined);
+  sale.Gross_Amount = roundCurrency(grossSubtotal, 2);
+  sale.Taxable_Amount = taxableAmount;
+  sale.Gst_Enabled = gstEnabled;
+  sale.Gst_Rate = gstRate;
+  sale.Gst_Amount = gstAmount;
+  if (manualDiscountAmount > 0) sale.Manual_Discount_Amount = manualDiscountAmount;
+  else delete sale.Manual_Discount_Amount;
+  if (buyerType === 'MECHANIC' && linkedMechanic) {
+    sale.Invoice_Discount_Pct = invoiceDiscountPct;
+    sale.Invoice_Discount_Amount = invoiceDiscountAmount;
+    sale.Wallet_Redeemed_Amount = walletRedeemedAmount;
+    if (appliedSlabId) {
+      sale.Applied_Slab_Id = appliedSlabId;
+      sale.Applied_Slab_Label = appliedSlabLabel;
+    } else {
+      delete sale.Applied_Slab_Id;
+      delete sale.Applied_Slab_Label;
+    }
+  } else {
+    delete sale.Invoice_Discount_Pct;
+    delete sale.Invoice_Discount_Amount;
+    delete sale.Wallet_Redeemed_Amount;
+    delete sale.Applied_Slab_Id;
+    delete sale.Applied_Slab_Label;
+  }
+  sale.Subtotal = taxableAmount;
+  sale.Total_Amount = totalAmount;
+  sale.Points_Earned = pointsEarned;
+  sale.Payment_Mode = paymentMode;
+  if (!isDraft && paymentMode === 'CREDIT') {
+    sale.Credit_Status = input.creditStatus === 'PAID' ? 'PAID' : 'PENDING';
+    if (sale.Credit_Status === 'PAID' && !sale.Credit_Paid_At) {
+      sale.Credit_Paid_At = nowIso;
+    } else if (sale.Credit_Status === 'PENDING') {
+      delete sale.Credit_Paid_At;
+      delete sale.Credit_Settled_Mode;
+    }
+  } else {
+    delete sale.Credit_Status;
+    delete sale.Credit_Paid_At;
+    delete sale.Credit_Settled_Mode;
+  }
+  sale.Updated_At = nowIso;
+  sale.Updated_By = actor;
+
+  // Replace previous line items for this invoice
+  store.SALE_ITEMS = store.SALE_ITEMS.filter((si) => si.Sale_ID !== sale.Sale_ID);
+
+  if (isDraft) {
+    const draftItems: TxSaleItemRecord[] = [];
+    const draftReversed: TxSaleItemRecord[] = [];
+    preparedLines.forEach((line, idx) => {
+      const it: TxSaleItemRecord = {
+        Item_ID: makeTxId(`SIT-${idx}`),
+        Sale_ID: sale.Sale_ID,
+        Product_ID: line.product.Product_ID,
+        Product_Name: line.product.Product_Name,
+        SKU: line.product.SKU,
+        Quantity: line.qty,
+        Unit_Price: line.unitPrice,
+        Line_Total: line.lineTotal,
+        ...(line.isBattery && line.warrantyMonths ? { Warranty_Months: line.warrantyMonths } : {}),
+      };
+      draftReversed.unshift(it);
+      draftItems.push(it);
+    });
+    store.SALE_ITEMS.unshift(...draftReversed);
+    return { sale, saleItems: draftItems };
+  }
+
+  let loyaltyArtifacts: { discountRecord?: MechanicInvoiceDiscountRecord; walletEntry?: MechanicRewardLedgerRecord } = {};
+  if (loyaltySummary && linkedMechanic) {
+    loyaltyArtifacts = recordMechanicInvoiceLoyaltyArtifacts(
+      store,
+      sale,
+      loyaltySummary,
+      actor,
+      nowIso
+    );
+  }
+
+  const createdItems = applyFinalizedLinesToStore(
+    store,
+    sale,
+    preparedLines,
+    nowIso,
+    saleDateYmd,
+    actor
+  );
+
+  return {
+    sale,
+    saleItems: createdItems,
+    ...(loyaltyArtifacts.discountRecord ? { discountRecord: loyaltyArtifacts.discountRecord } : {}),
+    ...(loyaltyArtifacts.walletEntry ? { walletEntry: loyaltyArtifacts.walletEntry } : {}),
+    ...(loyaltySummary ? { loyaltySummary } : {}),
+  };
 }

@@ -30,6 +30,7 @@ import type {
   StaffProfile,
 } from '../types';
 import { formatInr } from '../utils/currency';
+import { normalizeOrderList } from '../utils/orderUtils';
 
 interface OwnerStaffPanelProps {
   authHeaders: () => Record<string, string>;
@@ -210,7 +211,7 @@ export function OwnerStaffPanel({ authHeaders, onBanner }: OwnerStaffPanelProps)
       if (!res.ok || !data.ok) throw new Error(data.error || 'Unable to load staff profile.');
       setProfileDetail({
         staff: data.staff,
-        orders: Array.isArray(data.orders) ? data.orders : [],
+        orders: normalizeOrderList(data.orders),
         sales: Array.isArray(data.sales) ? data.sales : [],
         incentives: Array.isArray(data.incentives) ? data.incentives : [],
       });
@@ -445,9 +446,12 @@ export function OwnerStaffPanel({ authHeaders, onBanner }: OwnerStaffPanelProps)
   }
 
   const loginUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/staff-login` : '/staff-login';
+  const publishedLoginUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin.replace('https://ais-dev-', 'https://ais-pre-')}/staff-login`
       : '/staff-login';
+  const showPublishedLoginUrl = publishedLoginUrl !== loginUrl;
 
   return (
     <div className="space-y-5">
@@ -753,14 +757,26 @@ export function OwnerStaffPanel({ authHeaders, onBanner }: OwnerStaffPanelProps)
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 font-mono text-[11px] break-all">
                 {loginUrl}
               </div>
-              <button
-                type="button"
-                onClick={() => void handleCopy(loginUrl, 'login-url')}
-                className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {copiedField === 'login-url' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedField === 'login-url' ? 'Copied!' : 'Copy Staff Login Link'}
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(loginUrl, 'login-url')}
+                  className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedField === 'login-url' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedField === 'login-url' ? 'Copied!' : 'Copy Staff Login Link'}
+                </button>
+                {showPublishedLoginUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(publishedLoginUrl, 'published-login-url')}
+                    className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedField === 'published-login-url' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedField === 'published-login-url' ? 'Copied!' : 'Copy Published Link'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {createdReceipt && (

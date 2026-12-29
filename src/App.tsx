@@ -350,6 +350,7 @@ export default function App() {
             fullName: string;
             role: UserSession['role'];
             customerCode?: string;
+            staffCode?: string;
           } | null;
         };
       })
@@ -375,6 +376,7 @@ export default function App() {
           fullName: data.user.fullName,
           role: data.user.role,
           customerCode: data.user.customerCode,
+          staffCode: data.user.staffCode,
         };
 
         const verified = await verifyRoleWithBackend(hydrated.role, hydrated.csrfToken);
@@ -575,6 +577,15 @@ export default function App() {
           setScreen(getScreenForRole(session.role));
         } else {
           setScreen('login-management');
+        }
+        return;
+      }
+      if (pathname === STAFF_LOGIN_PATH) {
+        if (session && roleVerified && session.role === 'STAFF') {
+          window.history.replaceState({}, '', STAFF_DASHBOARD_PATH);
+          setScreen('staff');
+        } else {
+          setScreen('login-staff');
         }
         return;
       }

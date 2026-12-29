@@ -185,6 +185,12 @@ export function PrintableSaleInvoiceModal({
               <div>
                 Entered by: <span className="font-semibold text-slate-700">{sale.Entered_By}</span>
               </div>
+              {sale.Updated_At && (
+                <div>
+                  Edited: <span className="font-mono text-slate-700">{new Date(sale.Updated_At).toLocaleString()}</span>
+                  {sale.Updated_By ? ` by ${sale.Updated_By}` : ''}
+                </div>
+              )}
               {sale.Applied_Slab_Label && (
                 <div className="text-emerald-700 font-semibold">
                   Loyalty Tier: {sale.Applied_Slab_Label}
@@ -192,15 +198,17 @@ export function PrintableSaleInvoiceModal({
               )}
             </div>
             <div className="text-right space-y-1">
-              {((sale.Invoice_Discount_Amount || 0) > 0 || (sale.Wallet_Redeemed_Amount || 0) > 0) && (
+              {((sale.Invoice_Discount_Amount || 0) > 0 ||
+                (sale.Manual_Discount_Amount || 0) > 0 ||
+                (sale.Wallet_Redeemed_Amount || 0) > 0 ||
+                (sale.Gst_Amount || 0) > 0) && (
                 <div className="space-y-0.5 text-xs font-mono tabular-nums text-slate-600">
                   <div>
                     Gross Subtotal:{' '}
                     {formatInr(
                       sale.Gross_Amount ||
-                        Number(sale.Total_Amount || 0) +
-                          Number(sale.Invoice_Discount_Amount || 0) +
-                          Number(sale.Wallet_Redeemed_Amount || 0)
+                        items.reduce((sum, it) => sum + Number(it.Line_Total || 0), 0) ||
+                        Number(sale.Total_Amount || 0)
                     )}
                   </div>
                   {(sale.Invoice_Discount_Amount || 0) > 0 && (
@@ -208,6 +216,21 @@ export function PrintableSaleInvoiceModal({
                       Auto Slab Discount ({sale.Invoice_Discount_Pct || 0}%):{' '}
                       {formatInr(-Math.abs(Number(sale.Invoice_Discount_Amount || 0)))}
                     </div>
+                  )}
+                  {(sale.Manual_Discount_Amount || 0) > 0 && (
+                    <div className="text-emerald-700 font-semibold">
+                      Discount: {formatInr(-Math.abs(Number(sale.Manual_Discount_Amount || 0)))}
+                    </div>
+                  )}
+                  {(sale.Gst_Amount || 0) > 0 && (
+                    <>
+                      <div>
+                        Taxable Value: {formatInr(sale.Taxable_Amount ?? sale.Subtotal)}
+                      </div>
+                      <div className="text-slate-700 font-semibold">
+                        GST ({sale.Gst_Rate || 0}%): {formatInr(Number(sale.Gst_Amount || 0))}
+                      </div>
+                    </>
                   )}
                   {(sale.Wallet_Redeemed_Amount || 0) > 0 && (
                     <div className="text-blue-700 font-semibold">
@@ -217,7 +240,10 @@ export function PrintableSaleInvoiceModal({
                 </div>
               )}
               <div className="text-xs text-slate-500">
-                {(sale.Invoice_Discount_Amount || 0) > 0 || (sale.Wallet_Redeemed_Amount || 0) > 0
+                {(sale.Invoice_Discount_Amount || 0) > 0 ||
+                (sale.Manual_Discount_Amount || 0) > 0 ||
+                (sale.Wallet_Redeemed_Amount || 0) > 0 ||
+                (sale.Gst_Amount || 0) > 0
                   ? 'Final Net Payable'
                   : 'Grand Total'}
               </div>

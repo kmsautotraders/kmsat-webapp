@@ -97,7 +97,7 @@ async function main() {
   };
   fs.writeFileSync(path.join(tmpDir, 'kms_store.json'), JSON.stringify(storeSeed, null, 2));
 
-  const child = spawn('npx', ['tsx', 'server.ts'], {
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     env: {
       ...process.env,
       PORT: String(port),

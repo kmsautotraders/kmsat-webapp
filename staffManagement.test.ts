@@ -4,6 +4,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import { extractOrderPayload, normalizeOrderList, normalizeOrderRecord } from './src/utils/orderUtils';
 
 function assert(condition: unknown, message: string): void {
   if (!condition) {
@@ -415,6 +416,30 @@ async function runTests(): Promise<void> {
     assertEqual(rajLoginUserJson.user.role, 'STAFF', 'Raj session role is STAFF');
     assertEqual(rajLoginUserJson.user.staffCode, 'KMS-ST-001', 'Raj session staffCode is KMS-ST-001');
 
+    // Login by Staff ID (KMS-ST-001, case-insensitive) & verify /api/auth/session preserves staffCode
+    const rajLoginStaffIdRes = await fetch(`${baseUrl}/api/staff/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'kms-st-001', password: 'raj-password-1' }),
+    });
+    assertEqual(rajLoginStaffIdRes.status, 200, 'Raj login by Staff ID (KMS-ST-001) succeeds');
+    const rajLoginStaffIdJson = (await rajLoginStaffIdRes.json()) as {
+      token: string;
+      user: { role: string; staffCode: string };
+    };
+    assertEqual(rajLoginStaffIdJson.user.staffCode, 'KMS-ST-001', 'Staff ID login returns staffCode KMS-ST-001');
+
+    const staffSessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+      headers: { Authorization: `Bearer ${rajLoginStaffIdJson.token}` },
+    });
+    assertEqual(staffSessionRes.status, 200, 'GET /api/auth/session succeeds for Staff');
+    const staffSessionJson = (await staffSessionRes.json()) as {
+      authenticated: boolean;
+      user: { role: string; staffCode?: string };
+    };
+    assertEqual(staffSessionJson.authenticated, true, 'Staff session authenticated');
+    assertEqual(staffSessionJson.user.staffCode, 'KMS-ST-001', 'Session hydration preserves staffCode');
+
     // Login by updated 10-digit mobile
     const rajLoginMobileRes = await fetch(`${baseUrl}/api/staff/login`, {
       method: 'POST',
@@ -441,12 +466,18 @@ async function runTests(): Promise<void> {
       Authorization: `Bearer ${kumarLoginJson.token}`,
     };
 
-    // 8. Raj checks /me, /dashboard, /products — ZERO sensitive keys leaked
-    for (const ep of ['/api/staff/me', '/api/staff/dashboard', '/api/staff/products']) {
+    // 8. Raj checks /me, /dashboard, /products, /orders with 0 orders — ZERO sensitive keys leaked
+    for (const ep of ['/api/staff/me', '/api/staff/dashboard', '/api/staff/products', '/api/staff/orders']) {
       const r = await fetch(`${baseUrl}${ep}`, { headers: rajHeaders });
       assertEqual(r.status, 200, `GET ${ep} succeeds`);
       const json = await r.json();
       assertNoSensitiveKeys(json, `GET ${ep}`);
+      if (ep === '/api/staff/orders') {
+        assertEqual((json as { orders: unknown[] }).orders.length, 0, 'Initial 0 orders handled cleanly');
+      }
+      if (ep === '/api/staff/dashboard') {
+        assertEqual((json as { kpis: { todayOrders: number } }).kpis.todayOrders, 0, '0 todayOrders initially');
+      }
     }
 
     // 9. Raj registers a new customer (UNVERIFIED, auto KMS-C-xxxx, duplicate rejected)
@@ -534,7 +565,7 @@ async function runTests(): Promise<void> {
     const batAfterOrder = prodsAfterOrder.products.find((p) => p.Product_ID === 'PRD-BAT-01');
     assertEqual(batAfterOrder?.Current_Stock, 10, 'Order creation MUST NOT reduce physical stock');
 
-    // Order status lifecycle
+    // Order status lifecycle — verify response ALWAYS has canonical order.Order_No
     for (const nextStatus of ['CONFIRMED', 'PROCESSING', 'READY_FOR_DELIVERY', 'COMPLETED']) {
       const stRes = await fetch(`${baseUrl}/api/staff/orders/${rajOrderId}`, {
         method: 'PATCH',
@@ -542,6 +573,10 @@ async function runTests(): Promise<void> {
         body: JSON.stringify({ status: nextStatus }),
       });
       assertEqual(stRes.status, 200, `Raj updates own order to ${nextStatus}`);
+      const stJson = (await stRes.json()) as { ok: boolean; order: { Order_No: string; Status: string } };
+      assertEqual(stJson.order.Order_No, 'KMS-ORD-000001', `PATCH returns Order_No for ${nextStatus}`);
+      assertEqual(stJson.order.Status, nextStatus, `PATCH returns updated Status ${nextStatus}`);
+      assertNoSensitiveKeys(stJson, `PATCH /api/staff/orders (${nextStatus})`);
     }
 
     // Create a second order and cancel it (must stay in history & excluded from sales)
@@ -562,6 +597,68 @@ async function runTests(): Promise<void> {
       body: JSON.stringify({ status: 'CANCELLED' }),
     });
     assertEqual(cancelPatchRes.status, 200, 'Raj cancels own second order');
+
+    // Create a third order and convert it directly to a Sales Invoice
+    const convOrdRes = await fetch(`${baseUrl}/api/staff/orders`, {
+      method: 'POST',
+      headers: rajHeaders,
+      body: JSON.stringify({
+        customerId: arunId,
+        items: [{ productId: 'PRD-OIL-01', quantity: 1 }],
+      }),
+    });
+    assertEqual(convOrdRes.status, 201, 'Third order created for invoice conversion');
+    const convOrdJson = (await convOrdRes.json()) as { order: { Order_ID: string; Order_No: string } };
+    assertEqual(convOrdJson.order.Order_No, 'KMS-ORD-000003', 'Third Order ID is KMS-ORD-000003');
+    const convSaleRes = await fetch(`${baseUrl}/api/staff/sales`, {
+      method: 'POST',
+      headers: rajHeaders,
+      body: JSON.stringify({
+        buyerUserId: arunId,
+        orderId: convOrdJson.order.Order_ID,
+        items: [{ productId: 'PRD-OIL-01', quantity: 1, unitPrice: 500 }],
+        paymentMode: 'CASH',
+      }),
+    });
+    assertEqual(convSaleRes.status, 201, 'Convert order to Sales Invoice succeeds');
+    const convSaleJson = (await convSaleRes.json()) as {
+      sale: { Invoice_No: string; Total_Amount: number };
+      convertedOrder?: { Order_No: string; Status: string };
+    };
+    assertEqual(convSaleJson.convertedOrder?.Order_No, 'KMS-ORD-000003', 'Converted order retains Order_No');
+    assertEqual(convSaleJson.convertedOrder?.Status, 'COMPLETED', 'Converted order becomes COMPLETED');
+    assertNoSensitiveKeys(convSaleJson, 'POST /api/staff/sales conversion');
+
+    // Owner GET /api/owner/orders & PATCH /api/owner/orders/:id canonical Order_No checks
+    const ownerOrdersRes = await fetch(`${baseUrl}/api/owner/orders`, { headers: ownerHeaders });
+    assertEqual(ownerOrdersRes.status, 200, 'Owner GET /api/owner/orders succeeds');
+    const ownerOrdersJson = (await ownerOrdersRes.json()) as { orders: Array<{ Order_No?: string }> };
+    assert(ownerOrdersJson.orders.length >= 3, 'Owner sees created orders');
+    assert(ownerOrdersJson.orders.every((o) => Boolean(o && o.Order_No)), 'Every order has Order_No');
+
+    const ownerPatchRes = await fetch(`${baseUrl}/api/owner/orders/${convOrdJson.order.Order_ID}`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({ status: 'COMPLETED' }),
+    });
+    assertEqual(ownerPatchRes.status, 200, 'Owner PATCH /api/owner/orders/:id succeeds');
+    const ownerPatchJson = (await ownerPatchRes.json()) as { order?: { Order_No?: string } };
+    assertEqual(ownerPatchJson.order?.Order_No, 'KMS-ORD-000003', 'Owner PATCH returns canonical Order_No');
+
+    // Client-side orderUtils normalization checks (null/undefined/camelCase safety)
+    assertEqual(normalizeOrderRecord(undefined), null, 'normalizeOrderRecord rejects undefined');
+    assertEqual(normalizeOrderRecord(null), null, 'normalizeOrderRecord rejects null');
+    assertEqual(extractOrderPayload({ ok: true }), null, 'extractOrderPayload safely returns null if order omitted');
+    const mixedNormalized = normalizeOrderList([
+      undefined,
+      null,
+      {},
+      { orderId: 'ORD-LEGACY-1', orderNo: 'KMS-ORD-LEGACY-1', buyerName: 'Test Buyer', totalAmount: 450, items: [{ productId: 'P1', quantity: 2, unitPrice: 225 }] },
+    ]);
+    assertEqual(mixedNormalized.length, 1, 'normalizeOrderList drops undefined/null/malformed records');
+    assertEqual(mixedNormalized[0].Order_No, 'KMS-ORD-LEGACY-1', 'normalizeOrderList maps camelCase orderNo to Order_No');
+    assertEqual(mixedNormalized[0].Total_Amount, 450, 'normalizeOrderList maps camelCase totalAmount');
+    assertEqual(mixedNormalized[0].Items.length, 1, 'normalizeOrderList maps camelCase items');
 
     // 11. Raj creates Sales Invoice — deducts stock, blocks below Purchase_Price WITHOUT leaking it
     const batteryNoSerialRes = await fetch(`${baseUrl}/api/staff/sales`, {
@@ -620,12 +717,12 @@ async function runTests(): Promise<void> {
     });
     assertEqual(dupSaleRes.status, 409, 'Duplicate sale idempotencyKey rejected');
 
-    // Confirm physical stock IS reduced on finalized sale (20 - 3 = 17)
+    // Confirm physical stock IS reduced on finalized sales (20 - 3 - 1 = 16)
     const prodsAfterSale = (await (await fetch(`${baseUrl}/api/staff/products`, { headers: rajHeaders })).json()) as {
       products: Array<{ Product_ID: string; Current_Stock: number }>;
     };
     const oilAfterSale = prodsAfterSale.products.find((p) => p.Product_ID === 'PRD-OIL-01');
-    assertEqual(oilAfterSale?.Current_Stock, 17, 'Finalized sale deducts physical stock (20 - 3 = 17)');
+    assertEqual(oilAfterSale?.Current_Stock, 16, 'Finalized sales deduct physical stock (20 - 3 - 1 = 16)');
 
     // 12. Cross-Staff isolation: Kumar cannot view or edit Raj's orders or sales
     const kumarOrders = (await (await fetch(`${baseUrl}/api/staff/orders`, { headers: kumarHeaders })).json()) as { orders: Array<unknown> };
@@ -683,8 +780,8 @@ async function runTests(): Promise<void> {
     const rajProfileJson = (await rajProfileRes.json()) as {
       staff: { invoicesCount: number; totalSales: number; ordersCount: number };
     };
-    assertEqual(rajProfileJson.staff.invoicesCount, 1, 'Raj has 1 finalized invoice');
-    assertEqual(rajProfileJson.staff.totalSales, 1770, 'Raj total sales is 1770 (orders != sales)');
+    assertEqual(rajProfileJson.staff.invoicesCount, 2, 'Raj has 2 finalized invoices');
+    assertEqual(rajProfileJson.staff.totalSales, 2270, 'Raj total sales is 2270 (1770 + 500)');
 
     const reportRes = await fetch(`${baseUrl}/api/owner/staff-reports?preset=today`, { headers: ownerHeaders });
     assertEqual(reportRes.status, 200, 'Owner fetches daily staff report');
@@ -692,14 +789,14 @@ async function runTests(): Promise<void> {
       rows: Array<{ staffCode: string; invoicesCount: number; totalSales: number; cancelledOrdersCount: number }>;
     };
     const rajReport = reportJson.rows.find((r) => r.staffCode === 'KMS-ST-001');
-    assertEqual(rajReport?.invoicesCount, 1, 'Report shows 1 invoice for Raj');
-    assertEqual(rajReport?.totalSales, 1770, 'Report shows 1770 sales for Raj');
+    assertEqual(rajReport?.invoicesCount, 2, 'Report shows 2 invoices for Raj');
+    assertEqual(rajReport?.totalSales, 2270, 'Report shows 2270 sales for Raj');
     assertEqual(rajReport?.cancelledOrdersCount, 1, 'Report tracks 1 cancelled order separately');
 
     const csvRes = await fetch(`${baseUrl}/api/owner/staff-reports/export?preset=today`, { headers: ownerHeaders });
     assertEqual(csvRes.status, 200, 'Owner exports staff report CSV');
     const csvText = await csvRes.text();
-    assert(csvText.includes('KMS-ST-001') && csvText.includes('1770'), 'CSV export includes Raj sales data');
+    assert(csvText.includes('KMS-ST-001') && csvText.includes('2270'), 'CSV export includes Raj sales data');
 
     // 15. Optional Staff Incentive System
     const monthKey = new Date().toISOString().slice(0, 7);
@@ -731,7 +828,7 @@ async function runTests(): Promise<void> {
     assertEqual(rajIncBefore.enabled, true, 'Raj sees incentives enabled');
     assertEqual(rajIncBefore.incentives.length, 0, 'Unapproved incentives hidden from Staff');
 
-    // Owner approves Raj incentive: 50*1 + 2%*1770 (35.40) + 250 bonus = 335.40
+    // Owner approves Raj incentive: 50*2 + 2%*2270 (45.40) + 250 bonus = 395.40
     const approveRes = await fetch(`${baseUrl}/api/owner/staff-incentives/approve`, {
       method: 'POST',
       headers: ownerHeaders,
@@ -740,27 +837,30 @@ async function runTests(): Promise<void> {
     assertEqual(approveRes.status, 200, 'Owner approves Raj incentive');
     const approveJson = (await approveRes.json()) as { payout: { totalIncentiveAmount: number; status: string } };
     assertEqual(approveJson.payout.status, 'APPROVED', 'Incentive status APPROVED');
-    assertEqual(approveJson.payout.totalIncentiveAmount, 335.4, 'Incentive formula accurate (50 + 35.40 + 250)');
+    assertEqual(approveJson.payout.totalIncentiveAmount, 395.4, 'Incentive formula accurate (100 + 45.40 + 250)');
 
     // Raj sees approved incentive; Kumar sees 0
     const rajIncAfter = (await (await fetch(`${baseUrl}/api/staff/incentives`, { headers: rajHeaders })).json()) as {
       incentives: Array<{ totalIncentiveAmount: number }>;
     };
     assertEqual(rajIncAfter.incentives.length, 1, 'Raj sees own approved incentive');
-    assertEqual(rajIncAfter.incentives[0].totalIncentiveAmount, 335.4, 'Approved amount matches');
+    assertEqual(rajIncAfter.incentives[0].totalIncentiveAmount, 395.4, 'Approved amount matches');
 
     const kumarIncAfter = (await (await fetch(`${baseUrl}/api/staff/incentives`, { headers: kumarHeaders })).json()) as {
       incentives: Array<unknown>;
     };
     assertEqual(kumarIncAfter.incentives.length, 0, 'Kumar cannot see Raj incentive');
 
-    // 16. Password reset by Owner
+    // 16. Password reset by Owner — invalidates stale token, bumps Session_Version, and persists new login on /api/auth/verify-staff
     const resetRes = await fetch(`${baseUrl}/api/owner/staff/${rajId}/reset-password`, {
       method: 'POST',
       headers: ownerHeaders,
       body: JSON.stringify({ newPassword: 'raj-new-password-2', confirmPassword: 'raj-new-password-2' }),
     });
     assertEqual(resetRes.status, 200, 'Owner resets Raj password');
+
+    const staleResetCheck = await fetch(`${baseUrl}/api/auth/verify-staff`, { headers: rajHeaders });
+    assertEqual(staleResetCheck.status, 401, 'Old Staff token invalidated immediately after password reset');
 
     const oldPassRes = await fetch(`${baseUrl}/api/staff/login`, {
       method: 'POST',
@@ -775,6 +875,40 @@ async function runTests(): Promise<void> {
       body: JSON.stringify({ username: 'rajstaff', password: 'raj-new-password-2' }),
     });
     assertEqual(newPassRes.status, 200, 'New password succeeds after reset');
+    const newPassJson = (await newPassRes.json()) as { token: string; csrfToken: string };
+    const rajRefreshedHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${newPassJson.token}`,
+      'X-CSRF-Token': newPassJson.csrfToken,
+    };
+
+    const verifyAfterReset = await fetch(`${baseUrl}/api/auth/verify-staff`, { headers: rajRefreshedHeaders });
+    assertEqual(verifyAfterReset.status, 200, 'Staff verify-staff persists after password reset (Session_Version >= 2)');
+
+    const sessionAfterReset = (await (
+      await fetch(`${baseUrl}/api/auth/session`, { headers: rajRefreshedHeaders })
+    ).json()) as { authenticated: boolean; user?: { role: string } };
+    assertEqual(sessionAfterReset.authenticated, true, 'Staff /api/auth/session persists across refresh after reset');
+    assertEqual(sessionAfterReset.user?.role, 'STAFF', 'Staff session preserves STAFF role');
+
+    // Alternate Staff login endpoints & Staff logout revocation
+    for (const aliasPath of ['/api/staff/auth/login', '/api/auth/staff/login', '/api/auth/staff-login']) {
+      const aliasRes = await fetch(`${baseUrl}${aliasPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'KMS-ST-001', password: 'raj-new-password-2' }),
+      });
+      assertEqual(aliasRes.status, 200, `Staff login alias ${aliasPath} succeeds with Staff ID`);
+    }
+
+    const staffLogoutRes = await fetch(`${baseUrl}/api/staff/logout`, {
+      method: 'POST',
+      headers: rajRefreshedHeaders,
+    });
+    assertEqual(staffLogoutRes.status, 200, 'POST /api/staff/logout succeeds');
+
+    const postLogoutVerify = await fetch(`${baseUrl}/api/auth/verify-staff`, { headers: rajRefreshedHeaders });
+    assertEqual(postLogoutVerify.status, 401, 'Staff token rejected after /api/staff/logout');
 
     // 17. Deactivate Raj -> existing session rejected (401), new login blocked (403), ID never reused, history kept
     const deactRes = await fetch(`${baseUrl}/api/owner/staff/${rajId}/status`, {
@@ -817,7 +951,7 @@ async function runTests(): Promise<void> {
     const rajStillThere = reportAfterDeact.rows.find((r) => r.staffCode === 'KMS-ST-001');
     assert(Boolean(rajStillThere), 'Deactivated Raj remains in historical Owner reports');
     assertEqual(rajStillThere?.active, false, 'Raj marked inactive in reports');
-    assertEqual(rajStillThere?.totalSales, 1770, 'Raj historical sales preserved');
+    assertEqual(rajStillThere?.totalSales, 2270, 'Raj historical sales preserved');
     assertEqual(kumarId !== rajId, true, 'Distinct Staff User_IDs');
 
     console.log('ALL STAFF MANAGEMENT E2E TESTS PASSED!');
